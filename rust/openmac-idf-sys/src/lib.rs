@@ -25,6 +25,20 @@ pub const WIFI_PWR_INTR_SOURCE: Option<u32> =
 pub const WIFI_PWR_INTR_SOURCE: Option<u32> = None;
 
 #[cfg(all(openmac_has_idf_bindings, openmac_target_esp32s3))]
+pub const RWBLE_INTR_SOURCE: Option<u32> =
+    Some(raw::periph_interrupt_t_ETS_RWBLE_INTR_SOURCE as u32);
+
+#[cfg(all(openmac_has_idf_bindings, not(openmac_target_esp32s3)))]
+pub const RWBLE_INTR_SOURCE: Option<u32> = None;
+
+#[cfg(all(openmac_has_idf_bindings, openmac_target_esp32s3))]
+pub const BT_BB_INTR_SOURCE: Option<u32> =
+    Some(raw::periph_interrupt_t_ETS_BT_BB_INTR_SOURCE as u32);
+
+#[cfg(all(openmac_has_idf_bindings, not(openmac_target_esp32s3)))]
+pub const BT_BB_INTR_SOURCE: Option<u32> = None;
+
+#[cfg(all(openmac_has_idf_bindings, openmac_target_esp32s3))]
 pub const MODEM_RST_EN_REG: u32 = raw::SYSCON_WIFI_RST_EN_REG;
 
 #[cfg(all(openmac_has_idf_bindings, openmac_target_esp32))]

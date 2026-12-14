@@ -284,6 +284,7 @@ pub mod device {
         openmac_ota_consttime_eq(tok.as_ptr(), expected_c)
     }
 
+    #[inline(never)]
     unsafe fn handle_get_status(fd: c_int) {
         let running = bindings::esp_ota_get_running_partition();
         let desc = bindings::esp_app_get_description();
@@ -313,11 +314,24 @@ pub mod device {
             c"false".as_ptr()
         };
 
-        let mut body = [0 as c_char; 512];
+        let mut ble_st = openmac_ble::OpenmacBleStatus::default();
+        openmac_ble::openmac_ble_get_status(&mut ble_st);
+        let ble_inited_str = if ble_st.inited {
+            c"true".as_ptr()
+        } else {
+            c"false".as_ptr()
+        };
+        let ble_adv_str = if ble_st.adv_active {
+            c"true".as_ptr()
+        } else {
+            c"false".as_ptr()
+        };
+
+        let mut body = [0 as c_char; 768];
         snprintf(
             body.as_mut_ptr(),
             body.len(),
-            c"{\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"node_id\":\"0x%04x\",\"partition\":\"%s\",\"version\":\"%s\",\"date\":\"%s\",\"time\":\"%s\",\"sha256\":\"%s\",\"pending_verify\":%s,\"uptime_s\":%lld,\"free_dma\":%lu,\"csi_enabled\":%s,\"ota_port\":%d}\n"
+            c"{\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"node_id\":\"0x%04x\",\"partition\":\"%s\",\"version\":\"%s\",\"date\":\"%s\",\"time\":\"%s\",\"sha256\":\"%s\",\"pending_verify\":%s,\"uptime_s\":%lld,\"free_dma\":%lu,\"csi_enabled\":%s,\"ota_port\":%d,\"ble_inited\":%s,\"ble_ver\":\"0x%08lx\",\"ble_mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ble_adv\":%s,\"ble_events\":%lu,\"ble_tx_irq\":%lu,\"ble_rx_irq\":%lu,\"ble_end_irq\":%lu,\"ble_skip_irq\":%lu,\"ble_err_irq\":%lu,\"ble_err_stat\":\"0x%08lx\"}\n"
                 .as_ptr(),
             mac[0] as c_uint,
             mac[1] as c_uint,
@@ -336,6 +350,22 @@ pub mod device {
             free_dma,
             csi_str,
             sdkconfig::CONFIG_OPENMAC_OTA_PORT as c_int,
+            ble_inited_str,
+            ble_st.rwble_version as c_ulong,
+            ble_st.bd_addr[0] as c_uint,
+            ble_st.bd_addr[1] as c_uint,
+            ble_st.bd_addr[2] as c_uint,
+            ble_st.bd_addr[3] as c_uint,
+            ble_st.bd_addr[4] as c_uint,
+            ble_st.bd_addr[5] as c_uint,
+            ble_adv_str,
+            ble_st.adv_events as c_ulong,
+            ble_st.tx_irq as c_ulong,
+            ble_st.rx_irq as c_ulong,
+            ble_st.end_irq as c_ulong,
+            ble_st.skip_irq as c_ulong,
+            ble_st.err_irq as c_ulong,
+            ble_st.last_err_stat as c_ulong,
         );
 
         send_http_response(
@@ -347,6 +377,7 @@ pub mod device {
         );
     }
 
+    #[inline(never)]
     unsafe fn handle_post_ota(
         fd: c_int,
         headers: *const c_char,
@@ -700,6 +731,7 @@ pub mod device {
         bindings::esp_restart();
     }
 
+    #[inline(never)]
     unsafe fn handle_post_cmd(
         fd: c_int,
         headers: *const c_char,
@@ -812,6 +844,7 @@ pub mod device {
         );
     }
 
+    #[inline(never)]
     unsafe fn handle_client(fd: c_int) {
         let mut tv: bindings::timeval = mem::zeroed();
         tv.tv_sec = 5;
@@ -1092,7 +1125,7 @@ pub mod device {
         let ok = bindings::xTaskCreatePinnedToCore(
             Some(openmac_ota_task),
             c"openmac_ota".as_ptr(),
-            6144,
+            8192,
             ptr::null_mut(),
             4,
             S_OTA_TASK.get(),

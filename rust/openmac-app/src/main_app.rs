@@ -644,6 +644,7 @@ pub mod device {
   csi gain lock <idx>|auto | sweep ht20|ht40|off | loop on|off\n\
   csi rate <peer_ms> [global_ms] | filter probe|ht|all | beacon <ms> | probe [ht20|ht40] [n]\n\
   ota status | confirm\n\
+  ble status | init | adv on [name] | adv off\n\
   reboot\n"
                 .as_ptr(),
         );
@@ -1113,6 +1114,47 @@ pub mod device {
                 );
             } else {
                 printf(c"usage: ota status | confirm\n".as_ptr());
+            }
+        } else if strcmp(argv[0], c"ble".as_ptr()) == 0 && argc >= 2 {
+            if strcmp(argv[1], c"status".as_ptr()) == 0 {
+                let mut st = openmac_ble::OpenmacBleStatus::default();
+                openmac_ble::openmac_ble_get_status(&mut st);
+                printf(
+                    c"ble: inited=%d ver=0x%08lx mac=%02x:%02x:%02x:%02x:%02x:%02x adv=%d events=%lu tx_irq=%lu rx_irq=%lu end_irq=%lu skip_irq=%lu err_irq=%lu err_stat=0x%08lx\n"
+                        .as_ptr(),
+                    if st.inited { 1 } else { 0 } as c_int,
+                    st.rwble_version as c_ulong,
+                    st.bd_addr[0] as c_uint,
+                    st.bd_addr[1] as c_uint,
+                    st.bd_addr[2] as c_uint,
+                    st.bd_addr[3] as c_uint,
+                    st.bd_addr[4] as c_uint,
+                    st.bd_addr[5] as c_uint,
+                    if st.adv_active { 1 } else { 0 } as c_int,
+                    st.adv_events as c_ulong,
+                    st.tx_irq as c_ulong,
+                    st.rx_irq as c_ulong,
+                    st.end_irq as c_ulong,
+                    st.skip_irq as c_ulong,
+                    st.err_irq as c_ulong,
+                    st.last_err_stat as c_ulong,
+                );
+            } else if strcmp(argv[1], c"init".as_ptr()) == 0 {
+                let err = openmac_ble::openmac_ble_init();
+                printf(c"ble init: %d\n".as_ptr(), err as c_int);
+            } else if strcmp(argv[1], c"adv".as_ptr()) == 0 && argc >= 3 {
+                if strcmp(argv[2], c"on".as_ptr()) == 0 {
+                    let name = if argc >= 4 { argv[3] } else { ptr::null() };
+                    let err = openmac_ble::openmac_ble_adv_start(name);
+                    printf(c"ble adv on: %d\n".as_ptr(), err as c_int);
+                } else if strcmp(argv[2], c"off".as_ptr()) == 0 {
+                    openmac_ble::openmac_ble_adv_stop();
+                    printf(c"ble adv off: ok\n".as_ptr());
+                } else {
+                    printf(c"usage: ble adv on [name] | off\n".as_ptr());
+                }
+            } else {
+                printf(c"usage: ble status | init | adv on [name] | adv off\n".as_ptr());
             }
         } else if strcmp(argv[0], c"reboot".as_ptr()) == 0 {
             printf(c"rebooting...\n".as_ptr());

@@ -233,6 +233,15 @@ menu "OpenMAC Network & Mesh Configuration"
 
     menu "Coexistence & PTI"
 
+        config OPENMAC_BLE_ENABLE
+            bool "Enable pure-Rust zero-blob BLE controller (ESP32-S3)"
+            default y if IDF_TARGET_ESP32S3
+            default n
+            help
+                Enables the clean-room pure-Rust ESP32-S3 RW-BLE 5.0 hardware
+                controller and baseband driver (zero proprietary blobs). Stays
+                idle at boot until activated via CLI or API.
+
         config OPENMAC_COEX_PTI_ENABLE
             bool "Enable hardware Coex PTI programming"
             default y if IDF_TARGET_ESP32S3

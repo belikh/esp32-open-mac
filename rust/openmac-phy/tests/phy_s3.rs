@@ -1382,3 +1382,33 @@ fn test_rx_gain_force_and_fft_scale() {
         phy_s3_force_fft_scale(false, 0);
     }
 }
+
+#[test]
+fn test_btbb_v2_init_and_coex_pti() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    unsafe {
+        mmio_reset_s3();
+        mock_set_reg(0x6001_c0a4, (0x4a << 15) | (0x12 << 22));
+        mock_set_reg(0x6001_c0d0, 0x35 << 9);
+
+        openmac_phy::btbb::bt_bb_v2_init_cmplx(0);
+
+        // Verify TX/RX/filter/modem registers programmed and clock gate released
+        assert_eq!(mock_get_reg(0x6000_e0c4) & 0x0200_0000, 0);
+        assert_eq!(mock_get_reg(0x6000_60fc) & 0x0000_ff00, 0x0000_c800);
+        assert_eq!(mock_get_reg(0x6001_1018), 0x2000_2801);
+        assert_eq!(mock_get_reg(0x6001_100c) & 0x0000_0f00, 0x0000_0100);
+        assert_eq!(mock_get_reg(0x6001_1008) & (0x3f << 23), 4 << 23);
+        assert_ne!(mock_get_reg(0x6001_104c) & 16, 0);
+        assert_eq!(mock_get_reg(0x6001_1850) & 0x7f, 0x4a);
+
+        // Verify coex_pti_v2 arbiter setup
+        openmac_phy::btbb::coex_pti_v2();
+        assert_eq!(mock_get_reg(0x6003_1530) & 0xf1, 0xf1);
+        assert_eq!(mock_get_reg(0x6003_1150) & 0xf1, 0xf1);
+        assert_eq!(mock_get_reg(0x6003_1048) & 0x1f0, 0x1f0);
+        assert_eq!(mock_get_reg(0x6003_5084) & 0x0f0f_ff01, 0x0c00_3c01);
+        assert_eq!(mock_get_reg(0x6003_509c), 0x0014_0064);
+        assert_eq!(mock_get_reg(0x6003_5098) & 0xffff_0000, 0x0640_0000);
+    }
+}

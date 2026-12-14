@@ -12,6 +12,7 @@ openmac-coex = { path = "../openmac-coex" }
 openmac-csi = { path = "../openmac-csi" }
 openmac-hal = { path = "../openmac-hal" }
 openmac-phy = { path = "../openmac-phy" }
+openmac-ble = { path = "../openmac-ble" }
 openmac-wifi = { path = "../openmac-wifi" }
 rust_crate = { path = "../../components/80211_mac_rust/rust_crate" }
 
