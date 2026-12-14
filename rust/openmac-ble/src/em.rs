@@ -40,8 +40,10 @@ pub const CS_FORMAT_MASTER_CONN: u16 = 0x02;
 pub const CS_FORMAT_SLAVE_CONN: u16 = 0x03;
 pub const CS_FORMAT_LDC_ADV: u16 = 0x04;
 pub const CS_FORMAT_HDC_ADV: u16 = 0x05;
-pub const CS_FORMAT_SCAN: u16 = 0x06;
-pub const CS_FORMAT_INIT: u16 = 0x07;
+pub const CS_FORMAT_EXT_ADV: u16 = 0x06;
+pub const CS_FORMAT_PASSIVE_SCAN: u16 = 0x08;
+pub const CS_FORMAT_ACTIVE_SCAN: u16 = 0x09;
+pub const CS_CNTL_RXBCN: u16 = 1 << 5;
 
 /// 16-byte RivieraWaves Exchange Table (ET) entry.
 #[repr(C)]
@@ -92,11 +94,13 @@ impl ControlStruct {
     pub fn set_thrcntl_ratecntl(&mut self, val: u16) {
         self.words[2] = val;
     }
+    /// Set local BD_ADDR from standard MSB-first eFuse MAC (`[m0, m1, m2, m3, m4, m5]`),
+    /// stored LSB-first for BLE over-the-air `AdvA`.
     #[inline(always)]
     pub fn set_bdaddr(&mut self, mac: &[u8; 6]) {
-        self.words[3] = u16::from_le_bytes([mac[0], mac[1]]);
-        self.words[4] = u16::from_le_bytes([mac[2], mac[3]]);
-        self.words[5] = u16::from_le_bytes([mac[4], mac[5]]);
+        self.words[3] = u16::from_le_bytes([mac[5], mac[4]]);
+        self.words[4] = u16::from_le_bytes([mac[3], mac[2]]);
+        self.words[5] = u16::from_le_bytes([mac[1], mac[0]]);
     }
     #[inline(always)]
     pub fn set_syncword(&mut self, aa: u32) {
@@ -131,6 +135,10 @@ impl ControlStruct {
     #[inline(always)]
     pub fn set_adv_legacy(&mut self, legacy: bool) {
         self.words[16] = if legacy { 0x0008 } else { 0 };
+    }
+    #[inline(always)]
+    pub fn set_maxrxtime(&mut self, half_slots: u16) {
+        self.words[16] = half_slots;
     }
     #[inline(always)]
     pub fn set_advchmap(&mut self, chmap: u8) {

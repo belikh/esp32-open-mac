@@ -32,6 +32,7 @@ impl<T> SyncCell<T> {
 pub struct OpenmacBleStatus {
     pub inited: bool,
     pub adv_active: bool,
+    pub scan_active: bool,
     pub rwble_version: u32,
     pub tx_irq: u32,
     pub rx_irq: u32,
@@ -40,6 +41,8 @@ pub struct OpenmacBleStatus {
     pub err_irq: u32,
     pub last_err_stat: u32,
     pub adv_events: u32,
+    pub scan_pkts: u32,
+    pub scan_devs: u32,
     pub bd_addr: [u8; 6],
 }
 
@@ -237,6 +240,7 @@ pub fn ble_hw_status() -> OpenmacBleStatus {
     OpenmacBleStatus {
         inited: S_INITED.load(Ordering::Acquire),
         adv_active: S_ADV_ACTIVE.load(Ordering::Acquire),
+        scan_active: crate::scan::S_SCAN_ACTIVE.load(Ordering::Acquire),
         rwble_version: S_RWBLE_VER.load(Ordering::Acquire),
         tx_irq: S_TX_IRQ.load(Ordering::Relaxed),
         rx_irq: S_RX_IRQ.load(Ordering::Relaxed),
@@ -245,6 +249,8 @@ pub fn ble_hw_status() -> OpenmacBleStatus {
         err_irq: S_ERR_IRQ.load(Ordering::Relaxed),
         last_err_stat: S_LAST_ERR_STAT.load(Ordering::Relaxed),
         adv_events: S_ADV_EVENTS.load(Ordering::Relaxed),
+        scan_pkts: crate::scan::S_SCAN_PKTS.load(Ordering::Relaxed),
+        scan_devs: crate::scan::scan_device_count(),
         bd_addr: mac,
     }
 }

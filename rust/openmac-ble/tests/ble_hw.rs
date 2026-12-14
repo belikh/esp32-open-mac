@@ -3,8 +3,9 @@
 use core::mem::size_of;
 use openmac_ble::{
     build_adv_ad_payload, cs_em_ptr_words, decode_em_base, em_base_reg, encode_em_base,
-    pack_adv_txph, pack_et_entry, rxdesc_em_offset, txdesc_em_offset, ControlStruct, EtEntry,
-    RxDesc, TxDesc, BLE_ADV_MAX_PAYLOAD, BLE_PDU_ADV_NONCONN_IND, CS_FORMAT_LDC_ADV,
+    pack_adv_txph, pack_et_entry, parse_ad_name, parse_legacy_adv_rx, rxdesc_em_offset,
+    txdesc_em_offset, BleScanEntry, ControlStruct, EtEntry, RxDesc, TxDesc, BLE_ADV_MAX_PAYLOAD,
+    BLE_PDU_ADV_NONCONN_IND, CS_FORMAT_LDC_ADV, MAX_SCAN_NAME_LEN,
 };
 
 #[test]
@@ -66,9 +67,10 @@ fn et_cs_and_txdesc_packing() {
     cs.set_advchmap(0x07);
     assert_eq!(cs.words[0], 0x0404);
     assert_eq!(cs.words[1], 0x0800);
-    assert_eq!(cs.words[3], 0x2211);
-    assert_eq!(cs.words[4], 0x4433);
-    assert_eq!(cs.words[5], 0x6655);
+    // LSB-first on-air AdvA from MSB-first eFuse MAC [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+    assert_eq!(cs.words[3], 0x5566);
+    assert_eq!(cs.words[4], 0x3344);
+    assert_eq!(cs.words[5], 0x1122);
     assert_eq!(cs.words[6], 0xbed6);
     assert_eq!(cs.words[7], 0x8e89);
     assert_eq!(cs.words[8], 0x5555);
@@ -97,4 +99,45 @@ fn adv_ad_payload_and_header_encoding() {
     assert_eq!(long_len, BLE_ADV_MAX_PAYLOAD);
     assert_eq!(buf[3], 27); // 1 type byte + 26 name bytes
     assert_eq!(buf[4], 0x09);
+}
+
+#[test]
+fn scan_ad_name_and_legacy_rx_parsing() {
+    // Complete local name overrides shortened local name
+    let ad = [
+        0x02, 0x01, 0x06, // Flags
+        0x04, 0x08, b'S', b'h', b't', // Shortened Local Name
+        0x05, 0x09, b'T', b'e', b's', b't', // Complete Local Name
+    ];
+    let mut name = [0u8; MAX_SCAN_NAME_LEN];
+    let nlen = parse_ad_name(&ad, &mut name);
+    assert_eq!(&name[..nlen], b"Test");
+
+    // Truncated AD structure stops cleanly without panicking
+    let bad_ad = [0x09, 0x09, b'A', b'B'];
+    assert_eq!(parse_ad_name(&bad_ad, &mut name), 0);
+
+    // Build a full legacy ADV_IND payload: 6-byte LSB-first AdvA + AD payload
+    let mut pkt = [0u8; 37];
+    pkt[0..6].copy_from_slice(&[0xf2, 0x02, 0xcf, 0x9f, 0xc1, 0x14]);
+    let mut ad_buf = [0u8; BLE_ADV_MAX_PAYLOAD];
+    let ad_len = build_adv_ad_payload(b"OpenMAC-BLE", &mut ad_buf);
+    pkt[6..6 + ad_len].copy_from_slice(&ad_buf[..ad_len]);
+
+    let rxphadv = (((6 + ad_len) as u16) << 8) | (1 << 6) | 0x00; // ADV_IND, Random
+    let rssi_raw = (-52i8) as u8 as u16;
+    let rxchass = (37u16 << 8) | rssi_raw;
+
+    let mut entry = BleScanEntry::default();
+    assert!(parse_legacy_adv_rx(rxphadv, rxchass, &pkt, &mut entry));
+    assert_eq!(entry.addr, [0x14, 0xc1, 0x9f, 0xcf, 0x02, 0xf2]);
+    assert!(entry.addr_random);
+    assert_eq!(entry.pdu_type, 0);
+    assert_eq!(entry.rssi, -52);
+    assert_eq!(entry.channel, 37);
+    assert_eq!(&entry.name[..entry.name_len as usize], b"OpenMAC-BLE");
+
+    // Reject non-legacy PDU type (0x07 = ADV_EXT_IND) and too-short payload
+    assert!(!parse_legacy_adv_rx((10u16 << 8) | 0x07, rxchass, &pkt, &mut entry));
+    assert!(!parse_legacy_adv_rx((4u16 << 8) | 0x00, rxchass, &pkt, &mut entry));
 }

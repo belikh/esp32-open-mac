@@ -57,8 +57,8 @@ pub const RWBLECNTL_EN_BIT: u32 = 1 << 8;
 pub const RWBLECNTL_MASTER_SOFT_RST_BIT: u32 = 1 << 31;
 
 pub const INT_HSLOT: u32 = 1 << 0;
-pub const INT_RX: u32 = 1 << 1;
-pub const INT_TX: u32 = 1 << 2;
+pub const INT_TX: u32 = 1 << 1;
+pub const INT_RX: u32 = 1 << 2;
 pub const INT_SW: u32 = 1 << 3;
 pub const INT_ENDEVT: u32 = 1 << 5;
 pub const INT_SKIPEVT: u32 = 1 << 6;

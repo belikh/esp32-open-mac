@@ -1120,7 +1120,7 @@ pub mod device {
                 let mut st = openmac_ble::OpenmacBleStatus::default();
                 openmac_ble::openmac_ble_get_status(&mut st);
                 printf(
-                    c"ble: inited=%d ver=0x%08lx mac=%02x:%02x:%02x:%02x:%02x:%02x adv=%d events=%lu tx_irq=%lu rx_irq=%lu end_irq=%lu skip_irq=%lu err_irq=%lu err_stat=0x%08lx\n"
+                    c"ble: inited=%d ver=0x%08lx mac=%02x:%02x:%02x:%02x:%02x:%02x adv=%d scan=%d events=%lu scan_pkts=%lu scan_devs=%lu tx_irq=%lu rx_irq=%lu end_irq=%lu skip_irq=%lu err_irq=%lu err_stat=0x%08lx\n"
                         .as_ptr(),
                     if st.inited { 1 } else { 0 } as c_int,
                     st.rwble_version as c_ulong,
@@ -1131,7 +1131,10 @@ pub mod device {
                     st.bd_addr[4] as c_uint,
                     st.bd_addr[5] as c_uint,
                     if st.adv_active { 1 } else { 0 } as c_int,
+                    if st.scan_active { 1 } else { 0 } as c_int,
                     st.adv_events as c_ulong,
+                    st.scan_pkts as c_ulong,
+                    st.scan_devs as c_ulong,
                     st.tx_irq as c_ulong,
                     st.rx_irq as c_ulong,
                     st.end_irq as c_ulong,
@@ -1153,8 +1156,46 @@ pub mod device {
                 } else {
                     printf(c"usage: ble adv on [name] | off\n".as_ptr());
                 }
+            } else if strcmp(argv[1], c"scan".as_ptr()) == 0 && argc >= 3 {
+                if strcmp(argv[2], c"on".as_ptr()) == 0 {
+                    let err = openmac_ble::openmac_ble_scan_start();
+                    printf(c"ble scan on: %d\n".as_ptr(), err as c_int);
+                } else if strcmp(argv[2], c"off".as_ptr()) == 0 {
+                    openmac_ble::openmac_ble_scan_stop();
+                    printf(c"ble scan off: ok\n".as_ptr());
+                } else if strcmp(argv[2], c"list".as_ptr()) == 0 {
+                    let mut entries = [openmac_ble::BleScanEntry::default(); openmac_ble::MAX_SCAN_DEVICES];
+                    let n = openmac_ble::openmac_ble_scan_snapshot(entries.as_mut_ptr(), entries.len());
+                    printf(c"ble scan: %u devices\n".as_ptr(), n as c_uint);
+                    for entry in entries.iter().take(n) {
+                        let mut name_c = [0 as c_char; openmac_ble::MAX_SCAN_NAME_LEN + 1];
+                        let nlen = (entry.name_len as usize).min(openmac_ble::MAX_SCAN_NAME_LEN);
+                        for j in 0..nlen {
+                            let b = entry.name[j];
+                            name_c[j] = if (0x20..=0x7e).contains(&b) { b as c_char } else { b'?' as c_char };
+                        }
+                        printf(
+                            c"  %02x:%02x:%02x:%02x:%02x:%02x (%s) rssi=%d ch=%u pdu=%u cnt=%lu name=\"%s\"\n"
+                                .as_ptr(),
+                            entry.addr[0] as c_uint,
+                            entry.addr[1] as c_uint,
+                            entry.addr[2] as c_uint,
+                            entry.addr[3] as c_uint,
+                            entry.addr[4] as c_uint,
+                            entry.addr[5] as c_uint,
+                            if entry.addr_random { c"rnd".as_ptr() } else { c"pub".as_ptr() },
+                            entry.rssi as c_int,
+                            entry.channel as c_uint,
+                            entry.pdu_type as c_uint,
+                            entry.count as c_ulong,
+                            name_c.as_ptr(),
+                        );
+                    }
+                } else {
+                    printf(c"usage: ble scan on | off | list\n".as_ptr());
+                }
             } else {
-                printf(c"usage: ble status | init | adv on [name] | adv off\n".as_ptr());
+                printf(c"usage: ble status | init | adv on [name] | adv off | scan on | scan off | scan list\n".as_ptr());
             }
         } else if strcmp(argv[0], c"reboot".as_ptr()) == 0 {
             printf(c"rebooting...\n".as_ptr());

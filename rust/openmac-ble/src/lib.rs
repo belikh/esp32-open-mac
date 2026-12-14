@@ -5,8 +5,10 @@ pub mod adv;
 pub mod em;
 pub mod hw;
 pub mod regs;
+pub mod scan;
 
 pub use adv::*;
 pub use em::*;
 pub use hw::*;
 pub use regs::*;
+pub use scan::*;

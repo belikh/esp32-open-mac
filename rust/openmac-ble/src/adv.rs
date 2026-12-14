@@ -55,14 +55,23 @@ extern "C" {
 }
 
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
-unsafe extern "C" fn ble_adv_task(_arg: *mut core::ffi::c_void) {
+unsafe extern "C" fn ble_sched_task(_arg: *mut core::ffi::c_void) {
     use openmac_idf_sys::raw as idf;
 
-    let delay_ticks: u32 = 10; // 100 ms at default 100 Hz FreeRTOS tick
+    let delay_ticks: u32 = (50u32 * idf::configTICK_RATE_HZ / 1000).max(1); // 50 ms
+    let mut tick: u32 = 0;
     loop {
-        if S_ADV_ACTIVE.load(Ordering::Acquire) {
-            let pools = em_pools();
-            if pools.is_allocated() {
+        let scan_on = crate::scan::S_SCAN_ACTIVE.load(Ordering::Acquire);
+        if scan_on {
+            crate::scan::ble_scan_drain_rx();
+        }
+
+        let adv_on = S_ADV_ACTIVE.load(Ordering::Acquire);
+        let pools = em_pools();
+        if pools.is_allocated() && (adv_on || scan_on) {
+            let (now_hs, _now_hus) = ble_read_time();
+
+            if adv_on && (tick & 1) == 0 {
                 // Reset TXDESC[0] TXDONE bit and CS[0] hopcntl before scheduling
                 let tx = pools.txdesc_mut(0);
                 let cur_ptr = ptr::read_volatile(&(*tx).txptr);
@@ -71,17 +80,44 @@ unsafe extern "C" fn ble_adv_task(_arg: *mut core::ffi::c_void) {
                 let cs = &mut *pools.cs_mut(0);
                 cs.set_hopcntl(0x8027);
 
-                let (now_hs, _now_hus) = ble_read_time();
-                let target_hs = (now_hs.wrapping_add(4)) & crate::regs::SLOTCLK_MASK;
+                let target_hs = now_hs.wrapping_add(4) & crate::regs::SLOTCLK_MASK;
                 let et_idx = S_ET_NEXT.fetch_add(1, Ordering::Relaxed) as usize % EM_ET_COUNT;
 
                 // Schedule 8 half-slots (~2.5 ms) window, Coex PTI = 15
                 ble_schedule_et(et_idx, 0, target_hs, 0, 8, 15);
                 S_ADV_EVENTS.fetch_add(1, Ordering::Relaxed);
             }
+
+            if scan_on && (tick & 1) == 1 {
+                let target_hs = now_hs.wrapping_add(4) & crate::regs::SLOTCLK_MASK;
+                let et_idx = S_ET_NEXT.fetch_add(1, Ordering::Relaxed) as usize % EM_ET_COUNT;
+                crate::scan::ble_scan_schedule_window(et_idx, target_hs);
+            }
         }
+
+        tick = tick.wrapping_add(1);
         idf::vTaskDelay(delay_ticks);
     }
+}
+
+#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
+pub(crate) unsafe fn ensure_ble_task_started() -> i32 {
+    if !S_TASK_STARTED.swap(true, Ordering::AcqRel) {
+        let ok = xTaskCreatePinnedToCore(
+            Some(ble_sched_task),
+            c"openmac_ble".as_ptr(),
+            4096,
+            ptr::null_mut(),
+            5,
+            ptr::null_mut(),
+            0,
+        );
+        if ok != openmac_idf_sys::rtos::PD_TRUE {
+            S_TASK_STARTED.store(false, Ordering::Release);
+            return -1;
+        }
+    }
+    0
 }
 
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
@@ -160,20 +196,8 @@ pub unsafe extern "C" fn openmac_ble_adv_start(name: *const c_char) -> i32 {
         let ad_len = build_adv_ad_payload(name_bytes, &mut ad);
         configure_adv_cs_and_txdesc(&ad[..ad_len]);
 
-        if !S_TASK_STARTED.swap(true, Ordering::AcqRel) {
-            let ok = xTaskCreatePinnedToCore(
-                Some(ble_adv_task),
-                c"openmac_ble".as_ptr(),
-                4096,
-                ptr::null_mut(),
-                5,
-                ptr::null_mut(),
-                0,
-            );
-            if ok != openmac_idf_sys::rtos::PD_TRUE {
-                S_TASK_STARTED.store(false, Ordering::Release);
-                return -1;
-            }
+        if ensure_ble_task_started() != 0 {
+            return -1;
         }
 
         S_ADV_ACTIVE.store(true, Ordering::Release);
