@@ -1,10 +1,14 @@
 #![cfg_attr(all(not(test), any(target_arch = "xtensa", target_os = "none")), no_std)]
 
+extern crate openmac_crypto;
+extern crate openmac_idf_sys;
+
 pub mod ampdu;
 pub mod ap;
 pub mod crypto;
 pub mod ffi;
 pub mod frame;
+pub mod interface;
 pub mod mesh_fwd;
 pub mod mesh_hwmp;
 pub mod mesh_node;
@@ -39,7 +43,7 @@ const PWCTRL_INTERVAL_US: i64 = 1_000_000;
 const STATS_LOG_INTERVAL_US: i64 = 10_000_000;
 const AMPDU_FLUSH_AGE_US: i64 = 2_000;
 
-#[cfg(all(not(test), any(target_arch = "xtensa", target_os = "none")))]
+#[cfg(all(feature = "standalone-panic", not(test), any(target_arch = "xtensa", target_os = "none")))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     ffi::log_msg(1, "rust_mac", "fatal panic in 802.11 Rust MAC");

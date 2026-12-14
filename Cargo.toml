@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "components/80211_mac_rust/rust_crate",
+    "rust/openmac-idf-sys",
+    "rust/openmac-crypto",
+    "rust/openmac-coex",
+    "rust/openmac-csi",
+    "rust/openmac-hal",
+    "rust/openmac-phy",
+    "rust/openmac-wifi",
+    "rust/openmac-app",
+    "rust/openmac-firmware",
+]
+
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 1
+panic = "abort"

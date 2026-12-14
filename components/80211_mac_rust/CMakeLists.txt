@@ -1,7 +1,6 @@
 idf_component_register(
-    SRCS "80211_mac_interface.c" "openmac_crypto_ffi.c"
     INCLUDE_DIRS "include" "."
-    PRIV_REQUIRES esp_timer esp_hw_support mbedtls
+    REQUIRES esp_timer esp_hw_support mbedtls freertos log heap
 )
 
 # Define the Rust target for the Xtensa and RISC-V architecture
@@ -31,15 +30,50 @@ if(DEFINED ENV{LIBCLANG_PATH} AND NOT "$ENV{LIBCLANG_PATH}" STREQUAL "")
     set(OPENMAC_LIBCLANG_ENV "LIBCLANG_PATH=$ENV{LIBCLANG_PATH}")
 endif()
 
+# Collect ESP-IDF include directories for openmac-idf-sys and openmac-crypto bindgen
+set(OPENMAC_IDF_INCLUDE_FILE "${CMAKE_CURRENT_BINARY_DIR}/idf_include_dirs.txt")
+set(_openmac_idf_inc_dirs
+    "${CMAKE_CURRENT_LIST_DIR}/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../esp_wifi/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../esp_phy/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../esp_phy/${IDF_TARGET}/include"
+)
+foreach(_comp
+    freertos esp_common esp_hw_support esp_system esp_rom esp_timer
+    esp_netif esp_event lwip mbedtls nvs_flash app_update esp_app_format
+    esp_driver_gpio esp_driver_tsens efuse hal soc esp_pm esp_coex
+    log newlib xtensa heap esp_phy esp_wifi 80211_mac_rust
+)
+    if(TARGET idf::${_comp})
+        list(APPEND _openmac_idf_inc_dirs "$<TARGET_PROPERTY:idf::${_comp},INTERFACE_INCLUDE_DIRECTORIES>")
+    endif()
+endforeach()
+foreach(_sys_inc ${CMAKE_C_IMPLICIT_INCLUDE_DIRECTORIES})
+    list(APPEND _openmac_idf_inc_dirs "${_sys_inc}")
+endforeach()
+string(JOIN "\n" _openmac_idf_inc_content ${_openmac_idf_inc_dirs})
+file(GENERATE OUTPUT "${OPENMAC_IDF_INCLUDE_FILE}" CONTENT "${_openmac_idf_inc_content}\n")
+
 set(CARGO_BUILD_FLAGS "-Zbuild-std=core")
-set(RUST_PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}/rust_crate")
+set(OPENMAC_EXTRA_REQUIRES "")
+if(OPENMAC_ENABLE_APP)
+    list(APPEND CARGO_BUILD_FLAGS "--features" "app")
+    list(APPEND OPENMAC_EXTRA_REQUIRES app_update esp_app_format)
+endif()
+if(TARGET idf::esp_coex)
+    list(APPEND OPENMAC_EXTRA_REQUIRES esp_coex)
+endif()
+if(NOT DEFINED OPENMAC_WORKSPACE_DIR OR "${OPENMAC_WORKSPACE_DIR}" STREQUAL "")
+    get_filename_component(_openmac_comp_real "${CMAKE_CURRENT_LIST_DIR}" REALPATH)
+    get_filename_component(OPENMAC_WORKSPACE_DIR "${_openmac_comp_real}/../.." REALPATH)
+endif()
 set(RUST_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}")
 set(RUST_TARGET_DIR "${RUST_BUILD_DIR}/target")
-set(RUST_STATIC_LIBRARY "${RUST_TARGET_DIR}/${RUST_CARGO_TARGET}/release/librust_crate.a")
+set(RUST_STATIC_LIBRARY "${RUST_TARGET_DIR}/${RUST_CARGO_TARGET}/release/libopenmac_firmware.a")
 
 ExternalProject_Add(
     rust_crate_target
-    PREFIX "${RUST_PROJECT_DIR}"
+    PREFIX "${RUST_BUILD_DIR}/ep"
     DOWNLOAD_COMMAND ""
     CONFIGURE_COMMAND ""
     BUILD_COMMAND ${CMAKE_COMMAND} -E env
@@ -47,21 +81,27 @@ ExternalProject_Add(
         CARGO_BUILD_TARGET_DIR=${RUST_TARGET_DIR}
         OPENMAC_CONFIG_DIR=${OPENMAC_CONFIG_DIR}
         OPENMAC_IDF_TARGET=${IDF_TARGET}
+        OPENMAC_IDF_INCLUDE_FILE=${OPENMAC_IDF_INCLUDE_FILE}
         IDF_PATH=${OPENMAC_IDF_PATH}
         ${OPENMAC_LIBCLANG_ENV}
-        cargo ${RUST_CARGO_TOOLCHAIN} build --release ${CARGO_BUILD_FLAGS}
+        cargo ${RUST_CARGO_TOOLCHAIN} build
+            --manifest-path "${OPENMAC_WORKSPACE_DIR}/Cargo.toml"
+            -p openmac-firmware
+            --release ${CARGO_BUILD_FLAGS}
     BUILD_ALWAYS TRUE
     INSTALL_COMMAND ""
     TMP_DIR "${RUST_BUILD_DIR}/tmp"
     STAMP_DIR "${RUST_BUILD_DIR}/stamp"
     DOWNLOAD_DIR "${RUST_BUILD_DIR}"
-    SOURCE_DIR "${RUST_PROJECT_DIR}"
-    BINARY_DIR "${RUST_PROJECT_DIR}"
+    SOURCE_DIR "${OPENMAC_WORKSPACE_DIR}"
+    BINARY_DIR "${OPENMAC_WORKSPACE_DIR}"
     INSTALL_DIR "${RUST_BUILD_DIR}"
     BUILD_BYPRODUCTS "${RUST_STATIC_LIBRARY}"
 )
 
-add_prebuilt_library(rust_crate_lib "${RUST_STATIC_LIBRARY}" REQUIRES ${COMPONENT_NAME})
+add_prebuilt_library(rust_crate_lib "${RUST_STATIC_LIBRARY}"
+    REQUIRES freertos esp_timer esp_hw_support esp_system esp_rom mbedtls log heap newlib xtensa lwip esp_netif esp_event nvs_flash esp_driver_gpio esp_driver_tsens efuse esp_pm ${OPENMAC_EXTRA_REQUIRES})
 
+add_dependencies(rust_crate_lib rust_crate_target)
 add_dependencies(${COMPONENT_LIB} rust_crate_target)
-target_link_libraries(${COMPONENT_LIB} PUBLIC rust_crate_lib)
+target_link_libraries(${COMPONENT_LIB} INTERFACE rust_crate_lib)
