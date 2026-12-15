@@ -189,6 +189,8 @@ pub unsafe fn ble_hw_init() -> i32 {
 
         // 2. Clean-room pure-Rust BT baseband & Wi-Fi/BLE Coex PTI init
         openmac_phy::btbb::bt_bb_v2_init_cmplx(1);
+        openmac_phy::btbb::bt_bb_v2_recorrect();
+        openmac_phy::btbb::bt_bb_corr_set();
         openmac_phy::btbb::coex_pti_v2();
 
         // 3. Read Bluetooth MAC address from eFuse
