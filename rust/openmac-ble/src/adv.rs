@@ -112,11 +112,18 @@ unsafe extern "C" fn ble_sched_task(_arg: *mut core::ffi::c_void) {
                     let tx0 = pools.txdesc_mut(0);
                     ptr::write_volatile(
                         &mut (*tx0).txptr,
-                        if connectable { txdesc_em_offset(1) } else { 0 },
+                        if connectable {
+                            0x8000 | txdesc_em_offset(1) // HW owns TXDESC[1]
+                        } else {
+                            0
+                        },
                     );
                     if connectable {
                         let tx1 = pools.txdesc_mut(1);
-                        ptr::write_volatile(&mut (*tx1).txptr, txdesc_em_offset(0));
+                        ptr::write_volatile(
+                            &mut (*tx1).txptr,
+                            0x8000 | txdesc_em_offset(0), // HW owns TXDESC[0]
+                        );
                     }
 
                     let cs = &mut *pools.cs_mut(0);
@@ -184,7 +191,7 @@ unsafe fn configure_adv_cs_and_txdesc(ad: &[u8], connectable: bool) {
         ptr::write_volatile(
             pools.txdesc_mut(1),
             TxDesc {
-                txptr: txdesc_em_offset(0),
+                txptr: 0x8000 | txdesc_em_offset(0), // HW owns TXDESC[1]
                 txphadv: pack_adv_txph(BLE_PDU_SCAN_RSP, false, sr_len as u8),
                 txdataptr: EM_SCAN_RSP_OFFSET,
                 aux0: 0,
@@ -203,7 +210,7 @@ unsafe fn configure_adv_cs_and_txdesc(ad: &[u8], connectable: bool) {
     ptr::write_volatile(
         tx,
         TxDesc {
-            txptr: tx0_next,
+            txptr: 0x8000 | tx0_next, // HW owns TXDESC[0]
             txphadv: pack_adv_txph(pdu_type, false, ad.len() as u8),
             txdataptr: EM_ADV_DATA_OFFSET,
             aux0: 0,
