@@ -47,6 +47,7 @@ fn main() {
         .allowlist_var(r"MBEDTLS_(CTR_DRBG_MAX_REQUEST|ECP_PF_UNCOMPRESSED|ECP_DP_SECP256R1|MD_SHA256|MD_SHA1|CIPHER_AES_128_ECB|CIPHER_ID_AES|ERR_CCM_AUTH_FAILED).*");
 
     if target.starts_with("xtensa-") || target.starts_with("riscv32") {
+        builder = builder.clang_arg("-DMBEDTLS_CONFIG_FILE=\"mbedtls/esp_config.h\"");
         if let Ok(config_dir) = env::var("OPENMAC_CONFIG_DIR") {
             if !config_dir.is_empty() {
                 builder = builder.clang_arg(format!("-I{}", config_dir));

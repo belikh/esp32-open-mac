@@ -1,0 +1,9 @@
+[package]
+name = "openmac-ble"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+openmac-coex = { path = "../openmac-coex" }
+openmac-idf-sys = { path = "../openmac-idf-sys" }
+openmac-phy = { path = "../openmac-phy" }

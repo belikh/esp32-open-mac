@@ -82,6 +82,7 @@ fn generate_sdkconfig_rs(out_dir: &Path) {
         ("CONFIG_OPENMAC_AMPDU_ENABLE", true),
         ("CONFIG_OPENMAC_AP_AUTH_WPA2", false),
         ("CONFIG_OPENMAC_BENCH_CLI", false),
+        ("CONFIG_OPENMAC_BLE_ENABLE", false),
         ("CONFIG_OPENMAC_COEX_BLE_SELF_TEST", false),
         ("CONFIG_OPENMAC_COEX_PREFER_BT", false),
         ("CONFIG_OPENMAC_COEX_PREFER_WIFI", false),
@@ -218,6 +219,7 @@ fn generate_idf_bindings(target: &str, inc_file: &Path, out_dir: &Path) {
         r#"
 #include "sdkconfig.h"
 #include "esp_err.h"
+#include "esp_intr_alloc.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -276,9 +278,9 @@ static const uint32_t OPENMAC_RESET_REASON_CORE_DEEP_SLEEP = RESET_REASON_CORE_D
         .ctypes_prefix("core::ffi")
         .generate_comments(false)
         .layout_tests(false)
-        .allowlist_function(r"(esp_timer_.*|esp_log_write|esp_rom_delay_us|ets_delay_us|esp_rom_route_intr_matrix|esp_rom_get_reset_reason|esp_rom_gpio_connect_out_signal|esp_rom_crc32_le|esp_reset_reason|esp_efuse_mac_get_default|esp_deep_sleep_register_phy_hook|esp_gpio_is_reserved|gpio_config|regi2c_enter_critical|regi2c_exit_critical|sar_periph_ctrl_pwdet_power_acquire|sar_periph_ctrl_pwdet_power_release|temperature_sensor_power_acquire|temperature_sensor_power_release|temp_sensor_get_raw_value|efuse_hal_get_mac|efuse_hal_get_chip_ver_pkg|wifi_bt_common_module_enable|wifi_bt_common_module_disable|nvs_open|nvs_close|nvs_get_u32|nvs_set_u32|nvs_get_blob|nvs_set_blob|nvs_erase_all|nvs_commit|_lock_acquire|_lock_release|heap_caps_.*|xPortEnterCriticalTimeout|vPortExitCritical|xPortInIsrContext|xTaskCreatePinnedToCore|vTaskDelay|vTaskDelete|xTaskGetTickCount|xTaskGenericNotify|ulTaskGenericNotifyTake|xQueueGenericCreate|xQueueCreateCountingSemaphore|xQueueGenericSend|xQueueGenericSendFromISR|xQueueGiveFromISR|xQueueReceive|xQueueReceiveFromISR|xQueueSemaphoreTake|uxQueueMessagesWaiting|uxQueueSpacesAvailable|vPortYield|_frxt_setup_switch|xt_set_interrupt_handler|xt_ints_on|periph_module_reset|adc2_wifi_acquire|lwip_socket|lwip_sendto|lwip_close|ip4addr_aton)")
-        .allowlist_type(r"(esp_err_t|esp_log_level_t|esp_timer_handle_t|esp_timer_create_args_t|esp_reset_reason_t|esp_phy_modem_t|esp_phy_ant_gpio_config_t|esp_phy_ant_config_t|esp_phy_ant_mode_t|esp_phy_ant_t|gpio_config_t|gpio_mode_t|gpio_int_type_t|nvs_handle_t|nvs_open_mode_t|_lock_t|portMUX_TYPE|spinlock_t|TaskHandle_t|QueueHandle_t|SemaphoreHandle_t|BaseType_t|UBaseType_t|TickType_t|eNotifyAction|wifi_csi_config_t|wifi_csi_info_t|wifi_csi_cb_t|sockaddr|sockaddr_in|in_addr|socklen_t|periph_module_t|periph_interrupt_t|xt_handler)")
-        .allowlist_var(r"(ESP_OK|ESP_FAIL|ESP_ERR_.*|ESP_RST_BROWNOUT|OPENMAC_.*|MALLOC_CAP_.*|portTICK_PERIOD_MS|configTICK_RATE_HZ|pdTRUE|pdFALSE|AF_INET|SOCK_DGRAM|IPPROTO_UDP|eIncrement|PERIPH_WIFI_MODULE|ETS_WIFI_MAC_INTR_SOURCE|ETS_WIFI_PWR_INTR_SOURCE|ETS_WMAC_INUM|PHY_MODEM_.*|RTC_CNTL_DIG_PWC_REG|RTC_CNTL_DIG_ISO_REG|SYSCON_WIFI_RST_EN_REG|DPORT_CORE_RST_EN_REG|ANT_SEL0_IDX|SOC_PM_.*|SOC_PHY_.*|SOC_DEEP_SLEEP_SUPPORTED|NVS_READONLY|NVS_READWRITE|GPIO_.*)");
+        .allowlist_function(r"(esp_timer_.*|esp_log_write|esp_rom_delay_us|ets_delay_us|esp_rom_route_intr_matrix|esp_rom_get_reset_reason|esp_rom_gpio_connect_out_signal|esp_rom_crc32_le|esp_reset_reason|esp_efuse_mac_get_default|esp_read_mac|esp_deep_sleep_register_phy_hook|esp_gpio_is_reserved|esp_intr_alloc|esp_intr_free|gpio_config|regi2c_enter_critical|regi2c_exit_critical|sar_periph_ctrl_pwdet_power_acquire|sar_periph_ctrl_pwdet_power_release|temperature_sensor_power_acquire|temperature_sensor_power_release|temp_sensor_get_raw_value|efuse_hal_get_mac|efuse_hal_get_chip_ver_pkg|wifi_bt_common_module_enable|wifi_bt_common_module_disable|nvs_open|nvs_close|nvs_get_u32|nvs_set_u32|nvs_get_blob|nvs_set_blob|nvs_erase_all|nvs_commit|_lock_acquire|_lock_release|heap_caps_.*|xPortEnterCriticalTimeout|vPortExitCritical|xPortInIsrContext|xTaskCreatePinnedToCore|vTaskDelay|vTaskDelete|xTaskGetTickCount|xTaskGenericNotify|ulTaskGenericNotifyTake|xQueueGenericCreate|xQueueCreateCountingSemaphore|xQueueGenericSend|xQueueGenericSendFromISR|xQueueGiveFromISR|xQueueReceive|xQueueReceiveFromISR|xQueueSemaphoreTake|uxQueueMessagesWaiting|uxQueueSpacesAvailable|vPortYield|_frxt_setup_switch|xt_set_interrupt_handler|xt_ints_on|periph_module_enable|periph_module_disable|periph_module_reset|adc2_wifi_acquire|lwip_socket|lwip_sendto|lwip_close|ip4addr_aton)")
+        .allowlist_type(r"(esp_err_t|esp_log_level_t|esp_timer_handle_t|esp_timer_create_args_t|esp_reset_reason_t|esp_phy_modem_t|esp_phy_ant_gpio_config_t|esp_phy_ant_config_t|esp_phy_ant_mode_t|esp_phy_ant_t|esp_mac_type_t|intr_handle_t|intr_handler_t|gpio_config_t|gpio_mode_t|gpio_int_type_t|nvs_handle_t|nvs_open_mode_t|_lock_t|portMUX_TYPE|spinlock_t|TaskHandle_t|QueueHandle_t|SemaphoreHandle_t|BaseType_t|UBaseType_t|TickType_t|eNotifyAction|wifi_csi_config_t|wifi_csi_info_t|wifi_csi_cb_t|sockaddr|sockaddr_in|in_addr|socklen_t|periph_module_t|periph_interrupt_t|xt_handler)")
+        .allowlist_var(r"(ESP_OK|ESP_FAIL|ESP_ERR_.*|ESP_RST_BROWNOUT|ESP_INTR_FLAG_.*|ESP_MAC_.*|OPENMAC_.*|MALLOC_CAP_.*|portTICK_PERIOD_MS|configTICK_RATE_HZ|pdTRUE|pdFALSE|AF_INET|SOCK_DGRAM|IPPROTO_UDP|eIncrement|PERIPH_WIFI_MODULE|PERIPH_BT_MODULE|ETS_WIFI_MAC_INTR_SOURCE|ETS_WIFI_PWR_INTR_SOURCE|ETS_RWBLE_INTR_SOURCE|ETS_BT_BB_INTR_SOURCE|ETS_WMAC_INUM|PHY_MODEM_.*|RTC_CNTL_DIG_PWC_REG|RTC_CNTL_DIG_ISO_REG|SYSCON_WIFI_RST_EN_REG|DPORT_CORE_RST_EN_REG|ANT_SEL0_IDX|SOC_PM_.*|SOC_PHY_.*|SOC_DEEP_SLEEP_SUPPORTED|NVS_READONLY|NVS_READWRITE|GPIO_.*)");
 
     if let Ok(config_dir) = env::var("OPENMAC_CONFIG_DIR") {
         if !config_dir.is_empty() {

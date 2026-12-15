@@ -1,0 +1,12 @@
+menu "Bluetooth (disabled — replaced by pure-Rust openmac-ble)"
+    config BT_ENABLED
+        bool "Bluetooth"
+        default n
+        help
+            Proprietary Espressif Bluetooth stack is disabled; OpenMAC uses pure-Rust openmac-ble.
+
+    config BT_CONTROLLER_ONLY
+        bool "Controller only"
+        depends on BT_ENABLED
+        default n
+endmenu

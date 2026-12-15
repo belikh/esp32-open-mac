@@ -187,6 +187,7 @@ static const uint32_t APP_CONFIG_TICK_RATE_HZ = configTICK_RATE_HZ;
     }
 
     builder = builder
+        .clang_arg("-DMBEDTLS_CONFIG_FILE=\"mbedtls/esp_config.h\"")
         .clang_arg(format!("-I{}", esp_wifi_inc.display()))
         .clang_arg(format!("-I{}", mac_inc.display()));
 

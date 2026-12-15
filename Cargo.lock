@@ -195,6 +195,7 @@ name = "openmac-app"
 version = "0.1.0"
 dependencies = [
  "bindgen",
+ "openmac-ble",
  "openmac-coex",
  "openmac-csi",
  "openmac-hal",
@@ -202,6 +203,15 @@ dependencies = [
  "openmac-phy",
  "openmac-wifi",
  "rust_crate",
+]
+
+[[package]]
+name = "openmac-ble"
+version = "0.1.0"
+dependencies = [
+ "openmac-coex",
+ "openmac-idf-sys",
+ "openmac-phy",
 ]
 
 [[package]]
@@ -232,6 +242,7 @@ name = "openmac-firmware"
 version = "0.1.0"
 dependencies = [
  "openmac-app",
+ "openmac-ble",
  "openmac-coex",
  "openmac-crypto",
  "openmac-csi",

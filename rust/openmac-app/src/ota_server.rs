@@ -284,6 +284,7 @@ pub mod device {
         openmac_ota_consttime_eq(tok.as_ptr(), expected_c)
     }
 
+    #[inline(never)]
     unsafe fn handle_get_status(fd: c_int) {
         let running = bindings::esp_ota_get_running_partition();
         let desc = bindings::esp_app_get_description();
@@ -313,11 +314,34 @@ pub mod device {
             c"false".as_ptr()
         };
 
-        let mut body = [0 as c_char; 512];
+        let mut ble_st = openmac_ble::OpenmacBleStatus::default();
+        openmac_ble::openmac_ble_get_status(&mut ble_st);
+        let ble_inited_str = if ble_st.inited {
+            c"true".as_ptr()
+        } else {
+            c"false".as_ptr()
+        };
+        let ble_adv_str = if ble_st.adv_active {
+            c"true".as_ptr()
+        } else {
+            c"false".as_ptr()
+        };
+        let ble_scan_str = if ble_st.scan_active {
+            c"true".as_ptr()
+        } else {
+            c"false".as_ptr()
+        };
+        let ble_conn_str = if ble_st.connected {
+            c"true".as_ptr()
+        } else {
+            c"false".as_ptr()
+        };
+
+        let mut body = [0 as c_char; 1024];
         snprintf(
             body.as_mut_ptr(),
             body.len(),
-            c"{\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"node_id\":\"0x%04x\",\"partition\":\"%s\",\"version\":\"%s\",\"date\":\"%s\",\"time\":\"%s\",\"sha256\":\"%s\",\"pending_verify\":%s,\"uptime_s\":%lld,\"free_dma\":%lu,\"csi_enabled\":%s,\"ota_port\":%d}\n"
+            c"{\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"node_id\":\"0x%04x\",\"partition\":\"%s\",\"version\":\"%s\",\"date\":\"%s\",\"time\":\"%s\",\"sha256\":\"%s\",\"pending_verify\":%s,\"uptime_s\":%lld,\"free_dma\":%lu,\"csi_enabled\":%s,\"ota_port\":%d,\"ble_inited\":%s,\"ble_ver\":\"0x%08lx\",\"ble_mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ble_adv\":%s,\"ble_scan\":%s,\"ble_conn\":%s,\"ble_conn_cnt\":%lu,\"ble_conn_evt\":%lu,\"ble_conn_rx\":%lu,\"ble_conn_tx\":%lu,\"ble_gatt_rx\":%lu,\"ble_gatt_tx\":%lu,\"ble_events\":%lu,\"ble_scan_pkts\":%lu,\"ble_scan_devs\":%lu,\"ble_tx_irq\":%lu,\"ble_rx_irq\":%lu,\"ble_end_irq\":%lu,\"ble_skip_irq\":%lu,\"ble_err_irq\":%lu,\"ble_err_stat\":\"0x%08lx\",\"ble_fsm_err\":\"0x%08lx\"}\n"
                 .as_ptr(),
             mac[0] as c_uint,
             mac[1] as c_uint,
@@ -336,6 +360,33 @@ pub mod device {
             free_dma,
             csi_str,
             sdkconfig::CONFIG_OPENMAC_OTA_PORT as c_int,
+            ble_inited_str,
+            ble_st.rwble_version as c_ulong,
+            ble_st.bd_addr[0] as c_uint,
+            ble_st.bd_addr[1] as c_uint,
+            ble_st.bd_addr[2] as c_uint,
+            ble_st.bd_addr[3] as c_uint,
+            ble_st.bd_addr[4] as c_uint,
+            ble_st.bd_addr[5] as c_uint,
+            ble_adv_str,
+            ble_scan_str,
+            ble_conn_str,
+            ble_st.conn_count as c_ulong,
+            ble_st.conn_events as c_ulong,
+            ble_st.conn_rx_pkts as c_ulong,
+            ble_st.conn_tx_pkts as c_ulong,
+            ble_st.gatt_rx as c_ulong,
+            ble_st.gatt_tx as c_ulong,
+            ble_st.adv_events as c_ulong,
+            ble_st.scan_pkts as c_ulong,
+            ble_st.scan_devs as c_ulong,
+            ble_st.tx_irq as c_ulong,
+            ble_st.rx_irq as c_ulong,
+            ble_st.end_irq as c_ulong,
+            ble_st.skip_irq as c_ulong,
+            ble_st.err_irq as c_ulong,
+            ble_st.last_err_stat as c_ulong,
+            ble_st.last_fsm_err as c_ulong,
         );
 
         send_http_response(
@@ -347,6 +398,103 @@ pub mod device {
         );
     }
 
+    #[inline(never)]
+    unsafe fn handle_get_ble_scan(fd: c_int) {
+        let mut st = openmac_ble::OpenmacBleStatus::default();
+        openmac_ble::openmac_ble_get_status(&mut st);
+
+        let mut entries = [openmac_ble::BleScanEntry::default(); openmac_ble::MAX_SCAN_DEVICES];
+        let count = openmac_ble::openmac_ble_scan_snapshot(entries.as_mut_ptr(), entries.len());
+
+        const BUF_LEN: usize = 2048;
+        let buf = malloc(BUF_LEN) as *mut c_char;
+        if buf.is_null() {
+            send_http_response(
+                fd,
+                500,
+                c"Internal Server Error".as_ptr(),
+                c"application/json".as_ptr(),
+                c"{\"ok\":false,\"error\":\"out of memory\"}\n".as_ptr(),
+            );
+            return;
+        }
+
+        let mut pos: usize = 0;
+        let n = snprintf(
+            buf.add(pos),
+            BUF_LEN - pos,
+            c"{\"active\":%s,\"pkts\":%lu,\"devices\":[".as_ptr(),
+            if st.scan_active { c"true".as_ptr() } else { c"false".as_ptr() },
+            st.scan_pkts as c_ulong,
+        );
+        if n > 0 {
+            pos += (n as usize).min(BUF_LEN - 1 - pos);
+        }
+
+        for (i, entry) in entries.iter().take(count).enumerate() {
+            let mut safe_name = [0 as c_char; openmac_ble::MAX_SCAN_NAME_LEN * 2 + 1];
+            let mut sp = 0usize;
+            let nlen = (entry.name_len as usize).min(openmac_ble::MAX_SCAN_NAME_LEN);
+            for j in 0..nlen {
+                let b = entry.name[j];
+                if b == b'"' || b == b'\\' {
+                    safe_name[sp] = b'\\' as c_char;
+                    sp += 1;
+                    safe_name[sp] = b as c_char;
+                    sp += 1;
+                } else if (0x20..=0x7e).contains(&b) {
+                    safe_name[sp] = b as c_char;
+                    sp += 1;
+                }
+            }
+            safe_name[sp] = 0;
+
+            let rem = BUF_LEN.saturating_sub(pos);
+            if rem < 160 {
+                break;
+            }
+            let w = snprintf(
+                buf.add(pos),
+                rem,
+                c"%s{\"addr\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"random\":%s,\"pdu\":%u,\"rssi\":%d,\"ch\":%u,\"cnt\":%lu,\"name\":\"%s\"}"
+                    .as_ptr(),
+                if i > 0 { c",".as_ptr() } else { c"".as_ptr() },
+                entry.addr[0] as c_uint,
+                entry.addr[1] as c_uint,
+                entry.addr[2] as c_uint,
+                entry.addr[3] as c_uint,
+                entry.addr[4] as c_uint,
+                entry.addr[5] as c_uint,
+                if entry.addr_random { c"true".as_ptr() } else { c"false".as_ptr() },
+                entry.pdu_type as c_uint,
+                entry.rssi as c_int,
+                entry.channel as c_uint,
+                entry.count as c_ulong,
+                safe_name.as_ptr(),
+            );
+            if w > 0 {
+                pos += (w as usize).min(rem - 1);
+            }
+        }
+
+        let rem = BUF_LEN.saturating_sub(pos);
+        if rem > 3 {
+            let _ = snprintf(buf.add(pos), rem, c"]}\n".as_ptr());
+        } else {
+            *buf.add(BUF_LEN - 1) = 0;
+        }
+
+        send_http_response(
+            fd,
+            200,
+            c"OK".as_ptr(),
+            c"application/json".as_ptr(),
+            buf as *const c_char,
+        );
+        free(buf as *mut c_void);
+    }
+
+    #[inline(never)]
     unsafe fn handle_post_ota(
         fd: c_int,
         headers: *const c_char,
@@ -700,6 +848,7 @@ pub mod device {
         bindings::esp_restart();
     }
 
+    #[inline(never)]
     unsafe fn handle_post_cmd(
         fd: c_int,
         headers: *const c_char,
@@ -812,6 +961,7 @@ pub mod device {
         );
     }
 
+    #[inline(never)]
     unsafe fn handle_client(fd: c_int) {
         let mut tv: bindings::timeval = mem::zeroed();
         tv.tv_sec = 5;
@@ -901,6 +1051,10 @@ pub mod device {
             && strcmp(path.as_ptr(), c"/status".as_ptr()) == 0
         {
             handle_get_status(fd);
+        } else if strcmp(method.as_ptr(), c"GET".as_ptr()) == 0
+            && strcmp(path.as_ptr(), c"/ble/scan".as_ptr()) == 0
+        {
+            handle_get_ble_scan(fd);
         } else if strcmp(method.as_ptr(), c"POST".as_ptr()) == 0
             && strcmp(path.as_ptr(), c"/ota".as_ptr()) == 0
         {
@@ -1092,7 +1246,7 @@ pub mod device {
         let ok = bindings::xTaskCreatePinnedToCore(
             Some(openmac_ota_task),
             c"openmac_ota".as_ptr(),
-            6144,
+            8192,
             ptr::null_mut(),
             4,
             S_OTA_TASK.get(),
