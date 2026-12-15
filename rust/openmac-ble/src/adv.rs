@@ -226,7 +226,7 @@ unsafe fn configure_adv_cs_and_txdesc(ad: &[u8], connectable: bool) {
     // FORMAT = 4 (LDC ADV), PTI_EN = 1 (bit 10)
     cs.set_cntl(CS_FORMAT_LDC_ADV | (1 << 10));
     cs.set_adv_linkcntl(0, false);
-    cs.set_thrcntl_ratecntl(0x1100); // RXTHR=1, TXTHR=1, 1M PHY
+    cs.set_thrcntl_ratecntl(0); // 1M PHY TX/RX
     cs.set_bdaddr(&mac);
     cs.set_syncword(BLE_ADV_ACCESS_ADDRESS);
     cs.set_crcinit(BLE_ADV_CRC_INIT);

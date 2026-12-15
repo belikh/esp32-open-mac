@@ -119,7 +119,6 @@ unsafe extern "C" fn rwble_isr(_arg: *mut c_void) {
         S_SKIP_IRQ.fetch_add(1, Ordering::Relaxed);
     }
     if (stat & INT_ERROR) != 0 {
-        write32(ERRORTYPESTAT, 0xffff_ffff); // write-1-to-clear all error bits
         let err = read32(ERRORTYPESTAT);
         S_LAST_ERR_STAT.store(err, Ordering::Relaxed);
         S_LAST_FSM_ERR.store(read32(FSMERR_REG), Ordering::Relaxed);
@@ -255,9 +254,8 @@ pub unsafe fn ble_hw_init() -> i32 {
             }
         }
 
-        // 8. Clear pending IRQs, clear any stale BLE error, enable RX/TX/END/SKIP/ERROR IRQs, and enable RW-BLE core
+        // 8. Clear pending IRQs, enable RX/TX/END/SKIP/ERROR IRQs, and enable RW-BLE core
         write32(INTACK0, 0xffff_ffff);
-        write32(ERRORTYPESTAT, 0xffff_ffff);
         write32(
             INTCNTL0,
             INT_RX | INT_TX | INT_ENDEVT | INT_SKIPEVT | INT_ERROR,
