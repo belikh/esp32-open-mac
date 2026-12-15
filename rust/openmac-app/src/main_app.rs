@@ -1336,7 +1336,7 @@ pub mod device {
             let cli_ok = bindings::xTaskCreatePinnedToCore(
                 Some(openmac_cli_task),
                 c"openmac_cli".as_ptr(),
-                4096,
+                8192,
                 ptr::null_mut(),
                 4,
                 ptr::null_mut(),
