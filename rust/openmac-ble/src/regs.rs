@@ -49,6 +49,7 @@ pub const PRAND1: u32 = RWBLE_BASE + 0x17c;
 pub const EM_EN0: u32 = RWBLE_BASE + 0x2c4;
 pub const EM_EN1: u32 = RWBLE_BASE + 0x2c8;
 pub const RXBUF_THRESH: u32 = RWBLE_BASE + 0x2d4;
+pub const FSMERR_REG: u32 = RWBLE_BASE + 0x2dc;
 pub const EM_EN2: u32 = RWBLE_BASE + 0x300;
 
 pub const EXPECTED_VERSION_S3: u32 = 0x0900_1b00;

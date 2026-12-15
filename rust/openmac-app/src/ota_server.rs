@@ -331,12 +331,17 @@ pub mod device {
         } else {
             c"false".as_ptr()
         };
+        let ble_conn_str = if ble_st.connected {
+            c"true".as_ptr()
+        } else {
+            c"false".as_ptr()
+        };
 
-        let mut body = [0 as c_char; 896];
+        let mut body = [0 as c_char; 1024];
         snprintf(
             body.as_mut_ptr(),
             body.len(),
-            c"{\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"node_id\":\"0x%04x\",\"partition\":\"%s\",\"version\":\"%s\",\"date\":\"%s\",\"time\":\"%s\",\"sha256\":\"%s\",\"pending_verify\":%s,\"uptime_s\":%lld,\"free_dma\":%lu,\"csi_enabled\":%s,\"ota_port\":%d,\"ble_inited\":%s,\"ble_ver\":\"0x%08lx\",\"ble_mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ble_adv\":%s,\"ble_scan\":%s,\"ble_events\":%lu,\"ble_scan_pkts\":%lu,\"ble_scan_devs\":%lu,\"ble_tx_irq\":%lu,\"ble_rx_irq\":%lu,\"ble_end_irq\":%lu,\"ble_skip_irq\":%lu,\"ble_err_irq\":%lu,\"ble_err_stat\":\"0x%08lx\"}\n"
+            c"{\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"node_id\":\"0x%04x\",\"partition\":\"%s\",\"version\":\"%s\",\"date\":\"%s\",\"time\":\"%s\",\"sha256\":\"%s\",\"pending_verify\":%s,\"uptime_s\":%lld,\"free_dma\":%lu,\"csi_enabled\":%s,\"ota_port\":%d,\"ble_inited\":%s,\"ble_ver\":\"0x%08lx\",\"ble_mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ble_adv\":%s,\"ble_scan\":%s,\"ble_conn\":%s,\"ble_conn_cnt\":%lu,\"ble_conn_evt\":%lu,\"ble_conn_rx\":%lu,\"ble_conn_tx\":%lu,\"ble_gatt_rx\":%lu,\"ble_gatt_tx\":%lu,\"ble_events\":%lu,\"ble_scan_pkts\":%lu,\"ble_scan_devs\":%lu,\"ble_tx_irq\":%lu,\"ble_rx_irq\":%lu,\"ble_end_irq\":%lu,\"ble_skip_irq\":%lu,\"ble_err_irq\":%lu,\"ble_err_stat\":\"0x%08lx\",\"ble_fsm_err\":\"0x%08lx\"}\n"
                 .as_ptr(),
             mac[0] as c_uint,
             mac[1] as c_uint,
@@ -365,6 +370,13 @@ pub mod device {
             ble_st.bd_addr[5] as c_uint,
             ble_adv_str,
             ble_scan_str,
+            ble_conn_str,
+            ble_st.conn_count as c_ulong,
+            ble_st.conn_events as c_ulong,
+            ble_st.conn_rx_pkts as c_ulong,
+            ble_st.conn_tx_pkts as c_ulong,
+            ble_st.gatt_rx as c_ulong,
+            ble_st.gatt_tx as c_ulong,
             ble_st.adv_events as c_ulong,
             ble_st.scan_pkts as c_ulong,
             ble_st.scan_devs as c_ulong,
@@ -374,6 +386,7 @@ pub mod device {
             ble_st.skip_irq as c_ulong,
             ble_st.err_irq as c_ulong,
             ble_st.last_err_stat as c_ulong,
+            ble_st.last_fsm_err as c_ulong,
         );
 
         send_http_response(

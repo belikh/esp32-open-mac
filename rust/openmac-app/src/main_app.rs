@@ -644,7 +644,7 @@ pub mod device {
   csi gain lock <idx>|auto | sweep ht20|ht40|off | loop on|off\n\
   csi rate <peer_ms> [global_ms] | filter probe|ht|all | beacon <ms> | probe [ht20|ht40] [n]\n\
   ota status | confirm\n\
-  ble status | init | adv on [name] | adv off\n\
+  ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on|off|list\n\
   reboot\n"
                 .as_ptr(),
         );
@@ -1120,7 +1120,7 @@ pub mod device {
                 let mut st = openmac_ble::OpenmacBleStatus::default();
                 openmac_ble::openmac_ble_get_status(&mut st);
                 printf(
-                    c"ble: inited=%d ver=0x%08lx mac=%02x:%02x:%02x:%02x:%02x:%02x adv=%d scan=%d events=%lu scan_pkts=%lu scan_devs=%lu tx_irq=%lu rx_irq=%lu end_irq=%lu skip_irq=%lu err_irq=%lu err_stat=0x%08lx\n"
+                    c"ble: inited=%d ver=0x%08lx mac=%02x:%02x:%02x:%02x:%02x:%02x adv=%d scan=%d conn=%d conn_cnt=%lu conn_evt=%lu conn_rx=%lu conn_tx=%lu gatt_rx=%lu gatt_tx=%lu events=%lu scan_pkts=%lu scan_devs=%lu tx_irq=%lu rx_irq=%lu end_irq=%lu skip_irq=%lu err_irq=%lu err_stat=0x%08lx fsm_err=0x%08lx\n"
                         .as_ptr(),
                     if st.inited { 1 } else { 0 } as c_int,
                     st.rwble_version as c_ulong,
@@ -1132,6 +1132,13 @@ pub mod device {
                     st.bd_addr[5] as c_uint,
                     if st.adv_active { 1 } else { 0 } as c_int,
                     if st.scan_active { 1 } else { 0 } as c_int,
+                    if st.connected { 1 } else { 0 } as c_int,
+                    st.conn_count as c_ulong,
+                    st.conn_events as c_ulong,
+                    st.conn_rx_pkts as c_ulong,
+                    st.conn_tx_pkts as c_ulong,
+                    st.gatt_rx as c_ulong,
+                    st.gatt_tx as c_ulong,
                     st.adv_events as c_ulong,
                     st.scan_pkts as c_ulong,
                     st.scan_devs as c_ulong,
@@ -1141,6 +1148,7 @@ pub mod device {
                     st.skip_irq as c_ulong,
                     st.err_irq as c_ulong,
                     st.last_err_stat as c_ulong,
+                    st.last_fsm_err as c_ulong,
                 );
             } else if strcmp(argv[1], c"init".as_ptr()) == 0 {
                 let err = openmac_ble::openmac_ble_init();
@@ -1194,8 +1202,22 @@ pub mod device {
                 } else {
                     printf(c"usage: ble scan on | off | list\n".as_ptr());
                 }
+            } else if strcmp(argv[1], c"gatt".as_ptr()) == 0 && argc >= 3 {
+                if strcmp(argv[2], c"on".as_ptr()) == 0 {
+                    let name = if argc >= 4 { argv[3] } else { ptr::null() };
+                    let err = openmac_ble::openmac_ble_gatt_start(name);
+                    printf(c"ble gatt on: %d\n".as_ptr(), err as c_int);
+                } else if strcmp(argv[2], c"off".as_ptr()) == 0 {
+                    openmac_ble::openmac_ble_gatt_stop();
+                    printf(c"ble gatt off: ok\n".as_ptr());
+                } else {
+                    printf(c"usage: ble gatt on [name] | off\n".as_ptr());
+                }
+            } else if strcmp(argv[1], c"notify".as_ptr()) == 0 && argc >= 3 {
+                let err = openmac_ble::openmac_ble_gatt_notify(argv[2]);
+                printf(c"ble notify: %d\n".as_ptr(), err as c_int);
             } else {
-                printf(c"usage: ble status | init | adv on [name] | adv off | scan on | scan off | scan list\n".as_ptr());
+                printf(c"usage: ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on | scan off | scan list\n".as_ptr());
             }
         } else if strcmp(argv[0], c"reboot".as_ptr()) == 0 {
             printf(c"rebooting...\n".as_ptr());

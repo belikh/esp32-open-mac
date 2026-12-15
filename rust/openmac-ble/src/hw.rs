@@ -4,6 +4,8 @@ use core::cell::UnsafeCell;
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 use core::ffi::c_void;
 use core::ptr;
+#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
+use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
@@ -40,10 +42,19 @@ pub struct OpenmacBleStatus {
     pub skip_irq: u32,
     pub err_irq: u32,
     pub last_err_stat: u32,
+    pub last_fsm_err: u32,
     pub adv_events: u32,
     pub scan_pkts: u32,
     pub scan_devs: u32,
     pub bd_addr: [u8; 6],
+    pub connectable: bool,
+    pub connected: bool,
+    pub conn_count: u32,
+    pub conn_events: u32,
+    pub conn_rx_pkts: u32,
+    pub conn_tx_pkts: u32,
+    pub gatt_rx: u32,
+    pub gatt_tx: u32,
 }
 
 static S_INITED: AtomicBool = AtomicBool::new(false);
@@ -54,6 +65,7 @@ pub(crate) static S_END_IRQ: AtomicU32 = AtomicU32::new(0);
 pub(crate) static S_SKIP_IRQ: AtomicU32 = AtomicU32::new(0);
 pub(crate) static S_ERR_IRQ: AtomicU32 = AtomicU32::new(0);
 pub(crate) static S_LAST_ERR_STAT: AtomicU32 = AtomicU32::new(0);
+pub(crate) static S_LAST_FSM_ERR: AtomicU32 = AtomicU32::new(0);
 pub(crate) static S_ADV_EVENTS: AtomicU32 = AtomicU32::new(0);
 pub(crate) static S_ADV_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -62,6 +74,18 @@ static S_BD_ADDR: SyncCell<[u8; 6]> = SyncCell::new([0; 6]);
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 static S_INTR_HANDLE: SyncCell<openmac_idf_sys::raw::intr_handle_t> =
     SyncCell::new(ptr::null_mut());
+#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
+pub(crate) static S_BLE_TASK_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
+extern "C" {
+    fn vTaskGenericNotifyGiveFromISR(
+        xTaskToNotify: *mut c_void,
+        uxIndexToNotify: u32,
+        pxHigherPriorityTaskWoken: *mut i32,
+    );
+    fn _frxt_setup_switch();
+}
 
 #[inline(always)]
 pub(crate) unsafe fn em_pools() -> &'static mut EmPools {
@@ -97,7 +121,18 @@ unsafe extern "C" fn rwble_isr(_arg: *mut c_void) {
     if (stat & INT_ERROR) != 0 {
         let err = read32(ERRORTYPESTAT);
         S_LAST_ERR_STAT.store(err, Ordering::Relaxed);
+        S_LAST_FSM_ERR.store(read32(FSMERR_REG), Ordering::Relaxed);
         S_ERR_IRQ.fetch_add(1, Ordering::Relaxed);
+    }
+    if (stat & (INT_RX | INT_ENDEVT | INT_SKIPEVT)) != 0 {
+        let h = S_BLE_TASK_HANDLE.load(Ordering::Relaxed);
+        if !h.is_null() {
+            let mut woken: i32 = 0;
+            vTaskGenericNotifyGiveFromISR(h, 0, &mut woken);
+            if woken != 0 {
+                _frxt_setup_switch();
+            }
+        }
     }
 }
 
@@ -248,9 +283,18 @@ pub fn ble_hw_status() -> OpenmacBleStatus {
         skip_irq: S_SKIP_IRQ.load(Ordering::Relaxed),
         err_irq: S_ERR_IRQ.load(Ordering::Relaxed),
         last_err_stat: S_LAST_ERR_STAT.load(Ordering::Relaxed),
+        last_fsm_err: S_LAST_FSM_ERR.load(Ordering::Relaxed),
         adv_events: S_ADV_EVENTS.load(Ordering::Relaxed),
         scan_pkts: crate::scan::S_SCAN_PKTS.load(Ordering::Relaxed),
         scan_devs: crate::scan::scan_device_count(),
         bd_addr: mac,
+        connectable: crate::adv::S_ADV_CONNECTABLE.load(Ordering::Acquire),
+        connected: crate::conn::S_CONNECTED.load(Ordering::Acquire),
+        conn_count: crate::conn::S_CONN_COUNT.load(Ordering::Relaxed),
+        conn_events: crate::conn::S_CONN_EVENTS.load(Ordering::Relaxed),
+        conn_rx_pkts: crate::conn::S_CONN_RX_PKTS.load(Ordering::Relaxed),
+        conn_tx_pkts: crate::conn::S_CONN_TX_PKTS.load(Ordering::Relaxed),
+        gatt_rx: crate::gatt::S_GATT_RX.load(Ordering::Relaxed),
+        gatt_tx: crate::gatt::S_GATT_TX.load(Ordering::Relaxed),
     }
 }

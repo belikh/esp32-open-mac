@@ -16,6 +16,8 @@ pub const EM_RXDESC_OFFSET: u16 = 0x1000;
 pub const EM_TXDESC_OFFSET: u16 = 0x1400;
 pub const EM_ADV_DATA_OFFSET: u16 = 0x1c00;
 pub const EM_SCAN_RSP_OFFSET: u16 = 0x2000;
+pub const EM_CONN_TXBUF0_OFFSET: u16 = EM_SCAN_RSP_OFFSET + 0x40;
+pub const EM_CONN_TXBUF1_OFFSET: u16 = EM_SCAN_RSP_OFFSET + 0x80;
 pub const EM_RXBUF_BASE_OFFSET: u16 = 0x7800;
 
 pub const EM_ET_COUNT: usize = 16;
@@ -91,6 +93,10 @@ impl ControlStruct {
         self.words[1] = (1u16 << 11) | tx_add | ((cs_idx as u16) & 0x1f);
     }
     #[inline(always)]
+    pub fn set_conn_linkcntl(&mut self, cs_idx: u8) {
+        self.words[1] = (1u16 << 11) | ((cs_idx as u16) & 0x1f);
+    }
+    #[inline(always)]
     pub fn set_thrcntl_ratecntl(&mut self, val: u16) {
         self.words[2] = val;
     }
@@ -143,6 +149,24 @@ impl ControlStruct {
     #[inline(always)]
     pub fn set_advchmap(&mut self, chmap: u8) {
         self.words[19] = (self.words[19] & !0x00e0) | (((chmap as u16) & 0x07) << 5);
+    }
+    #[inline(always)]
+    pub fn set_chmap(&mut self, chm: &[u8; 5]) {
+        self.words[17] = u16::from_le_bytes([chm[0], chm[1]]);
+        self.words[18] = u16::from_le_bytes([chm[2], chm[3]]);
+        self.words[19] = (chm[4] & 0x1f) as u16;
+    }
+    #[inline(always)]
+    pub fn set_maxrxbyte(&mut self, bytes: u16) {
+        self.words[20] = bytes;
+    }
+    #[inline(always)]
+    pub fn set_conn_maxrxtime(&mut self, val: u16) {
+        self.words[21] = val;
+    }
+    #[inline(always)]
+    pub fn set_evtcnt(&mut self, cnt: u16) {
+        self.words[40] = cnt;
     }
 }
 
@@ -234,6 +258,14 @@ pub const fn pack_adv_txph(pdu_type: u8, tx_add_random: bool, ad_len: u8) -> u16
     let len_field = ((ad_len as u16) + 6) << 8;
     let tx_add = if tx_add_random { 1u16 << 6 } else { 0 };
     len_field | tx_add | ((pdu_type as u16) & 0x0f)
+}
+
+/// Pack a BLE Data Channel `TXDESC` header (`txphce`).
+///
+/// `llid`: `1` = Empty/L2CAP Continuation, `2` = L2CAP Start, `3` = LLCP Control.
+#[inline(always)]
+pub const fn pack_data_txph(llid: u8, md: bool, len: u8) -> u16 {
+    ((len as u16) << 8) | if md { 1u16 << 4 } else { 0 } | ((llid as u16) & 0x03)
 }
 
 /// Runtime pointers to DMA-allocated Exchange Memory regions.

@@ -2,19 +2,14 @@
 //! and the Exchange Memory `RXDESC` DMA ring.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use openmac_idf_sys::rtos::Spinlock;
 
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
-use core::ptr;
-
-#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 use crate::adv::{ensure_ble_task_started, BLE_ADV_ACCESS_ADDRESS, BLE_ADV_CRC_INIT};
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
-use crate::em::{
-    rxdesc_em_offset, CS_CNTL_RXBCN, CS_FORMAT_PASSIVE_SCAN, EM_RXDESC_COUNT,
-};
+use crate::em::{CS_CNTL_RXBCN, CS_FORMAT_PASSIVE_SCAN};
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 use crate::hw::{bd_addr_ref, ble_schedule_et, em_pools};
 use crate::hw::ble_hw_init;
@@ -162,14 +157,12 @@ static S_SCAN_TABLE: SyncTable = SyncTable(UnsafeCell::new(ScanTable::new()));
 pub(crate) static S_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) static S_SCAN_PKTS: AtomicU32 = AtomicU32::new(0);
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
-static S_RX_CUR: AtomicUsize = AtomicUsize::new(0);
-#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 static S_SCAN_CH_IDX: AtomicU8 = AtomicU8::new(0);
 
 #[cfg(not(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3)))]
 #[allow(dead_code)]
 fn _keep_atomics_referenced() {
-    let _ = (AtomicUsize::new(0), AtomicU8::new(0));
+    let _ = AtomicU8::new(0);
 }
 
 pub(crate) fn scan_device_count() -> u32 {
@@ -199,49 +192,14 @@ unsafe fn configure_scan_cs(win_hs: u16) {
 }
 
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
-pub(crate) unsafe fn ble_scan_drain_rx() {
-    let pools = em_pools();
-    if !pools.is_allocated() {
-        return;
+pub(crate) fn ingest_scan_rx(rxphadv: u16, rxchass: u16, raw: &[u8]) {
+    let mut entry = BleScanEntry::default();
+    if parse_legacy_adv_rx(rxphadv, rxchass, raw, &mut entry) {
+        S_SCAN_LOCK.enter();
+        unsafe { (*S_SCAN_TABLE.0.get()).upsert(&entry) };
+        S_SCAN_LOCK.exit();
+        S_SCAN_PKTS.fetch_add(1, Ordering::Relaxed);
     }
-
-    let mut cur = S_RX_CUR.load(Ordering::Relaxed) % EM_RXDESC_COUNT;
-    for _ in 0..EM_RXDESC_COUNT {
-        let rx = pools.rxdesc_mut(cur);
-        let rxptr = ptr::read_volatile(&(*rx).rxptr);
-        if (rxptr & 0x8000) == 0 {
-            break;
-        }
-
-        let rxstat = ptr::read_volatile(&(*rx).rxstat);
-        let rxphadv = ptr::read_volatile(&(*rx).rxphadv);
-        let rxchass = ptr::read_volatile(&(*rx).rxchass);
-
-        // Bits [4:0] = SYNCERR | RXTIMEERR | LENERR | CRCERR | MICERR
-        if (rxstat & 0x001f) == 0 {
-            let mut raw = [0u8; 37];
-            let pdu_len = ((rxphadv >> 8) & 0x00ff) as usize;
-            let copy_len = pdu_len.min(raw.len());
-            let buf_ptr = pools.rx_bufs[cur];
-            for i in 0..copy_len {
-                raw[i] = ptr::read_volatile(buf_ptr.add(i));
-            }
-            let mut entry = BleScanEntry::default();
-            if parse_legacy_adv_rx(rxphadv, rxchass, &raw[..copy_len], &mut entry) {
-                S_SCAN_LOCK.enter();
-                (*S_SCAN_TABLE.0.get()).upsert(&entry);
-                S_SCAN_LOCK.exit();
-                S_SCAN_PKTS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        // Hand RXDESC[cur] back to hardware (clear bit 15 RXDONE)
-        let next_idx = (cur + 1) % EM_RXDESC_COUNT;
-        ptr::write_volatile(&mut (*rx).rxstat, 0);
-        ptr::write_volatile(&mut (*rx).rxptr, rxdesc_em_offset(next_idx));
-        cur = next_idx;
-    }
-    S_RX_CUR.store(cur, Ordering::Relaxed);
 }
 
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
