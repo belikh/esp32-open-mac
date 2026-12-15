@@ -120,6 +120,7 @@ unsafe extern "C" fn rwble_isr(_arg: *mut c_void) {
     }
     if (stat & INT_ERROR) != 0 {
         let err = read32(ERRORTYPESTAT);
+        write32(ERRORTYPESTAT, err); // write-1-to-clear error register
         S_LAST_ERR_STAT.store(err, Ordering::Relaxed);
         S_LAST_FSM_ERR.store(read32(FSMERR_REG), Ordering::Relaxed);
         S_ERR_IRQ.fetch_add(1, Ordering::Relaxed);
