@@ -648,24 +648,10 @@ CONFIG_APPTRACE_LOCK_ENABLE=y
 # end of Application Level Tracing
 
 #
-# Bluetooth
+# Bluetooth (disabled — replaced by pure-Rust openmac-ble)
 #
-
-#
-# Common Options
-#
-
-#
-# BLE Log
-#
-# CONFIG_BLE_LOG_ENABLED is not set
-# end of BLE Log
-
-# CONFIG_BT_BLE_LOG_SPI_OUT_ENABLED is not set
-# CONFIG_BT_BLE_LOG_UHCI_OUT_ENABLED is not set
-# CONFIG_BT_LE_USED_MEM_STATISTICS_ENABLED is not set
-# end of Common Options
-# end of Bluetooth
+# CONFIG_BT_ENABLED is not set
+# end of Bluetooth (disabled — replaced by pure-Rust openmac-ble)
 
 #
 # Console Library
@@ -2261,8 +2247,18 @@ CONFIG_OPENMAC_BENCH_CLI=y
 #
 # Coexistence & PTI
 #
+CONFIG_OPENMAC_BLE_ENABLE=y
 CONFIG_OPENMAC_COEX_PTI_ENABLE=y
 # end of Coexistence & PTI
+
+#
+# OTA & Remote Control
+#
+CONFIG_OPENMAC_OTA_ENABLE=y
+CONFIG_OPENMAC_OTA_PORT=8080
+CONFIG_OPENMAC_OTA_TOKEN=""
+CONFIG_OPENMAC_OTA_CONFIRM_DELAY_S=8
+# end of OTA & Remote Control
 # end of OpenMAC Network & Mesh Configuration
 # end of Component config
 
