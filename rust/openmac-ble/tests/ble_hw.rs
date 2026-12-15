@@ -187,9 +187,9 @@ fn connect_ind_parser_and_anchor_math() {
     assert_eq!(hs, 0x0fff_ffff);
     assert_eq!(hus, (624 - 106 - 600 + 625) as u16);
 
-    // first_conn_anchor: adds 624 hus (+1 hs, -1 hus) + 4 + win_offset + win_size/2
+    // first_conn_anchor: adds 624 hus (+1 hs, -1 hus) + 4 + win_offset (window start, not centre)
     let (t_hs, t_hus) = first_conn_anchor(100, 10, 16, 8);
-    assert_eq!(t_hs, 100 + 1 + 4 + 16 + 4);
+    assert_eq!(t_hs, 100 + 1 + 4 + 16);
     assert_eq!(t_hus, 9);
 
     // CSA#1 unmapped channel wraps mod 37

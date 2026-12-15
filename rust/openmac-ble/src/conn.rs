@@ -121,8 +121,14 @@ pub const fn rx_sync_to_anchor(
     (hs, hus as u16)
 }
 
-/// Compute Event 0 target anchor `(target_hs, target_hus)` at the centre of the
-/// first transmit window from `CONNECT_IND` RX sync anchor `(sync_hs, sync_hus)`.
+/// Compute Event 0 target anchor `(target_hs, target_hus)` from `CONNECT_IND`
+/// RX sync anchor `(sync_hs, sync_hus)`.
+///
+/// Per Bluetooth Core Spec Vol 6 Part B §2.3.3.1 the slave's first receive
+/// window opens at `transmitWindowDelay + winOffset` after the anchor point.
+/// Event 0 is anchored at the *start* of that window (`win_offset`), not the
+/// middle — the Central transmits its first packet at window start, so the
+/// slave must be listening then.
 ///
 /// On 1M PHY, `CONNECT_IND` remainder after AA is 312 us (`624` half-us) and
 /// `transmitWindowDelay` is 1.25 ms (`4` half-slots).
@@ -130,7 +136,7 @@ pub const fn first_conn_anchor(
     sync_hs: u32,
     sync_hus: u16,
     win_offset_hs: u16,
-    win_size_hs: u16,
+    _win_size_hs: u16,
 ) -> (u32, u16) {
     let mut hs = sync_hs;
     let mut hus = (sync_hus as i32) + 624;
@@ -141,7 +147,6 @@ pub const fn first_conn_anchor(
     let target_hs = hs
         .wrapping_add(4)
         .wrapping_add(win_offset_hs as u32)
-        .wrapping_add((win_size_hs / 2) as u32)
         & SLOTCLK_MASK;
     (target_hs, hus as u16)
 }

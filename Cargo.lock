@@ -209,7 +209,6 @@ dependencies = [
 name = "openmac-ble"
 version = "0.1.0"
 dependencies = [
- "openmac-coex",
  "openmac-idf-sys",
  "openmac-phy",
 ]
