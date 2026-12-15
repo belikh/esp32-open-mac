@@ -112,10 +112,10 @@ unsafe extern "C" fn ble_sched_task(_arg: *mut core::ffi::c_void) {
                     let tx0 = pools.txdesc_mut(0);
                     ptr::write_volatile(
                         &mut (*tx0).txptr,
-                        if connectable {
-                            0x8000 | txdesc_em_offset(1) // HW owns TXDESC[1]
+                        0x8000 | if connectable {
+                            txdesc_em_offset(1) // HW owns TXDESC[1]
                         } else {
-                            0
+                            0 // HW owns TXDESC[0], last descriptor
                         },
                     );
                     if connectable {
