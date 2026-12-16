@@ -7,6 +7,7 @@ pub mod device {
     use crate::mac::device::{
         openmac_init_mac_addresses, openmac_mesh_set_dhcp, openmac_mesh_set_static_ip,
         openmac_netif_print_status, openmac_netif_set_mesh_active, openmac_netif_start,
+        openmac_netif_up,
         openmac_ping_host,
     };
     use crate::ota_server::device::{
@@ -1305,6 +1306,10 @@ pub mod device {
 
         openmac_init_mac_addresses();
         esp_error_check(openmac_netif_start(), c"openmac_netif_start()".as_ptr());
+
+        // Start both mesh and AP interfaces simultaneously so the device
+        // can mesh on mesh.jupiter.au while bridging clients on iot.jupiter.au.
+        openmac_netif_up(bindings::rs_mac_interface_type_t_AP_2_MAC_INTERFACE_TYPE);
 
         let mut wifi_cfg: bindings::wifi_init_config_t = mem::zeroed();
         wifi_cfg.magic = openmac_wifi::bindings::OPENMAC_WIFI_INIT_CONFIG_MAGIC;
