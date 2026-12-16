@@ -1310,6 +1310,7 @@ pub mod device {
         // Start both mesh and AP interfaces simultaneously so the device
         // can mesh on mesh.jupiter.au while bridging clients on iot.jupiter.au.
         openmac_netif_up(bindings::rs_mac_interface_type_t_AP_2_MAC_INTERFACE_TYPE);
+        openmac_netif_up(bindings::rs_mac_interface_type_t_MESH_1_MAC_INTERFACE_TYPE);
 
         let mut wifi_cfg: bindings::wifi_init_config_t = mem::zeroed();
         wifi_cfg.magic = openmac_wifi::bindings::OPENMAC_WIFI_INIT_CONFIG_MAGIC;
@@ -1323,6 +1324,21 @@ pub mod device {
             {
                 esp_error_check(esp_wifi_connect(), c"esp_wifi_connect()".as_ptr());
             }
+        } else {
+            // Auto-start mesh on boot using sdkconfig mesh ID and passphrase
+            openmac_netif_set_mesh_active(true);
+            let mesh_sec = if sdkconfig::CONFIG_OPENMAC_HT40_ENABLE {
+                if sdkconfig::CONFIG_OPENMAC_MESH_CHANNEL <= 9 {
+                    bindings::wifi_second_chan_t_WIFI_SECOND_CHAN_ABOVE
+                } else {
+                    bindings::wifi_second_chan_t_WIFI_SECOND_CHAN_BELOW
+                }
+            } else {
+                bindings::wifi_second_chan_t_WIFI_SECOND_CHAN_NONE
+            };
+            let _ = esp_wifi_set_channel(sdkconfig::CONFIG_OPENMAC_MESH_CHANNEL as u8, mesh_sec);
+            let _ = openmac_wifi_set_mesh_mode(ptr::null(), ptr::null(), false);
+            let _ = esp_wifi_start();
         }
 
         #[cfg(openmac_coex_ble_self_test)]
