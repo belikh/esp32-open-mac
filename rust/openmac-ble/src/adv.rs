@@ -112,17 +112,17 @@ unsafe extern "C" fn ble_sched_task(_arg: *mut core::ffi::c_void) {
                     let tx0 = pools.txdesc_mut(0);
                     ptr::write_volatile(
                         &mut (*tx0).txptr,
-                        0x8000 | if connectable {
-                            txdesc_em_offset(1) // HW owns TXDESC[1]
+                        if connectable {
+                            txdesc_em_offset(1) // TXDONE=0, chains to SCAN_RSP in TXDESC[1]
                         } else {
-                            0 // HW owns TXDESC[0], last descriptor
+                            0 // TXDONE=0, single non-connectable descriptor
                         },
                     );
                     if connectable {
                         let tx1 = pools.txdesc_mut(1);
                         ptr::write_volatile(
                             &mut (*tx1).txptr,
-                            0x8000 | txdesc_em_offset(0), // HW owns TXDESC[0]
+                            txdesc_em_offset(0), // TXDONE=0, loops back to ADV_IND for remaining adv channels
                         );
                     }
 
@@ -159,7 +159,7 @@ pub(crate) unsafe fn ensure_ble_task_started() -> i32 {
             c"openmac_ble".as_ptr(),
             6144,
             ptr::null_mut(),
-            6,
+            23,
             &mut handle,
             0,
         );
@@ -191,7 +191,7 @@ unsafe fn configure_adv_cs_and_txdesc(ad: &[u8], connectable: bool) {
         ptr::write_volatile(
             pools.txdesc_mut(1),
             TxDesc {
-                txptr: 0x8000 | txdesc_em_offset(0), // HW owns TXDESC[1]
+                txptr: txdesc_em_offset(0), // TXDONE=0, loops back to TXDESC[0]
                 txphadv: pack_adv_txph(BLE_PDU_SCAN_RSP, false, sr_len as u8),
                 txdataptr: EM_SCAN_RSP_OFFSET,
                 aux0: 0,
@@ -205,12 +205,12 @@ unsafe fn configure_adv_cs_and_txdesc(ad: &[u8], connectable: bool) {
         (BLE_PDU_ADV_NONCONN_IND, 0)
     };
 
-    // Configure TXDESC[0]
+    // Configure TXDESC[0] (bit 15 TXDONE = 0 so RW-BLE FSM transmits immediately)
     let tx = pools.txdesc_mut(0);
     ptr::write_volatile(
         tx,
         TxDesc {
-            txptr: 0x8000 | tx0_next, // HW owns TXDESC[0]
+            txptr: tx0_next,
             txphadv: pack_adv_txph(pdu_type, false, ad.len() as u8),
             txdataptr: EM_ADV_DATA_OFFSET,
             aux0: 0,

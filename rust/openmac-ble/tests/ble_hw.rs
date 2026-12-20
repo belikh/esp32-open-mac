@@ -4,15 +4,17 @@ use core::mem::size_of;
 use openmac_ble::{
     build_adv_ad_payload, build_scan_rsp_payload, configure_slave_conn_cs, cs_em_ptr_words,
     csa1_next_unmapped, decode_em_base, em_base_reg, encode_em_base, first_conn_anchor,
-    handle_llcp_pdu, pack_adv_txph, pack_data_txph, pack_et_entry, parse_ad_name,
-    parse_connect_ind, parse_legacy_adv_rx, rx_sync_to_anchor, rxdesc_em_offset, txdesc_em_offset,
-    BleScanEntry, ControlStruct, EtEntry, GattServer, LlcpAction, RxDesc, TxDesc, ATT_ERROR_RSP,
-    ATT_ERR_ATTRIBUTE_NOT_FOUND, ATT_EXCHANGE_MTU_REQ, ATT_EXCHANGE_MTU_RSP, ATT_FIND_INFO_REQ,
-    ATT_FIND_INFO_RSP, ATT_HANDLE_VALUE_NTF, ATT_READ_BY_GROUP_TYPE_REQ,
-    ATT_READ_BY_GROUP_TYPE_RSP, ATT_READ_BY_TYPE_REQ, ATT_READ_BY_TYPE_RSP, ATT_READ_REQ,
-    ATT_READ_RSP, ATT_WRITE_REQ, ATT_WRITE_RSP, BLE_ADV_MAX_PAYLOAD, BLE_PDU_ADV_NONCONN_IND,
-    CS_FORMAT_LDC_ADV, HANDLE_CTL_VAL, HANDLE_GAP_NAME_VAL, HANDLE_TEL_CCCD, HANDLE_TEL_VAL,
-    MAX_SCAN_NAME_LEN, OPENMAC_SVC_UUID,
+    handle_llcp_pdu, offset_anchor_minus_hus, pack_adv_txph, pack_data_txph, pack_et_entry,
+    pack_rxwincntl_us, parse_ad_name, parse_connect_ind, parse_legacy_adv_rx, rx_sync_to_anchor,
+    rxdesc_em_offset, time_is_at_least_future, txdesc_em_offset, BleScanEntry, ControlStruct,
+    EtEntry, GattServer, LlcpAction, RxDesc, TxDesc, ATT_ERROR_RSP, ATT_ERR_ATTRIBUTE_NOT_FOUND,
+    ATT_EXCHANGE_MTU_REQ, ATT_EXCHANGE_MTU_RSP, ATT_FIND_BY_TYPE_VALUE_REQ,
+    ATT_FIND_BY_TYPE_VALUE_RSP, ATT_FIND_INFO_REQ, ATT_FIND_INFO_RSP, ATT_HANDLE_VALUE_NTF,
+    ATT_READ_BY_GROUP_TYPE_REQ, ATT_READ_BY_GROUP_TYPE_RSP, ATT_READ_BY_TYPE_REQ,
+    ATT_READ_BY_TYPE_RSP, ATT_READ_REQ, ATT_READ_RSP, ATT_WRITE_REQ, ATT_WRITE_RSP,
+    BLE_ADV_MAX_PAYLOAD, BLE_PDU_ADV_NONCONN_IND, CS_FORMAT_LDC_ADV, HANDLE_CTL_VAL,
+    HANDLE_GAP_NAME_VAL, HANDLE_OPENMAC_SVC, HANDLE_TEL_CCCD, HANDLE_TEL_VAL,
+    L2CAP_CID_LE_SIGNALING, MAX_SCAN_NAME_LEN, OPENMAC_SVC_UUID,
 };
 
 #[test]
@@ -182,15 +184,27 @@ fn connect_ind_parser_and_anchor_math() {
     bad2[32] = 0x3f; // bit 37 set
     assert!(parse_connect_ind(&bad2).is_none());
 
-    // rx_sync_to_anchor borrow across half-slot boundary
+    // rx_sync_to_anchor borrow across half-slot boundary (calibrated 44 us = 88 hus)
     let (hs, hus) = rx_sync_to_anchor(0x0000, 0x0000, 600);
     assert_eq!(hs, 0x0fff_ffff);
-    assert_eq!(hus, (624 - 106 - 600 + 625) as u16);
+    assert_eq!(hus, (624 - 88 - 600 + 625) as u16);
 
-    // first_conn_anchor: adds 624 hus (+1 hs, -1 hus) + 4 + win_offset (window start, not centre)
+    // first_conn_anchor: adds 704 hus (352 us CONNECT_IND) + 4 + win_offset + win_size/2 (centre)
     let (t_hs, t_hus) = first_conn_anchor(100, 10, 16, 8);
-    assert_eq!(t_hs, 100 + 1 + 4 + 16);
-    assert_eq!(t_hus, 9);
+    assert_eq!(t_hs, 100 + 1 + 4 + 16 + 4);
+    assert_eq!(t_hus, (10 + 704 - 625) as u16);
+
+    // offset_anchor_minus_hus shifts ET start to win_offset - 150 us
+    let half_win_us = (8u32 * 625) / 4 + 150; // 1400 us
+    let (et_hs, et_hus) = offset_anchor_minus_hus(t_hs, t_hus, half_win_us * 2);
+    // Window opens at (121, 89); 150 us = 300 hus earlier is (120, 89 - 300 + 625) = (120, 414)
+    assert_eq!((et_hs, et_hus), (120, 414));
+    assert_eq!(pack_rxwincntl_us(half_win_us), 1400);
+    assert_eq!(pack_rxwincntl_us(9000), 0x8000 | ((18_000 + 624) / 625));
+
+    // Prefetch lead check (>= 450 hus)
+    assert!(!time_is_at_least_future(100, 200, 100, 600, 450));
+    assert!(time_is_at_least_future(100, 200, 101, 30, 450));
 
     // CSA#1 unmapped channel wraps mod 37
     assert_eq!(csa1_next_unmapped(0, 9, 1), 9);
@@ -403,4 +417,25 @@ fn gatt_server_full_bluez_discovery_and_rw_notify() {
     );
     assert_eq!(rsp[4], ATT_READ_RSP);
     assert_eq!(&rsp[5..rlen], b"ping");
+
+    // 8. Find By Type Value (0x06) discovers custom 128-bit OpenMAC service range [0x0007..0x000C]
+    let mut fbtv = vec![ATT_FIND_BY_TYPE_VALUE_REQ, 0x01, 0x00, 0xff, 0xff, 0x00, 0x28];
+    fbtv.extend_from_slice(&OPENMAC_SVC_UUID);
+    let (rlen, _) = gatt.handle_acl_pdu(2, &wrap_att(&fbtv), &mut rsp, &mut ntf);
+    assert_eq!(rsp[4], ATT_FIND_BY_TYPE_VALUE_RSP);
+    assert_eq!(rlen, 4 + 5);
+    assert_eq!(u16::from_le_bytes([rsp[5], rsp[6]]), HANDLE_OPENMAC_SVC);
+    assert_eq!(u16::from_le_bytes([rsp[7], rsp[8]]), HANDLE_CTL_VAL);
+
+    // 9. L2CAP LE Signaling (CID 0x0005) request receives Command Reject (0x01)
+    let sig_req = [
+        0x0a, 0x00, // L2CAP length = 10
+        0x05, 0x00, // CID = 0x0005
+        0x14, 0x42, 0x06, 0x00, // LE Credit Based Conn Req, id=0x42, len=6
+        0x80, 0x00, 0x04, 0x00, 0x17, 0x00,
+    ];
+    let (rlen, _) = gatt.handle_acl_pdu(2, &sig_req, &mut rsp, &mut ntf);
+    assert_eq!(rlen, 4 + 6);
+    assert_eq!(u16::from_le_bytes([rsp[2], rsp[3]]), L2CAP_CID_LE_SIGNALING);
+    assert_eq!(&rsp[4..10], &[0x01, 0x42, 0x02, 0x00, 0x00, 0x00]);
 }

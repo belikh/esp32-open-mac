@@ -12,6 +12,7 @@ use openmac_idf_sys::rtos::Spinlock;
 
 pub const ATT_MTU: usize = 23;
 pub const L2CAP_CID_ATT: u16 = 0x0004;
+pub const L2CAP_CID_LE_SIGNALING: u16 = 0x0005;
 
 // ATT Opcodes
 pub const ATT_ERROR_RSP: u8 = 0x01;
@@ -19,6 +20,8 @@ pub const ATT_EXCHANGE_MTU_REQ: u8 = 0x02;
 pub const ATT_EXCHANGE_MTU_RSP: u8 = 0x03;
 pub const ATT_FIND_INFO_REQ: u8 = 0x04;
 pub const ATT_FIND_INFO_RSP: u8 = 0x05;
+pub const ATT_FIND_BY_TYPE_VALUE_REQ: u8 = 0x06;
+pub const ATT_FIND_BY_TYPE_VALUE_RSP: u8 = 0x07;
 pub const ATT_READ_BY_TYPE_REQ: u8 = 0x08;
 pub const ATT_READ_BY_TYPE_RSP: u8 = 0x09;
 pub const ATT_READ_REQ: u8 = 0x0a;
@@ -180,12 +183,16 @@ impl GattServer {
         Self::wrap_l2cap(&att[..3 + n], out_l2cap)
     }
 
-    fn wrap_l2cap(att: &[u8], out_l2cap: &mut [u8; 27]) -> usize {
-        let len = att.len().min(ATT_MTU);
+    fn wrap_l2cap_cid(cid: u16, payload: &[u8], out_l2cap: &mut [u8; 27]) -> usize {
+        let len = payload.len().min(ATT_MTU);
         out_l2cap[0..2].copy_from_slice(&(len as u16).to_le_bytes());
-        out_l2cap[2..4].copy_from_slice(&L2CAP_CID_ATT.to_le_bytes());
-        out_l2cap[4..4 + len].copy_from_slice(&att[..len]);
+        out_l2cap[2..4].copy_from_slice(&cid.to_le_bytes());
+        out_l2cap[4..4 + len].copy_from_slice(&payload[..len]);
         4 + len
+    }
+
+    fn wrap_l2cap(att: &[u8], out_l2cap: &mut [u8; 27]) -> usize {
+        Self::wrap_l2cap_cid(L2CAP_CID_ATT, att, out_l2cap)
     }
 
     fn write_error(req_op: u8, handle: u16, code: u8, out_l2cap: &mut [u8; 27]) -> usize {
@@ -338,6 +345,22 @@ impl GattServer {
         let cid = self.rx_cid;
         self.rx_expected = 0;
         self.rx_len = 0;
+
+        if cid == L2CAP_CID_LE_SIGNALING {
+            if total >= 4
+                && matches!(
+                    self.rx_buf[0],
+                    0x02 | 0x04 | 0x06 | 0x08 | 0x0a | 0x12 | 0x14 | 0x17
+                )
+            {
+                let rej = [0x01, self.rx_buf[1], 0x02, 0x00, 0x00, 0x00];
+                return (
+                    Self::wrap_l2cap_cid(L2CAP_CID_LE_SIGNALING, &rej, out_l2cap),
+                    0,
+                );
+            }
+            return (0, 0);
+        }
 
         if cid != L2CAP_CID_ATT {
             return (0, 0);
@@ -541,6 +564,56 @@ impl GattServer {
                 }
 
                 if pos == 2 {
+                    (
+                        Self::write_error(op, start, ATT_ERR_ATTRIBUTE_NOT_FOUND, out_l2cap),
+                        0,
+                    )
+                } else {
+                    (Self::wrap_l2cap(&att[..pos], out_l2cap), 0)
+                }
+            }
+
+            ATT_FIND_BY_TYPE_VALUE_REQ => {
+                if pdu.len() < 7 {
+                    return (Self::write_error(op, 0, ATT_ERR_INVALID_PDU, out_l2cap), 0);
+                }
+                let start = u16::from_le_bytes([pdu[1], pdu[2]]);
+                let end = u16::from_le_bytes([pdu[3], pdu[4]]);
+                let target_type = u16::from_le_bytes([pdu[5], pdu[6]]);
+                let target_val = &pdu[7..];
+                if start == 0 || start > end {
+                    return (
+                        Self::write_error(op, start, ATT_ERR_INVALID_HANDLE, out_l2cap),
+                        0,
+                    );
+                }
+
+                let mut att = [0u8; ATT_MTU];
+                att[0] = ATT_FIND_BY_TYPE_VALUE_RSP;
+                let mut pos = 1usize;
+                let mut val = [0u8; 24];
+
+                let hi = end.min(HANDLE_MAX);
+                for h in start..=hi {
+                    if Self::attr_type(h) != Some(AttrUuid::U16(target_type)) {
+                        continue;
+                    }
+                    let Some(vlen) = self.read_attr_value(h, &mut val) else {
+                        continue;
+                    };
+                    if &val[..vlen] != target_val {
+                        continue;
+                    }
+                    if pos + 4 > ATT_MTU {
+                        break;
+                    }
+                    let group_end = Self::service_group_end(h).unwrap_or(h);
+                    att[pos..pos + 2].copy_from_slice(&h.to_le_bytes());
+                    att[pos + 2..pos + 4].copy_from_slice(&group_end.to_le_bytes());
+                    pos += 4;
+                }
+
+                if pos == 1 {
                     (
                         Self::write_error(op, start, ATT_ERR_ATTRIBUTE_NOT_FOUND, out_l2cap),
                         0,

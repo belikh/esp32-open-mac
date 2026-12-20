@@ -102,10 +102,10 @@ pub fn parse_connect_ind(buf: &[u8]) -> Option<ConnectIndParams> {
 }
 
 /// Convert RW-BLE `RXDESC` sync timestamp (`rxclknsync0`, `rxclknsync1`, `rxfcntsync`)
-/// to packet start anchor `(half_slots, half_us_0_to_624)` for 1M PHY.
+/// to packet preamble start anchor `(half_slots, half_us_0_to_624)` for 1M PHY.
 ///
-/// Matches `r_lld_con_rx_sync_time_update` with `RADIOTXRXTIM0.RXPATHDLY = 13`
-/// (`sync_delay_us = 40 + 13 = 53 us`).
+/// Matches `r_lld_core_init` + `r_lld_con_rx_sync_time_update` with calibrated
+/// `RADIOTXRXTIM0.RXPATHDLY = 4` (`sync_delay_us = 40 + 4 = 44 us`, `88` half-us).
 pub const fn rx_sync_to_anchor(
     rxclknsync0: u16,
     rxclknsync1: u16,
@@ -113,7 +113,7 @@ pub const fn rx_sync_to_anchor(
 ) -> (u32, u16) {
     let mut hs = (rxclknsync0 as u32) | (((rxclknsync1 & 0x0fff) as u32) << 16);
     let fine = (rxfcntsync & 0x03ff) as i32;
-    let mut hus = 624i32 - (2 * 53) - fine;
+    let mut hus = 624i32 - (2 * 44) - fine;
     while hus < 0 {
         hus += 625;
         hs = hs.wrapping_sub(1) & SLOTCLK_MASK;
@@ -121,25 +121,22 @@ pub const fn rx_sync_to_anchor(
     (hs, hus as u16)
 }
 
-/// Compute Event 0 target anchor `(target_hs, target_hus)` from `CONNECT_IND`
-/// RX sync anchor `(sync_hs, sync_hus)`.
+/// Compute Event 0 nominal transmit-window centre `(center_hs, center_hus)` from
+/// `CONNECT_IND` preamble start `(sync_hs, sync_hus)`.
 ///
-/// Per Bluetooth Core Spec Vol 6 Part B §2.3.3.1 the slave's first receive
-/// window opens at `transmitWindowDelay + winOffset` after the anchor point.
-/// Event 0 is anchored at the *start* of that window (`win_offset`), not the
-/// middle — the Central transmits its first packet at window start, so the
-/// slave must be listening then.
-///
-/// On 1M PHY, `CONNECT_IND` remainder after AA is 312 us (`624` half-us) and
-/// `transmitWindowDelay` is 1.25 ms (`4` half-slots).
+/// Matches `r_lld_con_start` with ESP32-S3 ROM `connect_req_dur_tab[0] = 352 us`
+/// (`704` half-us full 44-byte `CONNECT_IND` duration on 1M PHY) and
+/// `transmitWindowDelay = 1.25 ms` (`4` half-slots). Before programming `ET`,
+/// `offset_anchor_minus_hus` subtracts `half_win_hus` so hardware opens RX before
+/// `win_offset` and listens across the full `[win_offset, win_offset + win_size]` window.
 pub const fn first_conn_anchor(
     sync_hs: u32,
     sync_hus: u16,
     win_offset_hs: u16,
-    _win_size_hs: u16,
+    win_size_hs: u16,
 ) -> (u32, u16) {
     let mut hs = sync_hs;
-    let mut hus = (sync_hus as i32) + 624;
+    let mut hus = (sync_hus as i32) + 704;
     while hus >= 625 {
         hus -= 625;
         hs = hs.wrapping_add(1) & SLOTCLK_MASK;
@@ -147,8 +144,67 @@ pub const fn first_conn_anchor(
     let target_hs = hs
         .wrapping_add(4)
         .wrapping_add(win_offset_hs as u32)
+        .wrapping_add((win_size_hs / 2) as u32)
         & SLOTCLK_MASK;
     (target_hs, hus as u16)
+}
+
+/// Subtract `sub_hus` half-microseconds (`2 * half_win_us`) from a nominal connection
+/// anchor `(anchor_hs, anchor_hus)` to obtain the `ET` opening edge `(et_hs, et_hus)`
+/// (matches `r_lld_con_sched_hack`).
+pub const fn offset_anchor_minus_hus(
+    anchor_hs: u32,
+    anchor_hus: u16,
+    sub_hus: u32,
+) -> (u32, u16) {
+    let sub_hs = sub_hus / 625;
+    let rem_hus = (sub_hus % 625) as i32;
+    let mut hs = anchor_hs.wrapping_sub(sub_hs) & SLOTCLK_MASK;
+    let mut hus = (anchor_hus as i32) - rem_hus;
+    if hus < 0 {
+        hus += 625;
+        hs = hs.wrapping_sub(1) & SLOTCLK_MASK;
+    }
+    (hs, hus as u16)
+}
+
+/// Encode RW-BLE `CS.rxwincntl` from half-window width `half_win_us` (so total hardware
+/// listening window from `ET` start is `2 * half_win_us` microseconds; matches
+/// `r_lld_con_evt_start_cbk`).
+#[inline(always)]
+pub const fn pack_rxwincntl_us(half_win_us: u32) -> u16 {
+    if half_win_us <= 8191 {
+        half_win_us as u16
+    } else {
+        let total_us = half_win_us * 2;
+        0x8000 | (((total_us + 624) / 625) as u16)
+    }
+}
+
+/// Check whether `(target_hs, target_hus)` is at least `lead_hus` half-microseconds
+/// ahead of `(now_hs, now_hus)` modulo the 28-bit `SLOTCLK` counter (hardware requires
+/// `>= 350` half-us prefetch lead in `r_sch_prog_ble_push_hack`).
+pub const fn time_is_at_least_future(
+    now_hs: u32,
+    now_hus: u16,
+    target_hs: u32,
+    target_hus: u16,
+    lead_hus: u32,
+) -> bool {
+    let mut min_hs = now_hs.wrapping_add(lead_hus / 625) & SLOTCLK_MASK;
+    let mut min_hus = (now_hus as u32) + (lead_hus % 625);
+    if min_hus >= 625 {
+        min_hus -= 625;
+        min_hs = min_hs.wrapping_add(1) & SLOTCLK_MASK;
+    }
+    let diff_hs = target_hs.wrapping_sub(min_hs) & SLOTCLK_MASK;
+    if diff_hs >= 0x0800_0000 {
+        false
+    } else if diff_hs > 0 {
+        true
+    } else {
+        (target_hus as u32) >= min_hus
+    }
 }
 
 /// Advance CSA#1 unmapped channel index (`(last + hop * evt_inc) mod 37`).
@@ -338,6 +394,7 @@ mod hw_conn {
             self.count -= 1;
             Some(item)
         }
+        #[allow(dead_code)]
         fn is_empty(&self) -> bool {
             self.count == 0
         }
@@ -468,7 +525,6 @@ mod hw_conn {
             S_TXQ_LOCK.enter();
             let q = &mut *S_TXQ.0.get();
             let item = q.pop();
-            let more = !q.is_empty();
             S_TXQ_LOCK.exit();
 
             let Some(pdu) = item else {
@@ -484,9 +540,11 @@ mod hw_conn {
                 &mut (*tx).txdataptr,
                 EM_CONN_TXBUF0_OFFSET + (slot as u16) * 0x40,
             );
+            // Set MD=1 on Slave TX PDUs (matches r_lld_con_tx_prog_new_packet_hack role=1)
+            // so the Central immediately sends a same-event Empty ACK and frees TXDESC.
             ptr::write_volatile(
                 &mut (*tx).txphadv,
-                pack_data_txph(pdu.llid, more, pdu.len),
+                pack_data_txph(pdu.llid, true, pdu.len),
             );
             fence(Ordering::Release);
             let next_desc = txdesc_em_offset(2 + (slot ^ 1));
@@ -512,10 +570,25 @@ mod hw_conn {
         }
 
         let (sync_hs, sync_hus) = rx_sync_to_anchor(rxclknsync0, rxclknsync1, rxfcntsync);
-        let (first_hs, first_hus) =
+        let (mut anchor_hs, first_hus) =
             first_conn_anchor(sync_hs, sync_hus, params.win_offset_hs, params.win_size_hs);
-        let unmapped = csa1_next_unmapped(0, params.hop, 1);
-        let rxwin = 0x8000 | ((params.win_size_hs / 2) + 4);
+        let mut evt_cnt: u16 = 0;
+        // RW-BLE CS.hopcntl stores lastUnmappedChannel; hardware adds `hop` mod 37 at event start.
+        let mut unmapped = 0u8;
+        let half_win_us = ((params.win_size_hs as u32) * 625 / 4 + 150).min(8000);
+        let (mut et_hs, mut et_hus) =
+            offset_anchor_minus_hus(anchor_hs, first_hus, half_win_us * 2);
+
+        let (now_hs, now_hus) = ble_read_time();
+        while !time_is_at_least_future(now_hs, now_hus, et_hs, et_hus, 450) && evt_cnt < 6 {
+            evt_cnt = evt_cnt.wrapping_add(1);
+            anchor_hs = anchor_hs.wrapping_add(params.interval_hs as u32) & SLOTCLK_MASK;
+            unmapped = csa1_next_unmapped(unmapped, params.hop, 1);
+            let (nh, nhu) = offset_anchor_minus_hus(anchor_hs, first_hus, half_win_us * 2);
+            et_hs = nh;
+            et_hus = nhu;
+        }
+        let rxwin = pack_rxwincntl_us(half_win_us);
 
         // Initialise 2-slot circular Data Channel TXDESC[2..3] ring with TXDONE=1
         ptr::write_volatile(
@@ -544,25 +617,25 @@ mod hw_conn {
         );
 
         configure_slave_conn_cs(&mut *pools.cs_mut(2), &params, unmapped, rxwin);
+        (*pools.cs_mut(2)).set_evtcnt(evt_cnt);
 
         S_TXQ_LOCK.enter();
         (*S_TXQ.0.get()).clear();
         S_TXQ_LOCK.exit();
         crate::gatt::gatt_reset_connection();
 
-        let (now_hs, _) = ble_read_time();
         let et_idx = crate::adv::next_et_idx();
-        let dur_hs = (params.win_size_hs + 16).max(20);
+        let dur_hs = ((half_win_us * 2) / 312 + 8).max(16) as u16;
 
         let st = &mut *S_CONN.0.get();
         st.params = params;
-        st.anchor_hs = first_hs;
+        st.anchor_hs = anchor_hs;
         st.anchor_hus = first_hus;
         st.synced = false;
         st.event_rx_synced = false;
         st.intervals_since_sync = 0;
         st.last_valid_rx_hs = now_hs;
-        st.conn_evt_cnt = 0;
+        st.conn_evt_cnt = evt_cnt;
         st.unmapped_ch = unmapped;
         st.sched_et_idx = et_idx;
         st.tx_prod = 0;
@@ -574,7 +647,7 @@ mod hw_conn {
         S_CONN_COUNT.fetch_add(1, Ordering::Relaxed);
         S_CONNECTED.store(true, Ordering::Release);
 
-        ble_schedule_et(et_idx, 2, first_hs, first_hus, dur_hs, 20);
+        ble_schedule_et(et_idx, 2, et_hs, et_hus, dur_hs, 20);
         S_CONN_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -588,8 +661,8 @@ mod hw_conn {
     ) {
         let st = &mut *S_CONN.0.get();
 
-        // Latch slave anchor from the first packet with valid sync in this event
-        if (rxstat & 0x0001) == 0 && !st.event_rx_synced {
+        // Latch slave anchor from the first packet with valid sync + CRC in this event
+        if (rxstat & 0x0009) == 0 && !st.event_rx_synced {
             let (hs, hus) = rx_sync_to_anchor(rxclknsync0, rxclknsync1, rxfcntsync);
             st.anchor_hs = hs;
             st.anchor_hus = hus;
@@ -687,7 +760,7 @@ mod hw_conn {
             return;
         }
 
-        let (now_hs, _) = ble_read_time();
+        let (now_hs, now_hus) = ble_read_time();
         if (now_hs.wrapping_sub(st.last_valid_rx_hs) & SLOTCLK_MASK) >= st.params.timeout_hs {
             disconnect();
             return;
@@ -700,10 +773,13 @@ mod hw_conn {
             return;
         }
 
-        // Compute next event anchor strictly >= 2 half-slots in the future
+        // Compute next event anchor + shifted ET start strictly >= 450 hus in the future
         let mut evt_inc: u16 = 0;
         let mut intervals_from_anchor = st.intervals_since_sync;
         let mut next_hs: u32;
+        let mut half_win_us: u32;
+        let mut et_hs: u32;
+        let mut et_hus: u16;
         let intv = (st.params.interval_hs as u32).max(4);
 
         loop {
@@ -713,8 +789,19 @@ mod hw_conn {
                 .anchor_hs
                 .wrapping_add(intervals_from_anchor.wrapping_mul(intv))
                 & SLOTCLK_MASK;
-            let delta = next_hs.wrapping_sub(now_hs) & SLOTCLK_MASK;
-            if delta >= 2 && delta < 0x0800_0000 {
+            let drift_us = intervals_from_anchor
+                .saturating_mul(intv)
+                .saturating_mul(313)
+                / 1000;
+            half_win_us = if !st.synced {
+                ((st.params.win_size_hs as u32) * 625 / 4 + 150 + drift_us).min(8000)
+            } else {
+                (200u32 + drift_us).min(8000)
+            };
+            let (eh, ehu) = offset_anchor_minus_hus(next_hs, st.anchor_hus, half_win_us * 2);
+            et_hs = eh;
+            et_hus = ehu;
+            if time_is_at_least_future(now_hs, now_hus, et_hs, et_hus, 450) {
                 break;
             }
             if evt_inc >= 64 {
@@ -741,36 +828,44 @@ mod hw_conn {
         if st.pending_upd.active {
             let diff = st.conn_evt_cnt.wrapping_sub(st.pending_upd.instant);
             if diff < 0x8000 {
+                let anchor_at_inst = next_hs
+                    .wrapping_sub((diff as u32).wrapping_mul(intv))
+                    & SLOTCLK_MASK;
                 st.params.win_size_hs = st.pending_upd.win_size_hs;
                 st.params.interval_hs = st.pending_upd.interval_hs.max(4);
                 st.params.latency = st.pending_upd.latency;
                 st.params.timeout_hs = st.pending_upd.timeout_hs.max(320);
-                next_hs = next_hs
+                let new_intv = st.params.interval_hs as u32;
+                next_hs = anchor_at_inst
                     .wrapping_add(st.pending_upd.win_offset_hs as u32)
                     .wrapping_add((st.pending_upd.win_size_hs / 2) as u32)
+                    .wrapping_add((diff as u32).wrapping_mul(new_intv))
                     & SLOTCLK_MASK;
                 st.anchor_hs = next_hs;
                 st.intervals_since_sync = 0;
                 st.synced = false;
                 st.pending_upd.active = false;
+
+                half_win_us = ((st.params.win_size_hs as u32) * 625 / 4 + 150).min(8000);
+                let (eh, ehu) = offset_anchor_minus_hus(next_hs, st.anchor_hus, half_win_us * 2);
+                et_hs = eh;
+                et_hus = ehu;
+                let mut guard = 0u8;
+                while !time_is_at_least_future(now_hs, now_hus, et_hs, et_hus, 450) && guard < 16 {
+                    guard += 1;
+                    st.intervals_since_sync += 1;
+                    st.conn_evt_cnt = st.conn_evt_cnt.wrapping_add(1);
+                    st.unmapped_ch = csa1_next_unmapped(st.unmapped_ch, st.params.hop, 1);
+                    next_hs = next_hs.wrapping_add(new_intv) & SLOTCLK_MASK;
+                    let (neh, nehu) =
+                        offset_anchor_minus_hus(next_hs, st.anchor_hus, half_win_us * 2);
+                    et_hs = neh;
+                    et_hus = nehu;
+                }
             }
         }
 
-        let rxwin_cntl = if !st.synced {
-            0x8000 | ((st.params.win_size_hs / 2) + 4)
-        } else {
-            let half_win_us = (350u32
-                + st.intervals_since_sync
-                    .saturating_mul(st.params.interval_hs as u32)
-                    .saturating_mul(313)
-                    / 1000)
-                .min(8000);
-            if half_win_us <= 4000 {
-                half_win_us as u16
-            } else {
-                0x8000 | ((half_win_us / 312 + 2) as u16)
-            }
-        };
+        let rxwin_cntl = pack_rxwincntl_us(half_win_us);
 
         // Update only HOPCNTL, RXWINCNTL, and EVTCNT — never overwrite LINKCNTL (SN/NESN) or TXDESCPTR
         cs.set_hopcntl(
@@ -784,12 +879,8 @@ mod hw_conn {
 
         let next_et = crate::adv::next_et_idx();
         st.sched_et_idx = next_et;
-        let dur_hs = if !st.synced {
-            (st.params.win_size_hs + 16).max(20)
-        } else {
-            16
-        };
-        ble_schedule_et(next_et, 2, next_hs, st.anchor_hus, dur_hs, 20);
+        let dur_hs = ((half_win_us * 2) / 312 + 8).max(16) as u16;
+        ble_schedule_et(next_et, 2, et_hs, et_hus, dur_hs, 20);
         S_CONN_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
 

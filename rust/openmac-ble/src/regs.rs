@@ -149,4 +149,11 @@ pub unsafe fn rf_rw_v9_le_init() {
     // BTBB TX delay offset (default sdk_cfg_priv_opts[58] = 0, base = 100)
     rmw32(0x6001_1050, 0x0000_07ff, (100u32 << 3) & 0x7f8);
     clear_bits32(0x6001_1868, !0xffff_c7df);
+
+    // Calibrated ESP32-S3 LE T_IFS (150 us) RX/TX turnaround delays (matches r_lld_reset_reg)
+    write32(RADIOTXRXTIM0, 0x0020_0408);
+    write32(RADIOTXRXTIM1, 0x0002_0407);
+    write32(RADIOTXRXTIM2, 0x0f02_0407);
+    write32(RADIOTXRXTIM3, 0x0a02_0008);
+    set_bits32(0x6001_104c, 0x0000_0004);
 }
