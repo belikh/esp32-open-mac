@@ -17,6 +17,7 @@ pub mod phy;
 pub mod sim;
 pub mod sim_adapter;
 pub mod stack;
+pub mod ul;
 
 pub use error::{LteError, LteResult};
 

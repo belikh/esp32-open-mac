@@ -895,8 +895,9 @@ pub const PINGPONG_END_GUARD: usize = 2_176;
 /// Maximum plausible length of one verified ping-pong bank visit (excluding unit 0 backscan).
 pub const PINGPONG_MAX_PAIRS: usize = PINGPONG_THRESHOLD + PINGPONG_LATE_LIMIT + 64;
 
-/// Maximum backward scan distance when locating unit 0 start inside the initial bank.
-pub const PINGPONG_START_BACKSCAN: usize = 256;
+/// Maximum backward scan distance when locating unit 0 start inside the initial bank
+/// (`1_024 / 16 MS/s = 64 us`, matching `PINGPONG_LATE_LIMIT` headroom against ISR latency).
+pub const PINGPONG_START_BACKSCAN: usize = 1_024;
 
 /// Maximum contiguous ping-pong capture duration supported by the runtime (ms).
 pub const PINGPONG_MAX_MS: u32 = 40;
@@ -918,8 +919,14 @@ const _: () = {
     assert!(PINGPONG_THRESHOLD > PINGPONG_LEAD);
     assert!(PINGPONG_LATE_LIMIT + PINGPONG_LEAD + 64 < PINGPONG_START_GUARD);
     assert!(2 * PINGPONG_LATE_LIMIT + PINGPONG_LEAD + 64 < PINGPONG_END_GUARD);
+    assert!(PINGPONG_START_BACKSCAN > 0 && PINGPONG_START_BACKSCAN < PINGPONG_START_GUARD);
     assert!(PINGPONG_START_GUARD + PINGPONG_THRESHOLD <= DUMP_BANK_WORDS);
     assert!(PINGPONG_END_GUARD + PINGPONG_THRESHOLD <= DUMP_BANK_WORDS);
+    assert!(
+        PINGPONG_THRESHOLD - PINGPONG_LEAD + PINGPONG_END_GUARD + PINGPONG_START_BACKSCAN
+            <= DUMP_BANK_WORDS
+    );
+    assert!(PINGPONG_MAX_PAIRS + PINGPONG_START_BACKSCAN <= DUMP_BANK_WORDS);
     let end_mod = (2 * PINGPONG_THRESHOLD) % DUMP_BANK_WORDS;
     assert!(end_mod >= PINGPONG_LEAD);
     let end_lo = end_mod - PINGPONG_LEAD;
@@ -1734,4 +1741,71 @@ pub fn resample_2m_to_1p92m_cubic(src: &[[i16; 2]], out: &mut [[i16; 2]]) -> usi
         *dst = [oi.clamp(-512, 511) as i16, oq.clamp(-512, 511) as i16];
     }
     max_out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill_bank_range(bank: &mut [u32; DUMP_BANK_WORDS], start: u32, len: usize, seed: u32) {
+        let mask = DUMP_RING_MASK as usize;
+        for i in 0..len {
+            let idx = (start as usize + i) & mask;
+            bank[idx] = 0x0010_0000 | (seed.wrapping_add(i as u32) & 0x000f_ffff);
+        }
+    }
+
+    #[test]
+    fn unit0_start_backscan_handles_late_initial_origin_reads() {
+        for (start, origin_off) in [
+            (0u32, 279usize),
+            (0u32, 480usize),
+            (16_300u32, 480usize), // wraps across bank index 0
+        ] {
+            let mut bank2 = [RING_SENTINEL; DUMP_BANK_WORDS];
+            let mut bank1 = [RING_SENTINEL; DUMP_BANK_WORDS];
+            let total0 = origin_off + PINGPONG_THRESHOLD;
+            fill_bank_range(&mut bank2, start, total0, 1);
+
+            let origin = start.wrapping_add(origin_off as u32) & DUMP_RING_MASK;
+            let wi_switch = start.wrapping_add(total0 as u32) & DUMP_RING_MASK;
+
+            let mut tracker = PingPongTracker::new();
+            let u0 = tracker
+                .record_switch(&bank2, origin, wi_switch, None, None)
+                .unwrap_or_else(|e| panic!("start={start} off={origin_off} failed: {e:?}"));
+            assert_eq!(u0.seq, 0);
+            assert_eq!(u0.first, start);
+            assert_eq!(u0.end, wi_switch);
+            assert_eq!(u0.count, total0);
+
+            // Confirm unit 1 continues cleanly from unit 0's exclusive end.
+            fill_bank_range(&mut bank1, u0.end, PINGPONG_THRESHOLD, 20_000);
+            let wi1 = u0.end.wrapping_add(PINGPONG_THRESHOLD as u32) & DUMP_RING_MASK;
+            let u1 = tracker
+                .record_switch(&bank1, u0.end, wi1, None, None)
+                .expect("unit 1 handoff after large unit 0 backscan must succeed");
+            assert_eq!(u1.seq, 1);
+            assert_eq!(u1.first, u0.end);
+            assert_eq!(u1.count, PINGPONG_THRESHOLD);
+            assert_eq!(tracker.overruns(), 0);
+        }
+
+        // Exhausting PINGPONG_START_BACKSCAN must still fail honestly with StartMismatch.
+        let mut bank2 = [RING_SENTINEL; DUMP_BANK_WORDS];
+        let total = PINGPONG_START_BACKSCAN + PINGPONG_THRESHOLD;
+        fill_bank_range(&mut bank2, 0, total, 99);
+        let mut tracker = PingPongTracker::new();
+        assert_eq!(
+            tracker.record_switch(
+                &bank2,
+                PINGPONG_START_BACKSCAN as u32,
+                total as u32,
+                None,
+                None,
+            ),
+            Err(PingPongStatus::StartMismatch)
+        );
+        assert_eq!(tracker.overruns(), 1);
+    }
 }

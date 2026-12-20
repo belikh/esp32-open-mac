@@ -1,12 +1,16 @@
 //! 3GPP TS 36.211 §6.6 / TS 36.212 §5.3.1 Physical Broadcast Channel (`PBCH`) / `MIB`.
 //!
 //! Supports `1`, `2`, and `4` antenna ports (CRC-16 masks `0x0000`, `0xFFFF`, `0x5555`),
-//! single-port MRC and 2-port SFBC (Alamouti) combining, all four `40 ms` scrambling phases,
-//! direct `1.0 ms` subframe-0 IQ decoding at `1.92 MS/s`, and unaligned multi-ms stream scanning.
+//! single-port MRC, 2-port SFBC (Alamouti), and 4-port SFBC-FSTD (3GPP TS 36.211 §6.3.4.3),
+//! all four `40 ms` scrambling phases, direct `1.0 ms` subframe-0 IQ decoding at `1.92 MS/s`,
+//! and unaligned multi-ms stream scanning.
 
-use crate::phy::crs::{estimate_symbol_channel_freq, is_crs_re, GoldSeq};
+use crate::phy::crs::{
+    atan2_f32, crs_c_init, estimate_crs_metrics_pair, estimate_crs_metrics_sym,
+    estimate_symbol_channel_freq, is_crs_re, ChannelMetrics, GoldSeq,
+};
 use crate::phy::fft::{ofdm_demod_symbol_iq16, ofdm_mod_symbol, CyclicPrefix, N_SC_RB};
-use crate::phy::math::{clamp_f32, log10_f32, max_f32, Complex32, INV_SQRT2};
+use crate::phy::math::{abs_f32, clamp_f32, log10_f32, max_f32, Complex32, INV_SQRT2};
 use crate::phy::viterbi::{
     crc16_bits, rate_dematch_cc, rate_match_cc, tbcc_decode_viterbi, tbcc_encode,
 };
@@ -281,11 +285,186 @@ const fn is_pbch_re(pci: u16, sym_in_slot1: u8, k: usize, cp: CyclicPrefix) -> b
     !is_crs_re(pci, 1, sym_in_slot1, k, 4, cp)
 }
 
-/// Extracts PBCH REs and performs channel estimation / combining (`1`-port MRC, `2`-port SFBC)
-/// from slot `1` symbols `0..=4` of a `1.0 ms` (`1920`-sample) subframe-0 IQ capture at `1.92 MS/s`.
+/// Computes residual time-direction phase shift (radians across `last_crs` symbols)
+/// caused by CFO error relative to `cfo_hz`.
+fn estimate_time_phase_delta(
+    h_sym0: &[Complex32; PBCH_SC],
+    h_last: &[Complex32; PBCH_SC],
+) -> f32 {
+    let mut d_time = Complex32::ZERO;
+    let mut p_time = 0.0f32;
+    // Skip extrapolated edges so only well-supported subcarriers drive the phase estimate.
+    for k in 3..(PBCH_SC - 3) {
+        d_time += h_last[k] * h_sym0[k].conj();
+        p_time += 0.5 * (h_sym0[k].norm_sq() + h_last[k].norm_sq());
+    }
+    let mag = d_time.norm();
+    if p_time > 1.0e-12 && mag > 0.35 * p_time {
+        atan2_f32(d_time.im, d_time.re)
+    } else {
+        0.0
+    }
+}
+
+/// Phase-coherent linear time interpolation between symbol `0` and symbol `last_crs`,
+/// preserving amplitude when residual CFO rotates phase between CRS symbols.
+#[inline]
+fn interp_time_coherent(
+    h0: Complex32,
+    h_last: Complex32,
+    alpha: f32,
+    rot_inv: Complex32,
+    rot_l: Complex32,
+    use_time_rot: bool,
+) -> Complex32 {
+    if use_time_rot {
+        let h_last_d = h_last * rot_inv;
+        (h0 + (h_last_d - h0).scale(alpha)) * rot_l
+    } else {
+        h0 + (h_last - h0).scale(alpha)
+    }
+}
+
+#[inline]
+fn combined_snr_db(metrics: &[ChannelMetrics], weights: &[f32]) -> f32 {
+    let mut r_acc = 0.0f32;
+    let mut n_acc = 0.0f32;
+    let mut w_sum = 0.0f32;
+    for (m, &w) in metrics.iter().zip(weights.iter()) {
+        r_acc += m.rsrp_lin * w;
+        n_acc += m.noise_var * w;
+        w_sum += w;
+    }
+    let r = max_f32(r_acc / max_f32(w_sum, 1.0e-6), 1.0e-9);
+    let n = max_f32(n_acc / max_f32(w_sum, 1.0e-6), 1.0e-7);
+    10.0 * log10_f32(r / n)
+}
+
+/// Builds 4-port SFBC-FSTD soft LLRs (TS 36.211 §6.3.4.3) in a separate stack frame so
+/// `h2_sym1` / `h3_sym1` never overlap the caller's peak `decode_pbch_llrs` frame on Xtensa.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn fill_llrs_4port_sfbc_fstd(
+    samples_1p92m: &[Iq16],
+    pci: u16,
+    cfo_hz: f32,
+    cp: CyclicPrefix,
+    pbch_re: &[Complex32; PBCH_BITS_NORMAL / 2],
+    h0_sym0: &[Complex32; PBCH_SC],
+    h0_last: &[Complex32; PBCH_SC],
+    h1_sym0: &[Complex32; PBCH_SC],
+    h1_last: &[Complex32; PBCH_SC],
+    m0: ChannelMetrics,
+    m1: ChannelMetrics,
+    dphi_time: f32,
+    llrs: &mut [f32; PBCH_BITS_NORMAL],
+) -> LteResult<(usize, f32)> {
+    let n_fft = 128usize;
+    let slot_len = cp.slot_samples(n_fft);
+    let last_crs = cp.symbols_per_slot() - 3;
+    let denom = last_crs as f32;
+    let alpha1 = 1.0 / denom;
+    let use_time_rot = abs_f32(dphi_time) >= 0.02;
+    let rot_inv = if use_time_rot {
+        Complex32::from_polar(1.0, -dphi_time)
+    } else {
+        Complex32::ONE
+    };
+
+    let mut fft_work = [Complex32::ZERO; 128];
+    let mut sym_sc = [Complex32::ZERO; PBCH_SC];
+    let mut h2_sym1 = [Complex32::ZERO; PBCH_SC];
+    let mut h3_sym1 = [Complex32::ZERO; PBCH_SC];
+
+    let sym1_start = slot_len + cp.symbol_offset_in_slot(n_fft, 1);
+    ofdm_demod_symbol_iq16(
+        samples_1p92m,
+        sym1_start,
+        cp.cp_len(n_fft, 1),
+        PBCH_PRB,
+        cfo_hz,
+        SAMPLE_RATE_1P92M_HZ,
+        &mut fft_work,
+        &mut sym_sc,
+    )?;
+    estimate_symbol_channel_freq(&sym_sc, pci, 1, 1, 2, cp, PBCH_PRB, &mut h2_sym1, None)?;
+    estimate_symbol_channel_freq(&sym_sc, pci, 1, 1, 3, cp, PBCH_PRB, &mut h3_sym1, None)?;
+
+    let m2 = estimate_crs_metrics_sym(&h2_sym1, pci, 1, 1, 2, cp, PBCH_PRB);
+    let m3 = estimate_crs_metrics_sym(&h3_sym1, pci, 1, 1, 3, cp, PBCH_PRB);
+    let snr_4p = combined_snr_db(&[m0, m1, m2, m3], &[2.0, 2.0, 1.0, 1.0]);
+    let norm02 = max_f32(m0.rsrp_lin + m2.rsrp_lin, 1.0e-6);
+    let norm13 = max_f32(m1.rsrp_lin + m3.rsrp_lin, 1.0e-6);
+
+    let mut re_idx = 0usize;
+    let mut bit_idx = 0usize;
+    let mut pair_idx = 0usize;
+    let mut have_prev = false;
+    let mut prev_r = Complex32::ZERO;
+    let mut prev_ha = Complex32::ZERO;
+    let mut prev_hb = Complex32::ZERO;
+
+    for l in 0..4usize {
+        let alpha = (l as f32) / denom;
+        let rot_l = if use_time_rot {
+            Complex32::from_polar(1.0, dphi_time * alpha)
+        } else {
+            Complex32::ONE
+        };
+        let rot_from_sym1 = if use_time_rot {
+            Complex32::from_polar(1.0, dphi_time * (alpha - alpha1))
+        } else {
+            Complex32::ONE
+        };
+        for k in 0..PBCH_SC {
+            if !is_pbch_re(pci, l as u8, k, cp) {
+                continue;
+            }
+            let r = pbch_re[re_idx];
+            re_idx += 1;
+
+            let use_ports_02 = (pair_idx & 1) == 0;
+            let (ha, hb) = if use_ports_02 {
+                let h0 = interp_time_coherent(h0_sym0[k], h0_last[k], alpha, rot_inv, rot_l, use_time_rot);
+                let h2 = h2_sym1[k] * rot_from_sym1;
+                (h0, h2)
+            } else {
+                let h1 = interp_time_coherent(h1_sym0[k], h1_last[k], alpha, rot_inv, rot_l, use_time_rot);
+                let h3 = h3_sym1[k] * rot_from_sym1;
+                (h1, h3)
+            };
+
+            if !have_prev {
+                prev_r = r;
+                prev_ha = ha;
+                prev_hb = hb;
+                have_prev = true;
+            } else {
+                // TS 36.211 §6.3.4.3 4-port SFBC-FSTD:
+                //   r0 = (ha*x0 - hb*x1*) / sqrt(2),  r1 = (ha*x1 + hb*x0*) / sqrt(2)
+                let x0 = prev_ha.conj() * prev_r + hb * r.conj();
+                let x1 = ha.conj() * r - prev_hb * prev_r.conj();
+                let inv_norm = 1.0 / if use_ports_02 { norm02 } else { norm13 };
+                llrs[bit_idx] = clamp_f32(x0.re * inv_norm, -16.0, 16.0);
+                llrs[bit_idx + 1] = clamp_f32(x0.im * inv_norm, -16.0, 16.0);
+                llrs[bit_idx + 2] = clamp_f32(x1.re * inv_norm, -16.0, 16.0);
+                llrs[bit_idx + 3] = clamp_f32(x1.im * inv_norm, -16.0, 16.0);
+                bit_idx += 4;
+                have_prev = false;
+                pair_idx += 1;
+            }
+        }
+    }
+
+    Ok((bit_idx, snr_4p))
+}
+
+/// Extracts PBCH REs and performs channel estimation / combining (`1`-port MRC,
+/// `2`-port SFBC, and `4`-port SFBC-FSTD per TS 36.211 §6.3.4.3) from slot `1` symbols `0..=4`
+/// of a `1.0 ms` (`1920`-sample) subframe-0 IQ capture at `1.92 MS/s`.
 ///
-/// Stack usage stays under `2.5 KiB` (processes one OFDM symbol at a time using a single
-/// `128`-pt FFT buffer).
+/// Reuses one `llrs` buffer across all three port combiners so peak stack stays comparable
+/// to the original 2-port implementation.
 fn decode_mib_from_subframe0_inner(
     samples_1p92m: &[Iq16],
     pci: u16,
@@ -309,21 +488,33 @@ fn decode_mib_from_subframe0_inner(
     let mut h0_last = [Complex32::ZERO; PBCH_SC];
     let mut h1_sym0 = [Complex32::ZERO; PBCH_SC];
     let mut h1_last = [Complex32::ZERO; PBCH_SC];
+    let mut pbch_re = [Complex32::ZERO; PBCH_BITS_NORMAL / 2];
 
-    // 1. Demodulate slot 1 CRS reference symbols (sym 0 and sym `last_crs`).
-    let sym0_start = slot_len + cp.symbol_offset_in_slot(n_fft, 0);
-    ofdm_demod_symbol_iq16(
-        samples_1p92m,
-        sym0_start,
-        cp.cp_len(n_fft, 0),
-        PBCH_PRB,
-        cfo_hz,
-        SAMPLE_RATE_1P92M_HZ,
-        &mut fft_work,
-        &mut sym_sc,
-    )?;
-    estimate_symbol_channel_freq(&sym_sc, pci, 1, 0, 0, cp, PBCH_PRB, &mut h0_sym0, None)?;
-    estimate_symbol_channel_freq(&sym_sc, pci, 1, 0, 1, cp, PBCH_PRB, &mut h1_sym0, None)?;
+    // 1. Demodulate slot 1 symbols 0..4 once (caching PBCH REs) plus symbol `last_crs`.
+    let mut re_idx = 0usize;
+    for l in 0..4usize {
+        let start = slot_len + cp.symbol_offset_in_slot(n_fft, l);
+        ofdm_demod_symbol_iq16(
+            samples_1p92m,
+            start,
+            cp.cp_len(n_fft, l),
+            PBCH_PRB,
+            cfo_hz,
+            SAMPLE_RATE_1P92M_HZ,
+            &mut fft_work,
+            &mut sym_sc,
+        )?;
+        if l == 0 {
+            estimate_symbol_channel_freq(&sym_sc, pci, 1, 0, 0, cp, PBCH_PRB, &mut h0_sym0, None)?;
+            estimate_symbol_channel_freq(&sym_sc, pci, 1, 0, 1, cp, PBCH_PRB, &mut h1_sym0, None)?;
+        }
+        for (k, &val) in sym_sc.iter().enumerate() {
+            if is_pbch_re(pci, l as u8, k, cp) {
+                pbch_re[re_idx] = val;
+                re_idx += 1;
+            }
+        }
+    }
 
     let last_start = slot_len + cp.symbol_offset_in_slot(n_fft, last_crs);
     ofdm_demod_symbol_iq16(
@@ -359,115 +550,132 @@ fn decode_mib_from_subframe0_inner(
         None,
     )?;
 
-    // Estimate CRS SNR from adjacent port-0 CRS tones on slot 1 symbol 0 & `last_crs`.
-    let mut rsrp_acc = 0.0f32;
-    let mut diff_acc = 0.0f32;
-    let mut cnt_r = 0usize;
-    let mut cnt_d = 0usize;
-    let nid_mod6 = pci as usize % 6;
-    for (arr, v) in [(&h0_sym0, 0usize), (&h0_last, 3usize)] {
-        let k_off = (v + nid_mod6) % 6;
-        let mut prev = Complex32::ZERO;
-        for m in 0..(2 * PBCH_PRB) {
-            let h = arr[6 * m + k_off];
-            rsrp_acc += h.norm_sq();
-            cnt_r += 1;
-            if m > 0 {
-                diff_acc += (h - prev).norm_sq();
-                cnt_d += 1;
+    // Phase-slope-compensated CRS metrics (accurate under timing offsets inside the CP).
+    let m0 = estimate_crs_metrics_pair(&h0_sym0, &h0_last, pci, 1, 0, cp, PBCH_PRB);
+    let m1 = estimate_crs_metrics_pair(&h1_sym0, &h1_last, pci, 1, 1, cp, PBCH_PRB);
+    let snr_1p = m0.snr_db;
+    let snr_2p = combined_snr_db(&[m0, m1], &[1.0, 1.0]);
+
+    // Track residual CFO phase rotation between symbol 0 and symbol `last_crs`.
+    let mut dphi_time = estimate_time_phase_delta(&h0_sym0, &h0_last);
+    if abs_f32(dphi_time) < 1.0e-4 {
+        dphi_time = estimate_time_phase_delta(&h1_sym0, &h1_last);
+    }
+    let use_time_rot = abs_f32(dphi_time) >= 0.02;
+    let rot_inv = if use_time_rot {
+        Complex32::from_polar(1.0, -dphi_time)
+    } else {
+        Complex32::ONE
+    };
+    let denom = last_crs as f32;
+
+    // 2. Try 2-port SFBC (TS 36.211 §6.3.4.3).
+    let mut llrs = [0.0f32; PBCH_BITS_NORMAL];
+    let norm2 = max_f32(m0.rsrp_lin + m1.rsrp_lin, 1.0e-6);
+    {
+        let mut cur_re = 0usize;
+        let mut bit_idx = 0usize;
+        let mut have_prev = false;
+        let mut prev_r = Complex32::ZERO;
+        let mut prev_h0 = Complex32::ZERO;
+        let mut prev_h1 = Complex32::ZERO;
+        for l in 0..4usize {
+            let alpha = (l as f32) / denom;
+            let rot_l = if use_time_rot {
+                Complex32::from_polar(1.0, dphi_time * alpha)
+            } else {
+                Complex32::ONE
+            };
+            for k in 0..PBCH_SC {
+                if !is_pbch_re(pci, l as u8, k, cp) {
+                    continue;
+                }
+                let r = pbch_re[cur_re];
+                cur_re += 1;
+                let h0 = interp_time_coherent(h0_sym0[k], h0_last[k], alpha, rot_inv, rot_l, use_time_rot);
+                let h1 = interp_time_coherent(h1_sym0[k], h1_last[k], alpha, rot_inv, rot_l, use_time_rot);
+                if !have_prev {
+                    prev_r = r;
+                    prev_h0 = h0;
+                    prev_h1 = h1;
+                    have_prev = true;
+                } else {
+                    // TS 36.211 §6.3.4.3 2-port SFBC:
+                    //   r0 = (h0*x0 - h1*x1*) / sqrt(2),  r1 = (h0*x1 + h1*x0*) / sqrt(2)
+                    let x0 = prev_h0.conj() * prev_r + h1 * r.conj();
+                    let x1 = h0.conj() * r - prev_h1 * prev_r.conj();
+                    llrs[bit_idx] = clamp_f32(x0.re / norm2, -16.0, 16.0);
+                    llrs[bit_idx + 1] = clamp_f32(x0.im / norm2, -16.0, 16.0);
+                    llrs[bit_idx + 2] = clamp_f32(x1.re / norm2, -16.0, 16.0);
+                    llrs[bit_idx + 3] = clamp_f32(x1.im / norm2, -16.0, 16.0);
+                    bit_idx += 4;
+                    have_prev = false;
+                }
             }
-            prev = h;
+        }
+        if let Ok(mib) = decode_pbch_llrs(&llrs[..bit_idx], pci, cp) {
+            if mib.num_ant_ports == 2 {
+                return Ok((mib, snr_2p));
+            }
         }
     }
-    let raw_p = rsrp_acc / (cnt_r as f32);
-    let noise_var = max_f32(0.5 * diff_acc / (cnt_d as f32), 1.0e-7);
-    let rsrp_lin = max_f32(raw_p - noise_var, max_f32(raw_p * 0.01, 1.0e-9));
-    let snr_db = 10.0 * log10_f32(rsrp_lin / noise_var);
 
-    // 2. Build soft LLRs for both 1-port MRC and 2-port SFBC in one pass over symbols 0..4!
-    let mut llrs_1p = [0.0f32; PBCH_BITS_NORMAL];
-    let mut llrs_2p = [0.0f32; PBCH_BITS_NORMAL];
+    // 3. Try 4-port SFBC-FSTD (TS 36.211 §6.3.4.3, ports (0,2) and (1,3)).
+    if let Ok((bit_idx, snr_4p)) = fill_llrs_4port_sfbc_fstd(
+        samples_1p92m,
+        pci,
+        cfo_hz,
+        cp,
+        &pbch_re,
+        &h0_sym0,
+        &h0_last,
+        &h1_sym0,
+        &h1_last,
+        m0,
+        m1,
+        dphi_time,
+        &mut llrs,
+    ) {
+        if let Ok(mib) = decode_pbch_llrs(&llrs[..bit_idx], pci, cp) {
+            if mib.num_ant_ports == 4 {
+                return Ok((mib, snr_4p));
+            }
+        }
+    }
+
+    // 4. Try 1-port MRC (also serves as a guarded fallback if port 1/2/3 CRS is deeply faded).
+    let norm1 = max_f32(m0.rsrp_lin, 1.0e-6);
+    let mut cur_re = 0usize;
     let mut bit_idx = 0usize;
-    let denom = last_crs as f32;
-    let mut prev_r = Complex32::ZERO;
-    let mut prev_h0 = Complex32::ZERO;
-    let mut prev_h1 = Complex32::ZERO;
-    let mut have_prev = false;
-
     for l in 0..4usize {
-        let start = slot_len + cp.symbol_offset_in_slot(n_fft, l);
-        ofdm_demod_symbol_iq16(
-            samples_1p92m,
-            start,
-            cp.cp_len(n_fft, l),
-            PBCH_PRB,
-            cfo_hz,
-            SAMPLE_RATE_1P92M_HZ,
-            &mut fft_work,
-            &mut sym_sc,
-        )?;
         let alpha = (l as f32) / denom;
-
+        let rot_l = if use_time_rot {
+            Complex32::from_polar(1.0, dphi_time * alpha)
+        } else {
+            Complex32::ONE
+        };
         for k in 0..PBCH_SC {
             if !is_pbch_re(pci, l as u8, k, cp) {
                 continue;
             }
-            let r = sym_sc[k];
-            let h0 = h0_sym0[k] + (h0_last[k] - h0_sym0[k]).scale(alpha);
-            let h1 = h1_sym0[k] + (h1_last[k] - h1_sym0[k]).scale(alpha);
-
-            // 1-port MRC soft LLR (positive favours bit 0).
+            let r = pbch_re[cur_re];
+            cur_re += 1;
+            let h0 = interp_time_coherent(h0_sym0[k], h0_last[k], alpha, rot_inv, rot_l, use_time_rot);
             let eq1 = r * h0.conj();
-            llrs_1p[bit_idx] = eq1.re;
-            llrs_1p[bit_idx + 1] = eq1.im;
-
-            // 2-port SFBC (Alamouti TS 36.211 §6.3.4.3).
-            if !have_prev {
-                prev_r = r;
-                prev_h0 = h0;
-                prev_h1 = h1;
-                have_prev = true;
-            } else {
-                let x0 = prev_h0.conj() * prev_r + h1 * r.conj();
-                let x1 = prev_h1.conj() * prev_r - h0 * r.conj();
-                llrs_2p[bit_idx - 2] = x0.re;
-                llrs_2p[bit_idx - 1] = x0.im;
-                llrs_2p[bit_idx] = x1.re;
-                llrs_2p[bit_idx + 1] = x1.im;
-                have_prev = false;
-            }
-
+            llrs[bit_idx] = clamp_f32(eq1.re / norm1, -16.0, 16.0);
+            llrs[bit_idx + 1] = clamp_f32(eq1.im / norm1, -16.0, 16.0);
             bit_idx += 2;
         }
     }
-
-    // Normalise LLRs so scoring/Viterbi behaviour is independent of IQ amplitude scaling.
-    let norm1 = max_f32(rsrp_lin, 1.0e-6);
-    for x in llrs_1p[..bit_idx].iter_mut() {
-        *x = clamp_f32(*x / norm1, -16.0, 16.0);
-    }
-    let mut p1_acc = 0.0f32;
-    let k_off_p1 = (3 + nid_mod6) % 6;
-    for m in 0..(2 * PBCH_PRB) {
-        p1_acc += h1_sym0[6 * m + k_off_p1].norm_sq();
-    }
-    let norm2 = max_f32(rsrp_lin + p1_acc / ((2 * PBCH_PRB) as f32), 1.0e-6);
-    for x in llrs_2p[..bit_idx].iter_mut() {
-        *x = clamp_f32(*x / norm2, -16.0, 16.0);
+    if let Ok(mib) = decode_pbch_llrs(&llrs[..bit_idx], pci, cp) {
+        let snr = if mib.num_ant_ports == 2 {
+            snr_2p
+        } else {
+            snr_1p
+        };
+        return Ok((mib, snr));
     }
 
-    // Try 2-port SFBC first (matching mask 2), then 1-port MRC (matching mask 1).
-    if let Ok(mib) = decode_pbch_llrs(&llrs_2p[..bit_idx], pci, cp) {
-        if mib.num_ant_ports == 2 {
-            return Ok((mib, snr_db));
-        }
-    }
-    if let Ok(mib) = decode_pbch_llrs(&llrs_1p[..bit_idx], pci, cp) {
-        return Ok((mib, snr_db));
-    }
-    if let Ok(mib) = decode_pbch_llrs(&llrs_2p[..bit_idx], pci, cp) {
-        return Ok((mib, snr_db));
-    }
     Err(LteError::CrcMismatch)
 }
 
@@ -479,13 +687,115 @@ pub fn decode_mib_from_subframe0(samples_1p92m: &[Iq16], pci: u16, cfo_hz: f32) 
     Ok(mib)
 }
 
+/// Scores a candidate subframe-0 offset using `slot 1`, symbol `0` CRS adjacent-tone
+/// coherence (`max(port 0, port 1)`), which is uniquely high for true subframe 0 of `pci`
+/// even under timing offsets inside the CP and residual CFO.
+#[inline(never)]
+fn slot1_sym0_crs_score(samples_1p92m: &[Iq16], pci: u16, cfo_hz: f32, cp: CyclicPrefix) -> f32 {
+    let n_fft = 128usize;
+    let sym0_start = cp.slot_samples(n_fft) + cp.symbol_offset_in_slot(n_fft, 0);
+    let mut fft_work = [Complex32::ZERO; 128];
+    let mut sym_sc = [Complex32::ZERO; PBCH_SC];
+    if ofdm_demod_symbol_iq16(
+        samples_1p92m,
+        sym0_start,
+        cp.cp_len(n_fft, 0),
+        PBCH_PRB,
+        cfo_hz,
+        SAMPLE_RATE_1P92M_HZ,
+        &mut fft_work,
+        &mut sym_sc,
+    )
+    .is_err()
+    {
+        return 0.0;
+    }
+
+    let c_init = crs_c_init(pci, 1, 0, cp);
+    let mut gold = GoldSeq::new(c_init);
+    gold.skip(2 * (crate::phy::crs::N_RB_MAX_DL - PBCH_PRB));
+    let mut crs = [Complex32::ZERO; 2 * PBCH_PRB];
+    for dst in &mut crs {
+        let c0 = gold.next_bit() as f32;
+        let c1 = gold.next_bit() as f32;
+        *dst = Complex32::new(INV_SQRT2 * (1.0 - 2.0 * c0), INV_SQRT2 * (1.0 - 2.0 * c1));
+    }
+
+    let half_sc = PBCH_SC / 2;
+    let nid_mod6 = pci as usize % 6;
+    let mut best = 0.0f32;
+    for v in [0usize, 3usize] {
+        let k_off = (v + nid_mod6) % 6;
+        let mut d_sum = Complex32::ZERO;
+        let mut p_sum = 0.0f32;
+        let mut prev_k = 0usize;
+        let mut prev_h = Complex32::ZERO;
+        for (m, &r) in crs.iter().enumerate() {
+            let k = 6 * m + k_off;
+            let h = sym_sc[k] * r.conj();
+            if m > 0 && !(prev_k < half_sc && k >= half_sc) {
+                d_sum += h * prev_h.conj();
+                p_sum += 0.5 * (prev_h.norm_sq() + h.norm_sq());
+            }
+            prev_k = k;
+            prev_h = h;
+        }
+        if p_sum > 1.0e-4 {
+            let coh = d_sum.norm() / p_sum;
+            if coh > best {
+                best = coh;
+            }
+        }
+    }
+    best
+}
+
+/// Inserts `(offset, score)` into a descending top-`K` list, deduplicating offsets within `±3`
+/// samples so one wide peak cannot starve other candidate frames (e.g. `+10 ms` strides).
+fn insert_top_candidate(top: &mut [(usize, f32); 16], len: &mut usize, off: usize, score: f32) {
+    for slot in top.iter_mut().take(*len) {
+        if slot.0.abs_diff(off) <= 3 {
+            if score > slot.1 {
+                *slot = (off, score);
+            }
+            return;
+        }
+    }
+    if *len < top.len() {
+        top[*len] = (off, score);
+        *len += 1;
+    } else if score > top[*len - 1].1 {
+        top[*len - 1] = (off, score);
+    } else {
+        return;
+    }
+    // Keep descending order via tiny insertion step.
+    let mut i = *len - 1;
+    while i > 0 && top[i].1 > top[i - 1].1 {
+        top.swap(i, i - 1);
+        i -= 1;
+    }
+}
+
+/// Circular distance modulo `137` (nominal normal-CP OFDM symbol period at `1.92 MS/s`).
+#[inline]
+fn mod137_dist(a: usize, b: usize) -> usize {
+    let ra = a % 137;
+    let rb = b % 137;
+    let d = ra.abs_diff(rb);
+    d.min(137 - d)
+}
+
 /// Scans a multi-ms `1.92 MS/s` IQ capture for a valid `PBCH/MIB`, even when subframe 0 starts
 /// at an arbitrary mid-buffer sample offset.
 ///
 /// Strategy:
 /// 1. Try slot-aligned offsets `0, 960, 1920, ...` (instant for PSS-aligned buffers).
-/// 2. If not found, estimate the OFDM symbol boundary via normal-CP autocorrelation (`lag = 128`)
-///    and test the 14 symbol start phases across every `1 ms` window in the buffer.
+/// 2. Sample up to `16` chunks across the capture and rank normal-CP autocorrelation peaks by
+///    excess coherence (`max - mean`), resisting both broadband interference bursts and CW tones.
+/// 3. For up to `3` distinct symbol phases, rank candidate subframe-0 alignments using `slot 1`
+///    symbol `0` CRS coherence (ports `0` and `1`), then decode the top `16` candidates with
+///    `±3`-sample fine adjustment.
 pub fn decode_mib_from_stream(
     samples_1p92m: &[Iq16],
     pci: u16,
@@ -515,91 +825,149 @@ pub fn decode_mib_from_stream(
         off += SUBFRAME_SAMPLES_1P92M / 2;
     }
 
-    // Fallback: locate OFDM symbol boundary mod 137 using CP autocorrelation inside the
-    // highest-energy 1 ms chunk (handles both constant-power captures and bursts starting mid-buffer).
+    if max_off == 0 {
+        return Err(LteError::NotFound);
+    }
+
+    // Stage 1: rank up to 16 chunks across the buffer by normalised CP autocorrelation excess.
     let cp = CyclicPrefix::Normal;
     let n_fft = 128usize;
-    let mut best_chunk_start = 0usize;
-    let mut best_chunk_energy = -1.0f32;
-    let mut chk = 0usize;
-    while chk + SUBFRAME_SAMPLES_1P92M <= samples_1p92m.len() {
-        let mut e = 0.0f32;
-        // Subsample every 8th sample for fast energy localisation.
-        let mut i = chk;
-        while i < chk + SUBFRAME_SAMPLES_1P92M {
-            let s = samples_1p92m[i];
-            e += (s.i as f32) * (s.i as f32) + (s.q as f32) * (s.q as f32);
-            i += 8;
-        }
-        if e > best_chunk_energy {
-            best_chunk_energy = e;
-            best_chunk_start = chk;
-        }
-        chk += SUBFRAME_SAMPLES_1P92M / 2;
-    }
+    let chunk_step = if max_off <= 15 * (SUBFRAME_SAMPLES_1P92M / 2) {
+        SUBFRAME_SAMPLES_1P92M / 2
+    } else {
+        (max_off / 15).max(SUBFRAME_SAMPLES_1P92M / 2)
+    };
 
-    let mut best_sym_phase = 0usize;
-    let mut best_cp_mag = -1.0f32;
-    for d in 0..137usize {
-        let mut re = 0.0f32;
-        let mut im = 0.0f32;
-        for sym in 0..6usize {
-            let base = best_chunk_start + d + sym * 137;
-            if base + n_fft + 9 > samples_1p92m.len() {
+    let mut phase_peaks = [(0usize, -1.0f32); 3];
+    let mut n_phases = 0usize;
+    let mut chk = 0usize;
+    let mut checked = 0usize;
+    while chk <= max_off && checked < 16 {
+        let mut best_d = 0usize;
+        let mut best_coh = 0.0f32;
+        let mut sum_coh = 0.0f32;
+        for d in 0..137usize {
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            let mut ea = 0.0f32;
+            let mut eb = 0.0f32;
+            for sym in 0..6usize {
+                let base = chk + d + sym * 137;
+                if base + n_fft + 9 > samples_1p92m.len() {
+                    break;
+                }
+                for i in 0..9usize {
+                    let a = samples_1p92m[base + i];
+                    let b = samples_1p92m[base + i + n_fft];
+                    let ai = a.i as f32;
+                    let aq = a.q as f32;
+                    let bi = b.i as f32;
+                    let bq = b.q as f32;
+                    re += ai * bi + aq * bq;
+                    im += aq * bi - ai * bq;
+                    ea += ai * ai + aq * aq;
+                    eb += bi * bi + bq * bq;
+                }
+            }
+            let denom = ea * eb;
+            let coh = if denom > 1.0e-3 {
+                (re * re + im * im) / denom
+            } else {
+                0.0
+            };
+            sum_coh += coh;
+            if coh > best_coh {
+                best_coh = coh;
+                best_d = d;
+            }
+        }
+        let excess = best_coh - (sum_coh / 137.0);
+        let sym_phase = (chk + best_d) % SUBFRAME_SAMPLES_1P92M;
+
+        // Keep up to 3 distinct symbol phases modulo 137, retaining the highest excess per bin.
+        let mut merged = false;
+        for slot in phase_peaks.iter_mut().take(n_phases) {
+            if mod137_dist(slot.0, sym_phase) <= 3 {
+                if excess > slot.1 {
+                    *slot = (sym_phase, excess);
+                }
+                merged = true;
                 break;
             }
-            for i in 0..9usize {
-                let a = samples_1p92m[base + i];
-                let b = samples_1p92m[base + i + n_fft];
-                let ai = a.i as f32;
-                let aq = a.q as f32;
-                let bi = b.i as f32;
-                let bq = b.q as f32;
-                re += ai * bi + aq * bq;
-                im += aq * bi - ai * bq;
+        }
+        if !merged {
+            if n_phases < phase_peaks.len() {
+                phase_peaks[n_phases] = (sym_phase, excess);
+                n_phases += 1;
+            } else if excess > phase_peaks[n_phases - 1].1 {
+                phase_peaks[n_phases - 1] = (sym_phase, excess);
             }
         }
-        let mag2 = re * re + im * im;
-        if mag2 > best_cp_mag {
-            best_cp_mag = mag2;
-            best_sym_phase = (best_chunk_start + d) % SUBFRAME_SAMPLES_1P92M;
+        // Keep `phase_peaks[..n_phases]` sorted descending even after an in-place merge.
+        for a in 0..n_phases {
+            for b in (a + 1)..n_phases {
+                if phase_peaks[b].1 > phase_peaks[a].1 {
+                    phase_peaks.swap(a, b);
+                }
+            }
         }
+
+        chk += chunk_step;
+        checked += 1;
     }
 
-    // Test every symbol start derived from `best_sym_phase` across the capture.
-    let mut sf_base = 0usize;
-    while sf_base <= max_off {
-        for sym in 0..14usize {
-            let slot_off = if sym < 7 {
-                cp.symbol_offset_in_slot(n_fft, sym)
-            } else {
-                cp.slot_samples(n_fft) + cp.symbol_offset_in_slot(n_fft, sym - 7)
-            };
-            let cand = sf_base + ((best_sym_phase + slot_off) % SUBFRAME_SAMPLES_1P92M);
-            // Try `cand` and `cand - 1` so ±1-sample CP rounding never lands late on next symbol.
-            for adj in [0usize, 1usize] {
-                if cand < adj {
+    // Stage 2: score candidate subframe-0 alignments via slot-1 symbol-0 CRS coherence.
+    let mut top = [(0usize, -1.0f32); 16];
+    let mut top_len = 0usize;
+    for &(sym_phase, _) in phase_peaks.iter().take(n_phases) {
+        let mut sf_base = 0usize;
+        while sf_base <= max_off {
+            for sym in 0..14usize {
+                let slot_off = if sym < 7 {
+                    cp.symbol_offset_in_slot(n_fft, sym)
+                } else {
+                    cp.slot_samples(n_fft) + cp.symbol_offset_in_slot(n_fft, sym - 7)
+                };
+                let cand = sf_base + ((sym_phase + slot_off) % SUBFRAME_SAMPLES_1P92M);
+                if cand > max_off {
                     continue;
                 }
-                let c = cand - adj;
-                if c > max_off {
-                    continue;
-                }
-                if let Ok((mib, snr_db)) = decode_mib_from_subframe0_inner(
-                    &samples_1p92m[c..c + SUBFRAME_SAMPLES_1P92M],
+                let score = slot1_sym0_crs_score(
+                    &samples_1p92m[cand..cand + SUBFRAME_SAMPLES_1P92M],
                     pci,
                     cfo_hz,
                     cp,
-                ) {
-                    return Ok(PbchDecodeResult {
-                        mib,
-                        subframe0_offset: c,
-                        snr_db,
-                    });
-                }
+                );
+                insert_top_candidate(&mut top, &mut top_len, cand, score);
+            }
+            sf_base += SUBFRAME_SAMPLES_1P92M;
+        }
+    }
+
+    // Stage 3: decode the top-ranked candidates with ±3-sample fine offset adjustment.
+    for &(cand, _) in top.iter().take(top_len) {
+        for adj in [0isize, -1, 1, -2, 2, -3, 3] {
+            let shifted = (cand as isize) + adj;
+            if shifted < 0 {
+                continue;
+            }
+            let c = shifted as usize;
+            if c > max_off {
+                continue;
+            }
+            if let Ok((mib, snr_db)) = decode_mib_from_subframe0_inner(
+                &samples_1p92m[c..c + SUBFRAME_SAMPLES_1P92M],
+                pci,
+                cfo_hz,
+                cp,
+            ) {
+                return Ok(PbchDecodeResult {
+                    mib,
+                    subframe0_offset: c,
+                    snr_db,
+                });
             }
         }
-        sf_base += SUBFRAME_SAMPLES_1P92M;
     }
 
     Err(LteError::NotFound)
@@ -709,9 +1077,12 @@ pub fn encode_pbch_subframe0(
                             let x0 = qpsk[pbch_idx];
                             let x1 = qpsk[pbch_idx + 1];
                             pbch_idx += 2;
+                            // TS 36.211 §6.3.4.3 2-port SFBC:
+                            //   y^(0)(2i) = x0,   y^(1)(2i)   = -x1*
+                            //   y^(0)(2i+1) = x1, y^(1)(2i+1) =  x0*
                             grid0[pair_k0] = x0.scale(INV_SQRT2);
-                            grid0[k] = (-x1.conj()).scale(INV_SQRT2);
-                            grid1[pair_k0] = x1.scale(INV_SQRT2);
+                            grid1[pair_k0] = (-x1.conj()).scale(INV_SQRT2);
+                            grid0[k] = x1.scale(INV_SQRT2);
                             grid1[k] = x0.conj().scale(INV_SQRT2);
                             have_k0 = false;
                         }

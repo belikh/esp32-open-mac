@@ -4,8 +4,227 @@
 //! and RSRP / noise variance / SNR estimation.
 
 use crate::phy::fft::{CyclicPrefix, N_SC_RB};
-use crate::phy::math::{log10_f32, max_f32, Complex32, INV_SQRT2};
+use crate::phy::math::{abs_f32, log10_f32, max_f32, sin_cos_f32, Complex32, INV_SQRT2};
 use crate::{LteError, LteResult};
+
+/// Coherence threshold above which the common linear timing phase slope is removed
+/// prior to frequency interpolation and noise-variance estimation.
+const TIMING_SLOPE_COHERENCE_MIN: f32 = 0.35;
+
+/// Fast `atan2(y, x)` approximation in `[-pi, pi]` (`< 3e-4 rad` error, pure `core`).
+#[inline]
+pub(crate) fn atan2_f32(y: f32, x: f32) -> f32 {
+    let ax = abs_f32(x);
+    let ay = abs_f32(y);
+    let denom = max_f32(ax, ay);
+    if denom <= 1.0e-30 {
+        return 0.0;
+    }
+    let swap = ay > ax;
+    let z = if swap { ax / ay } else { ay / ax };
+    let z2 = z * z;
+    let mut a = z * (0.999_866_0 + z2 * (-0.330_299_5 + z2 * (0.180_141_0 - z2 * 0.085_133_0)));
+    if swap {
+        a = core::f32::consts::FRAC_PI_2 - a;
+    }
+    if x < 0.0 {
+        a = core::f32::consts::PI - a;
+    }
+    if y < 0.0 {
+        -a
+    } else {
+        a
+    }
+}
+
+/// FFT bin coordinate relative to DC (`bin 0`), skipping the null DC subcarrier.
+#[inline]
+const fn rel_fft_bin(k: usize, half_sc: usize) -> i32 {
+    if k < half_sc {
+        (k as i32) - (half_sc as i32)
+    } else {
+        (k as i32) - (half_sc as i32) + 1
+    }
+}
+
+/// Accumulates adjacent same-symbol CRS tone power and 6-bin cross-correlation, skipping
+/// the single pair that straddles DC (`7`-bin spacing instead of `6`).
+fn accum_crs_symbol_stats(
+    h_sc: &[Complex32],
+    k_off: usize,
+    n_rb_dl: usize,
+    rsrp_acc: &mut f32,
+    rsrp_cnt: &mut usize,
+    d_sum: &mut Complex32,
+    pair_pwr: &mut f32,
+    pair_cnt: &mut usize,
+) {
+    let half_sc = n_rb_dl * (N_SC_RB / 2);
+    let n_crs = 2 * n_rb_dl;
+    let mut prev_k = 0usize;
+    let mut prev_h = Complex32::ZERO;
+    for m in 0..n_crs {
+        let k = 6 * m + k_off;
+        let h = h_sc[k];
+        let p = h.norm_sq();
+        *rsrp_acc += p;
+        *rsrp_cnt += 1;
+        if m > 0 && !(prev_k < half_sc && k >= half_sc) {
+            *d_sum += h * prev_h.conj();
+            *pair_pwr += 0.5 * (prev_h.norm_sq() + p);
+            *pair_cnt += 1;
+        }
+        prev_k = k;
+        prev_h = h;
+    }
+}
+
+/// Computes phase-slope-compensated CRS metrics from accumulated tone statistics.
+///
+/// Removing the common linear phase slope `exp(j * m * theta_step)` cancels FFT-window
+/// timing offsets inside the cyclic prefix (which otherwise rotate adjacent CRS tones by
+/// `>= 90 deg` and collapse naive difference-based SNR estimates to `-20 dB`).
+fn finish_crs_metrics(
+    h_syms: &[(&[Complex32], usize)],
+    n_rb_dl: usize,
+    rsrp_acc: f32,
+    rsrp_cnt: usize,
+    d_sum: Complex32,
+    pair_pwr: f32,
+    pair_cnt: usize,
+) -> ChannelMetrics {
+    let half_sc = n_rb_dl * (N_SC_RB / 2);
+    let n_crs = 2 * n_rb_dl;
+    let raw_power = if rsrp_cnt > 0 {
+        rsrp_acc / (rsrp_cnt as f32)
+    } else {
+        0.0
+    };
+    let d_mag = d_sum.norm();
+    let r_step = if pair_pwr > 1.0e-12 && d_mag > TIMING_SLOPE_COHERENCE_MIN * pair_pwr {
+        d_sum.scale(1.0 / d_mag)
+    } else {
+        Complex32::ONE
+    };
+
+    let mut diff_acc = 0.0f32;
+    for &(h_sc, k_off) in h_syms {
+        let mut prev_k = 0usize;
+        let mut prev_h = Complex32::ZERO;
+        for m in 0..n_crs {
+            let k = 6 * m + k_off;
+            let h = h_sc[k];
+            if m > 0 && !(prev_k < half_sc && k >= half_sc) {
+                diff_acc += (h - prev_h * r_step).norm_sq();
+            }
+            prev_k = k;
+            prev_h = h;
+        }
+    }
+
+    let noise_var = if pair_cnt > 0 {
+        max_f32(0.5 * diff_acc / (pair_cnt as f32), 1.0e-7)
+    } else {
+        1.0e-7
+    };
+    let rsrp_lin = max_f32(raw_power - noise_var, max_f32(raw_power * 0.01, 1.0e-9));
+    ChannelMetrics {
+        rsrp_lin,
+        rsrp_db: 10.0 * log10_f32(rsrp_lin),
+        noise_var,
+        snr_db: 10.0 * log10_f32(rsrp_lin / noise_var),
+    }
+}
+
+/// Estimates phase-slope-compensated CRS metrics across symbols `0` and `last_crs` for `port`
+/// (`0` or `1`) in `slot_idx`.
+pub(crate) fn estimate_crs_metrics_pair(
+    h_sym0: &[Complex32],
+    h_sym_last: &[Complex32],
+    pci: u16,
+    slot_idx: u8,
+    port: u8,
+    cp: CyclicPrefix,
+    n_rb_dl: usize,
+) -> ChannelMetrics {
+    let last_crs = (cp.symbols_per_slot() - 3) as u8;
+    let nid_mod6 = pci as usize % 6;
+    let k0 = (crs_v_offset(port, slot_idx, 0, cp).unwrap_or(0) + nid_mod6) % 6;
+    let k1 = (crs_v_offset(port, slot_idx, last_crs, cp).unwrap_or(0) + nid_mod6) % 6;
+
+    let mut rsrp_acc = 0.0f32;
+    let mut rsrp_cnt = 0usize;
+    let mut d_sum = Complex32::ZERO;
+    let mut pair_pwr = 0.0f32;
+    let mut pair_cnt = 0usize;
+    accum_crs_symbol_stats(
+        h_sym0,
+        k0,
+        n_rb_dl,
+        &mut rsrp_acc,
+        &mut rsrp_cnt,
+        &mut d_sum,
+        &mut pair_pwr,
+        &mut pair_cnt,
+    );
+    accum_crs_symbol_stats(
+        h_sym_last,
+        k1,
+        n_rb_dl,
+        &mut rsrp_acc,
+        &mut rsrp_cnt,
+        &mut d_sum,
+        &mut pair_pwr,
+        &mut pair_cnt,
+    );
+    finish_crs_metrics(
+        &[(h_sym0, k0), (h_sym_last, k1)],
+        n_rb_dl,
+        rsrp_acc,
+        rsrp_cnt,
+        d_sum,
+        pair_pwr,
+        pair_cnt,
+    )
+}
+
+/// Estimates phase-slope-compensated CRS metrics from a single CRS-bearing symbol (such as
+/// ports `2` and `3` on symbol `1`).
+pub(crate) fn estimate_crs_metrics_sym(
+    h_sym: &[Complex32],
+    pci: u16,
+    slot_idx: u8,
+    sym_in_slot: u8,
+    port: u8,
+    cp: CyclicPrefix,
+    n_rb_dl: usize,
+) -> ChannelMetrics {
+    let k_off = (crs_v_offset(port, slot_idx, sym_in_slot, cp).unwrap_or(0) + pci as usize % 6) % 6;
+    let mut rsrp_acc = 0.0f32;
+    let mut rsrp_cnt = 0usize;
+    let mut d_sum = Complex32::ZERO;
+    let mut pair_pwr = 0.0f32;
+    let mut pair_cnt = 0usize;
+    accum_crs_symbol_stats(
+        h_sym,
+        k_off,
+        n_rb_dl,
+        &mut rsrp_acc,
+        &mut rsrp_cnt,
+        &mut d_sum,
+        &mut pair_pwr,
+        &mut pair_cnt,
+    );
+    finish_crs_metrics(
+        &[(h_sym, k_off)],
+        n_rb_dl,
+        rsrp_acc,
+        rsrp_cnt,
+        d_sum,
+        pair_pwr,
+        pair_cnt,
+    )
+}
 
 /// Maximum downlink resource blocks defined in LTE Release 8/9 (`20 MHz` = `100 PRB`, max grid `110`).
 pub const N_RB_MAX_DL: usize = 110;
@@ -214,10 +433,14 @@ pub fn estimate_symbol_channel_freq(
     gold.skip(2 * (N_RB_MAX_DL - n_rb_dl));
 
     let k_off = (v + (pci as usize % 6)) % 6;
-    let mut prev_k = 0usize;
-    let mut prev_h = Complex32::ZERO;
+    let half_sc = n_rb_dl * (N_SC_RB / 2);
     let mut crs_out = out_h_crs;
 
+    // 1. Store raw LS CRS estimates at their subcarrier positions (zero extra stack).
+    let mut d_sum = Complex32::ZERO;
+    let mut pair_pwr = 0.0f32;
+    let mut prev_k = 0usize;
+    let mut prev_h = Complex32::ZERO;
     for m in 0..n_crs {
         let c0 = gold.next_bit() as f32;
         let c1 = gold.next_bit() as f32;
@@ -225,29 +448,77 @@ pub fn estimate_symbol_channel_freq(
         let k = 6 * m + k_off;
         // Since |r|^2 == 1, LS estimate is rx * conj(r).
         let h_m = rx_sym[k] * r.conj();
-
         if let Some(ref mut buf) = crs_out {
             buf[m] = h_m;
         }
+        out_h_sc[k] = h_m;
+        if m > 0 && !(prev_k < half_sc && k >= half_sc) {
+            d_sum += h_m * prev_h.conj();
+            pair_pwr += 0.5 * (prev_h.norm_sq() + h_m.norm_sq());
+        }
+        prev_k = k;
+        prev_h = h_m;
+    }
+
+    // 2. Estimate the common linear timing-offset phase slope (radians per FFT bin).
+    let d_mag = d_sum.norm();
+    let theta_bin = if pair_pwr > 1.0e-12 && d_mag > TIMING_SLOPE_COHERENCE_MIN * pair_pwr {
+        atan2_f32(d_sum.im, d_sum.re) / 6.0
+    } else {
+        0.0
+    };
+    let use_slope = abs_f32(theta_bin) >= 1.0e-3;
+
+    // 3. Interpolate in the derotated frame across exact FFT bin coordinates (DC gap aware),
+    //    holding edge estimates flat before restoring the linear timing phase ramp.
+    prev_k = 0;
+    prev_h = Complex32::ZERO;
+    let mut prev_bin = 0i32;
+    for m in 0..n_crs {
+        let k = 6 * m + k_off;
+        let bin = rel_fft_bin(k, half_sc);
+        let h_raw = out_h_sc[k];
+        let h_m = if use_slope {
+            h_raw * Complex32::from_polar(1.0, -theta_bin * (bin as f32))
+        } else {
+            h_raw
+        };
 
         if m == 0 {
             for dst in out_h_sc.iter_mut().take(k + 1) {
                 *dst = h_m;
             }
         } else {
-            let span = (k - prev_k) as f32;
+            let span = (bin - prev_bin) as f32;
             let dh = h_m - prev_h;
-            for (step, dst) in out_h_sc[(prev_k + 1)..=k].iter_mut().enumerate() {
-                let alpha = (step + 1) as f32 / span;
+            for (offset, dst) in out_h_sc[(prev_k + 1)..=k].iter_mut().enumerate() {
+                let cur_bin = rel_fft_bin(prev_k + 1 + offset, half_sc);
+                let alpha = ((cur_bin - prev_bin) as f32) / span;
                 *dst = prev_h + dh.scale(alpha);
             }
         }
         prev_k = k;
+        prev_bin = bin;
         prev_h = h_m;
     }
 
     for dst in &mut out_h_sc[(prev_k + 1)..n_sc] {
         *dst = prev_h;
+    }
+
+    if use_slope {
+        let (s_step, c_step) = sin_cos_f32(theta_bin);
+        let w_step = Complex32::new(c_step, s_step);
+        let w_dc_skip = w_step * w_step;
+        let mut w = Complex32::from_polar(1.0, theta_bin * (rel_fft_bin(0, half_sc) as f32));
+        for (k, dst) in out_h_sc[..n_sc].iter_mut().enumerate() {
+            *dst = *dst * w;
+            w = if k + 1 == half_sc {
+                w * w_dc_skip
+            } else {
+                w * w_step
+            };
+        }
     }
 
     Ok(())
@@ -316,51 +587,17 @@ pub fn estimate_slot_channel(
         }
     }
 
-    // Estimate RSRP and noise variance from adjacent CRS tone differences on symbol 0 & last_crs.
-    // On smooth channels, `Var(h[m+1] - h[m]) ≈ 2 * noise_var`.
-    let mut rsrp_acc = 0.0f32;
-    let mut rsrp_cnt = 0usize;
-    let mut diff_acc = 0.0f32;
-    let mut diff_cnt = 0usize;
-    let nid_mod6 = pci as usize % 6;
-
-    for &sym in &[0usize, last_crs] {
-        let v = crs_v_offset(port, slot_idx, sym as u8, cp).unwrap_or(0);
-        let k_off = (v + nid_mod6) % 6;
-        let base = sym * n_sc;
-        let mut prev = Complex32::ZERO;
-        for m in 0..(2 * n_rb_dl) {
-            let h = out_h_grid[base + 6 * m + k_off];
-            rsrp_acc += h.norm_sq();
-            rsrp_cnt += 1;
-            if m > 0 {
-                diff_acc += (h - prev).norm_sq();
-                diff_cnt += 1;
-            }
-            prev = h;
-        }
-    }
-
-    let raw_power = if rsrp_cnt > 0 {
-        rsrp_acc / (rsrp_cnt as f32)
-    } else {
-        0.0
-    };
-    let noise_var = if diff_cnt > 0 {
-        max_f32(0.5 * diff_acc / (diff_cnt as f32), 1.0e-7)
-    } else {
-        1.0e-7
-    };
-    let rsrp_lin = max_f32(raw_power - noise_var, max_f32(raw_power * 0.01, 1.0e-9));
-    let rsrp_db = 10.0 * log10_f32(rsrp_lin);
-    let snr_db = 10.0 * log10_f32(rsrp_lin / noise_var);
-
-    Ok(ChannelMetrics {
-        rsrp_lin,
-        rsrp_db,
-        noise_var,
-        snr_db,
-    })
+    // Estimate phase-slope-compensated RSRP, noise variance, and SNR across symbols 0 & last_crs.
+    let metrics = estimate_crs_metrics_pair(
+        &out_h_grid[0..n_sc],
+        &out_h_grid[last_crs * n_sc..(last_crs + 1) * n_sc],
+        pci,
+        slot_idx,
+        port,
+        cp,
+        n_rb_dl,
+    );
+    Ok(metrics)
 }
 
 /// Estimates channel over both slots of a `1.0 ms` subframe (`14` normal / `12` extended symbols)

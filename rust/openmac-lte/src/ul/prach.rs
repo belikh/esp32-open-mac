@@ -1,0 +1,674 @@
+//! 3GPP TS 36.211 §5.7 Physical Random Access Channel (`PRACH`) Formats `0..=4`.
+//!
+//! Uses the exact `O(N_ZC)` closed-form DFT identity for prime-length Zadoff-Chu sequences
+//! (`N_ZC = 839` for Formats `0..=3`, `N_ZC = 139` for Format `4`) and reuses
+//! [`crate::ul::scfdma::mixed_radix_dft`] for `1.92 MS/s` baseband synthesis (`1536`-pt /
+//! `256`-pt) and matched-filter correlation detection.
+//!
+//! Waveform synthesis ([`synthesize_prach_tx`]) is strictly gated behind `tx-lab` / `cfg(test)`
+//! and requires a [`crate::ul::TxPermitToken`] (alias [`crate::ul::PrachPermit`]).
+
+use crate::phy::math::{log10_f32, max_f32, Complex32, PI, TAU};
+#[cfg(any(test, feature = "tx-lab"))]
+use crate::phy::math::sqrt_f32;
+use crate::ul::scfdma::mixed_radix_dft;
+#[cfg(any(test, feature = "tx-lab"))]
+use crate::ul::TxPermitToken;
+use crate::{LteError, LteResult};
+
+/// Zadoff-Chu length for PRACH preamble Formats `0..=3`.
+pub const PRACH_N_ZC_LONG: usize = 839;
+/// Zadoff-Chu length for PRACH preamble Format `4`.
+pub const PRACH_N_ZC_SHORT: usize = 139;
+/// Total number of random access preambles per cell.
+pub const PRACH_NUM_PREAMBLES: u8 = 64;
+
+/// 3GPP TS 36.211 Table 5.7.2-2 `N_CS` values for Formats `0..=3`, unrestricted set.
+pub const N_CS_UNRESTRICTED_839: [u16; 16] = [
+    0, 13, 15, 18, 22, 26, 32, 38, 46, 59, 76, 93, 119, 167, 279, 419,
+];
+
+/// 3GPP TS 36.211 Table 5.7.2-2 `N_CS` values for Formats `0..=3`, restricted set (`0..=14`).
+pub const N_CS_RESTRICTED_839: [u16; 15] = [
+    15, 18, 22, 26, 32, 38, 46, 55, 68, 82, 100, 128, 158, 202, 237,
+];
+
+/// 3GPP TS 36.211 Table 5.7.2-3 `N_CS` values for Format `4` (`0..=6`).
+pub const N_CS_FORMAT4_139: [u16; 7] = [2, 4, 6, 8, 10, 12, 15];
+
+/// Verified leading physical roots from 3GPP TS 36.211 Table 5.7.2-4 (`N_ZC = 839`).
+const TABLE_5_7_2_4_PREFIX: [u16; 6] = [129, 710, 140, 699, 120, 719];
+
+/// LTE PRACH preamble format (TS 36.211 Table 5.7.1-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrachFormat {
+    Format0,
+    Format1,
+    Format2,
+    Format3,
+    Format4,
+}
+
+impl PrachFormat {
+    /// Zadoff-Chu sequence length (`839` for Formats `0..=3`, `139` for Format `4`).
+    #[inline]
+    pub const fn n_zc(self) -> usize {
+        match self {
+            Self::Format4 => PRACH_N_ZC_SHORT,
+            _ => PRACH_N_ZC_LONG,
+        }
+    }
+
+    /// Subcarrier spacing `delta_f_RA` in Hz (`1250` for Formats `0..=3`, `7500` for Format `4`).
+    #[inline]
+    pub const fn subcarrier_spacing_hz(self) -> u32 {
+        match self {
+            Self::Format4 => 7_500,
+            _ => 1_250,
+        }
+    }
+
+    /// Cyclic prefix duration `T_CP` in `T_s` units (`30.72 MHz`).
+    #[inline]
+    pub const fn t_cp_ts(self) -> usize {
+        match self {
+            Self::Format0 => 3_168,
+            Self::Format1 => 21_024,
+            Self::Format2 => 6_240,
+            Self::Format3 => 21_024,
+            Self::Format4 => 448,
+        }
+    }
+
+    /// Sequence duration `T_SEQ` in `T_s` units (`30.72 MHz`).
+    #[inline]
+    pub const fn t_seq_ts(self) -> usize {
+        match self {
+            Self::Format0 | Self::Format1 => 24_576,
+            Self::Format2 | Self::Format3 => 49_152,
+            Self::Format4 => 4_096,
+        }
+    }
+
+    /// Guard time duration `T_GT` in `T_s` units (`30.72 MHz`).
+    #[inline]
+    pub const fn t_gt_ts(self) -> usize {
+        match self {
+            Self::Format0 => 2_976,
+            Self::Format1 => 15_840,
+            Self::Format2 => 6_048,
+            Self::Format3 => 15_840,
+            Self::Format4 => 288,
+        }
+    }
+
+    /// Number of identical ZC sequence repetitions (`2` for Formats `2`/`3`, `1` otherwise).
+    #[inline]
+    pub const fn repetitions(self) -> usize {
+        match self {
+            Self::Format2 | Self::Format3 => 2,
+            _ => 1,
+        }
+    }
+
+    /// Single-symbol DFT/IDFT length at `1.92 MS/s` (`1536` for Formats `0..=3`, `256` for `4`).
+    #[inline]
+    pub const fn fft_len_1p92m(self) -> usize {
+        match self {
+            Self::Format4 => 256,
+            _ => 1_536,
+        }
+    }
+
+    /// CP length in samples at `1.92 MS/s`.
+    #[inline]
+    pub const fn cp_samples_1p92m(self) -> usize {
+        self.t_cp_ts() / 16
+    }
+
+    /// Guard time length in samples at `1.92 MS/s`.
+    #[inline]
+    pub const fn gt_samples_1p92m(self) -> usize {
+        self.t_gt_ts() / 16
+    }
+
+    /// Total preamble length (CP + repeated sequence + guard time) in samples at `1.92 MS/s`.
+    #[inline]
+    pub const fn total_samples_1p92m(self) -> usize {
+        self.cp_samples_1p92m() + self.repetitions() * self.fft_len_1p92m() + self.gt_samples_1p92m()
+    }
+}
+
+/// Root sequence specifier: either a logical index mapped via TS 36.211 Tables 5.7.2-4/5
+/// or a direct physical Zadoff-Chu root `u` (`1 <= u < N_ZC`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrachRootSpec {
+    Logical(u16),
+    Physical(u16),
+}
+
+/// PRACH configuration shared by TX synthesis and RX preamble detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrachConfig {
+    pub format: PrachFormat,
+    pub root: PrachRootSpec,
+    /// `zeroCorrelationZoneConfig` (`0..=15` unrestricted, `0..=14` restricted, `0..=6` Format 4).
+    pub zcz_config: u8,
+    /// Enables high-speed restricted cyclic-shift set (Formats `0..=3` only).
+    pub high_speed_flag: bool,
+    /// Starting DFT bin inside the `1.92 MS/s` PRACH FFT (`1536` or `256` bins).
+    pub freq_offset_bins: usize,
+}
+
+impl PrachConfig {
+    /// Returns the number of cyclic shifts available per root sequence.
+    pub fn shifts_per_root(&self) -> LteResult<u16> {
+        let n_cs = prach_n_cs(self.format, self.zcz_config, self.high_speed_flag)?;
+        if n_cs == 0 {
+            return Ok(1);
+        }
+        Ok((self.format.n_zc() as u16) / n_cs)
+    }
+
+    /// Resolves the physical root sequence `u` and cyclic shift `C_v` for `preamble_id` (`0..=63`).
+    pub fn resolve_preamble(&self, preamble_id: u8) -> LteResult<(u16, u16)> {
+        if preamble_id >= PRACH_NUM_PREAMBLES {
+            return Err(LteError::InvalidArg);
+        }
+        let n_zc = self.format.n_zc();
+        let n_cs = prach_n_cs(self.format, self.zcz_config, self.high_speed_flag)?;
+        let per_root = if self.high_speed_flag && self.format != PrachFormat::Format4 {
+            // Walk physical roots counting valid restricted shifts per root.
+            let mut remaining = preamble_id as u16;
+            let mut root_off = 0u16;
+            loop {
+                let u = self.physical_root_at(root_off)?;
+                let count = restricted_shift_count(u, n_zc as u16, n_cs);
+                if count == 0 {
+                    root_off += 1;
+                    if root_off >= n_zc as u16 {
+                        return Err(LteError::InvalidArg);
+                    }
+                    continue;
+                }
+                if remaining < count {
+                    let c_v = cyclic_shift_c_v_restricted(u, n_zc as u16, n_cs, remaining)?;
+                    return Ok((u, c_v));
+                }
+                remaining -= count;
+                root_off += 1;
+            }
+        } else if n_cs == 0 {
+            let u = self.physical_root_at(preamble_id as u16)?;
+            return Ok((u, 0));
+        } else {
+            (n_zc as u16) / n_cs
+        };
+        let root_off = (preamble_id as u16) / per_root;
+        let v = (preamble_id as u16) % per_root;
+        let u = self.physical_root_at(root_off)?;
+        let c_v = cyclic_shift_c_v(self.format, u, n_cs, v, false)?;
+        Ok((u, c_v))
+    }
+
+    fn physical_root_at(&self, offset: u16) -> LteResult<u16> {
+        let n_zc = self.format.n_zc() as u16;
+        match self.root {
+            PrachRootSpec::Logical(idx) => {
+                logical_to_physical_root(self.format, idx.saturating_add(offset))
+            }
+            PrachRootSpec::Physical(base_u) => {
+                if base_u == 0 || base_u >= n_zc {
+                    return Err(LteError::InvalidArg);
+                }
+                let u = ((base_u as u32 - 1 + offset as u32) % (n_zc as u32 - 1)) as u16 + 1;
+                Ok(u)
+            }
+        }
+    }
+}
+
+/// Detected PRACH preamble report produced by [`detect_prach_preamble`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrachDetection {
+    pub preamble_id: u8,
+    pub root_u: u16,
+    pub c_v: u16,
+    /// Estimated arrival offset in `1.92 MS/s` samples relative to `rx_samples[0]`.
+    pub timing_offset_samples: usize,
+    /// Equivalent timing advance in `T_s` (`30.72 MHz`) ticks (`timing_offset_samples * 16`).
+    pub timing_advance_ts: u32,
+    pub peak_power: f32,
+    pub noise_floor: f32,
+    pub snr_db: f32,
+}
+
+/// Looks up `N_CS` from TS 36.211 Tables 5.7.2-2 and 5.7.2-3.
+pub fn prach_n_cs(format: PrachFormat, zcz_config: u8, high_speed_flag: bool) -> LteResult<u16> {
+    if format == PrachFormat::Format4 {
+        return N_CS_FORMAT4_139
+            .get(zcz_config as usize)
+            .copied()
+            .ok_or(LteError::InvalidArg);
+    }
+    if high_speed_flag {
+        N_CS_RESTRICTED_839
+            .get(zcz_config as usize)
+            .copied()
+            .ok_or(LteError::InvalidArg)
+    } else {
+        N_CS_UNRESTRICTED_839
+            .get(zcz_config as usize)
+            .copied()
+            .ok_or(LteError::InvalidArg)
+    }
+}
+
+/// Exact TS 36.211 Table 5.7.2-5 mapping for Format `4` (`N_ZC = 139`, logical `0..138`).
+pub const fn logical_to_physical_root_format4(logical_idx: u16) -> Option<u16> {
+    if logical_idx >= 138 {
+        return None;
+    }
+    if logical_idx % 2 == 0 {
+        Some(1 + logical_idx / 2)
+    } else {
+        Some(138 - logical_idx / 2)
+    }
+}
+
+/// Maps a logical root sequence index to physical root `u` (`1..N_ZC`).
+///
+/// Format `4` covers the full `0..138` table; Formats `0..=3` map the verified leading entries
+/// (`0..=5`) of TS 36.211 Table 5.7.2-4 and return `Err(LteError::Unsupported)` beyond that
+/// (use [`PrachRootSpec::Physical`] to address arbitrary physical roots directly).
+pub fn logical_to_physical_root(format: PrachFormat, logical_idx: u16) -> LteResult<u16> {
+    if format == PrachFormat::Format4 {
+        return logical_to_physical_root_format4(logical_idx).ok_or(LteError::InvalidArg);
+    }
+    TABLE_5_7_2_4_PREFIX
+        .get(logical_idx as usize)
+        .copied()
+        .ok_or(LteError::Unsupported)
+}
+
+/// Modular inverse `a^-1 mod m` for odd prime `m` (extended Euclidean algorithm).
+const fn mod_inv_u16(a: u16, m: u16) -> u16 {
+    let mut t: i32 = 0;
+    let mut new_t: i32 = 1;
+    let mut r: i32 = m as i32;
+    let mut new_r: i32 = (a % m) as i32;
+    while new_r != 0 {
+        let q = r / new_r;
+        let tmp_t = t - q * new_t;
+        t = new_t;
+        new_t = tmp_t;
+        let tmp_r = r - q * new_r;
+        r = new_r;
+        new_r = tmp_r;
+    }
+    if t < 0 {
+        t += m as i32;
+    }
+    t as u16
+}
+
+/// Computes `d_u` for TS 36.211 §5.7.2 restricted cyclic-shift sets.
+const fn restricted_du(u: u16, n_zc: u16) -> u16 {
+    let p = mod_inv_u16(u, n_zc);
+    if p < n_zc / 2 {
+        p
+    } else {
+        n_zc - p
+    }
+}
+
+/// Number of valid cyclic shifts for a root under TS 36.211 §5.7.2 restricted sets.
+fn restricted_shift_count(u: u16, n_zc: u16, n_cs: u16) -> u16 {
+    if n_cs == 0 {
+        return 1;
+    }
+    let d_u = restricted_du(u, n_zc);
+    let n_group: u16;
+    let n_shift: u16;
+    if d_u >= n_cs && d_u < n_zc / 3 {
+        n_shift = d_u / n_cs;
+        n_group = n_zc / d_u;
+        let d_bar = n_zc - 2 * d_u;
+        let n_bar_shift = if d_bar >= 2 * d_u {
+            (d_bar - 2 * d_u) / n_cs
+        } else {
+            0
+        };
+        // Total shifts across groups plus trailing remainder group if valid.
+        n_group * n_shift + n_bar_shift
+    } else if d_u >= n_zc / 3 && d_u <= (n_zc - n_cs) / 2 {
+        n_shift = (n_zc - 2 * d_u) / n_cs;
+        n_group = n_zc / (n_zc - 2 * d_u);
+        n_group * n_shift
+    } else {
+        0
+    }
+}
+
+fn cyclic_shift_c_v_restricted(u: u16, n_zc: u16, n_cs: u16, v: u16) -> LteResult<u16> {
+    if n_cs == 0 {
+        return Ok(0);
+    }
+    let d_u = restricted_du(u, n_zc);
+    if d_u >= n_cs && d_u < n_zc / 3 {
+        let n_shift = d_u / n_cs;
+        let n_group = n_zc / d_u;
+        let d_bar = n_zc - 2 * d_u;
+        let n_bar_shift = if d_bar >= 2 * d_u {
+            (d_bar - 2 * d_u) / n_cs
+        } else {
+            0
+        };
+        if v < n_group * n_shift {
+            Ok((v / n_shift) * d_u + (v % n_shift) * n_cs)
+        } else if v < n_group * n_shift + n_bar_shift {
+            let v_rem = v - n_group * n_shift;
+            Ok((n_group * d_u + v_rem * n_cs) % n_zc)
+        } else {
+            Err(LteError::InvalidArg)
+        }
+    } else if d_u >= n_zc / 3 && d_u <= (n_zc - n_cs) / 2 {
+        let n_shift = (n_zc - 2 * d_u) / n_cs;
+        let n_group = n_zc / (n_zc - 2 * d_u);
+        if v < n_group * n_shift {
+            Ok((v / n_shift) * (n_zc - 2 * d_u) + (v % n_shift) * n_cs)
+        } else {
+            Err(LteError::InvalidArg)
+        }
+    } else {
+        Err(LteError::InvalidArg)
+    }
+}
+
+/// Computes cyclic shift `C_v` per TS 36.211 §5.7.2.
+pub fn cyclic_shift_c_v(
+    format: PrachFormat,
+    root_u: u16,
+    n_cs: u16,
+    v: u16,
+    high_speed_flag: bool,
+) -> LteResult<u16> {
+    let n_zc = format.n_zc() as u16;
+    if root_u == 0 || root_u >= n_zc {
+        return Err(LteError::InvalidArg);
+    }
+    if high_speed_flag && format != PrachFormat::Format4 {
+        return cyclic_shift_c_v_restricted(root_u, n_zc, n_cs, v);
+    }
+    if n_cs == 0 {
+        return Ok(0);
+    }
+    let max_v = n_zc / n_cs;
+    if v >= max_v {
+        return Err(LteError::InvalidArg);
+    }
+    Ok(v * n_cs)
+}
+
+/// Generates time-domain root Zadoff-Chu sequence `x_u(n) = exp(-j * pi * u * n * (n + 1) / N_ZC)`.
+pub fn prach_zc_root(root_u: u16, n_zc: usize, out: &mut [Complex32]) -> LteResult<()> {
+    if n_zc == 0 || root_u == 0 || root_u as usize >= n_zc {
+        return Err(LteError::InvalidArg);
+    }
+    if out.len() < n_zc {
+        return Err(LteError::BufferTooSmall);
+    }
+    let u = root_u as u64;
+    let m2 = (2 * n_zc) as u64;
+    let inv_nzc = -PI / (n_zc as f32);
+    for (n, dst) in out[..n_zc].iter_mut().enumerate() {
+        let nu = n as u64;
+        let exp = (u * nu * (nu + 1)) % m2;
+        *dst = Complex32::from_polar(1.0, inv_nzc * (exp as f32));
+    }
+    Ok(())
+}
+
+/// Computes the exact `N_ZC`-point DFT `X_{u,v}(k)` in `O(N_ZC)` operations using the prime-length
+/// Zadoff-Chu closed-form DFT identity:
+///
+/// `X_u(k) = X_u(0) * x_u^*((u^-1 * k) mod N_ZC)`,
+/// `X_{u,v}(k) = X_u(k) * exp(+j * 2 * pi * k * C_v / N_ZC)`.
+pub fn prach_generate_fd(
+    root_u: u16,
+    c_v: u16,
+    n_zc: usize,
+    out_fd: &mut [Complex32],
+) -> LteResult<()> {
+    if (n_zc != PRACH_N_ZC_LONG && n_zc != PRACH_N_ZC_SHORT)
+        || root_u == 0
+        || root_u as usize >= n_zc
+    {
+        return Err(LteError::InvalidArg);
+    }
+    if out_fd.len() < n_zc {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    let u = root_u as u64;
+    let n64 = n_zc as u64;
+    let m2 = 2 * n64;
+    let neg_pi_over_n = -PI / (n_zc as f32);
+    let pos_pi_over_n = PI / (n_zc as f32);
+
+    // Quadratic Gauss sum X_u(0) = sum_{n=0}^{N_ZC-1} x_u(n).
+    let mut x0 = Complex32::ZERO;
+    for n in 0..n64 {
+        let exp = (u * n * (n + 1)) % m2;
+        x0 += Complex32::from_polar(1.0, neg_pi_over_n * (exp as f32));
+    }
+
+    let u_inv = mod_inv_u16(root_u, n_zc as u16) as u64;
+    let cv64 = (c_v as u64) % n64;
+    let shift_step = TAU / (n_zc as f32);
+
+    for (k, dst) in out_fd[..n_zc].iter_mut().enumerate() {
+        let k64 = k as u64;
+        let a = (u_inv * k64) % n64;
+        let exp = (u * a * (a + 1)) % m2;
+        let zc_conj = Complex32::from_polar(1.0, pos_pi_over_n * (exp as f32));
+        let shift_exp = (k64 * cv64) % n64;
+        let shift = Complex32::from_polar(1.0, shift_step * (shift_exp as f32));
+        *dst = x0 * zc_conj * shift;
+    }
+    Ok(())
+}
+
+/// Synthesises a `1.92 MS/s` baseband PRACH preamble (`CP + repeated SEQ + GT`).
+///
+/// Strictly gated behind `tx-lab` / `cfg(test)` and requires [`TxPermitToken`].
+#[cfg(any(test, feature = "tx-lab"))]
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_prach_tx(
+    cfg: &PrachConfig,
+    preamble_id: u8,
+    zc_fd: &mut [Complex32],
+    fft_work: &mut [Complex32],
+    dft_work: &mut [Complex32],
+    sym_out: &mut [Complex32],
+    out_samples: &mut [Complex32],
+    _permit: &TxPermitToken,
+) -> LteResult<usize> {
+    let n_zc = cfg.format.n_zc();
+    let dft_len = cfg.format.fft_len_1p92m();
+    let cp_len = cfg.format.cp_samples_1p92m();
+    let reps = cfg.format.repetitions();
+    let total = cfg.format.total_samples_1p92m();
+
+    if zc_fd.len() < n_zc || fft_work.len() < dft_len || dft_work.len() < dft_len || sym_out.len() < dft_len {
+        return Err(LteError::BufferTooSmall);
+    }
+    if out_samples.len() < total {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    let (root_u, c_v) = cfg.resolve_preamble(preamble_id)?;
+    prach_generate_fd(root_u, c_v, n_zc, &mut zc_fd[..n_zc])?;
+
+    for x in fft_work[..dft_len].iter_mut() {
+        *x = Complex32::ZERO;
+    }
+    let k_start = cfg.freq_offset_bins % dft_len;
+    // Normalise X_{u,v} by 1 / sqrt(N_ZC) before IDFT so preamble energy stays unit-variance.
+    let norm_fd = 1.0 / sqrt_f32(n_zc as f32);
+    for (k, &val) in zc_fd[..n_zc].iter().enumerate() {
+        fft_work[(k_start + k) % dft_len] = val.scale(norm_fd);
+    }
+    mixed_radix_dft(&fft_work[..dft_len], &mut sym_out[..dft_len], &mut dft_work[..dft_len], true)?;
+
+    let time_scale = sqrt_f32(dft_len as f32);
+    for x in sym_out[..dft_len].iter_mut() {
+        *x = x.scale(time_scale);
+    }
+
+    out_samples[..cp_len].copy_from_slice(&sym_out[dft_len - cp_len..dft_len]);
+    let mut off = cp_len;
+    for _ in 0..reps {
+        out_samples[off..off + dft_len].copy_from_slice(&sym_out[..dft_len]);
+        off += dft_len;
+    }
+    for x in out_samples[off..total].iter_mut() {
+        *x = Complex32::ZERO;
+    }
+    Ok(total)
+}
+
+/// Detects the strongest PRACH preamble across `0..64` using frequency-domain ZC correlation
+/// and an inverse mixed-radix DFT power-delay profile (`1.92 MS/s`).
+///
+/// Caller provides scratch buffers (`zc_fd` len `>= N_ZC`, `fft_work`/`dft_work`/`corr_time`
+/// len `>= fft_len_1p92m`). Always enabled for host eNodeB loopback verification.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_prach_preamble(
+    cfg: &PrachConfig,
+    rx_samples: &[Complex32],
+    max_delay_samples: usize,
+    threshold_snr_db: f32,
+    zc_fd: &mut [Complex32],
+    rx_fd: &mut [Complex32],
+    fft_work: &mut [Complex32],
+    dft_work: &mut [Complex32],
+    pdp_buf: &mut [Complex32],
+) -> LteResult<Option<PrachDetection>> {
+    let n_zc = cfg.format.n_zc();
+    let dft_len = cfg.format.fft_len_1p92m();
+    let cp_len = cfg.format.cp_samples_1p92m();
+    let reps = cfg.format.repetitions();
+    let min_len = cp_len + reps * dft_len;
+
+    if rx_samples.len() < min_len {
+        return Err(LteError::BufferTooShort);
+    }
+    if zc_fd.len() < n_zc
+        || rx_fd.len() < dft_len
+        || fft_work.len() < dft_len
+        || dft_work.len() < dft_len
+        || pdp_buf.len() < dft_len
+    {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    // Coherently average repetitions when Format 2 or 3 is used.
+    let inv_reps = 1.0 / (reps as f32);
+    for i in 0..dft_len {
+        let mut acc = Complex32::ZERO;
+        for r in 0..reps {
+            acc += rx_samples[cp_len + r * dft_len + i];
+        }
+        fft_work[i] = acc.scale(inv_reps);
+    }
+    mixed_radix_dft(&fft_work[..dft_len], &mut rx_fd[..dft_len], &mut dft_work[..dft_len], false)?;
+
+    let k_start = cfg.freq_offset_bins % dft_len;
+    let n_cs = prach_n_cs(cfg.format, cfg.zcz_config, cfg.high_speed_flag)?;
+    let max_zcz_win = if n_cs == 0 {
+        dft_len
+    } else {
+        ((n_cs as usize) * dft_len / n_zc).max(1)
+    };
+    let delay_win = (max_delay_samples + 1).min(max_zcz_win);
+
+    let mut cached_root: u16 = 0;
+    let mut best: Option<PrachDetection> = None;
+    let mut noise_sum = 0.0f32;
+    let mut noise_count = 0usize;
+
+    for preamble_id in 0..PRACH_NUM_PREAMBLES {
+        let (root_u, c_v) = cfg.resolve_preamble(preamble_id)?;
+        if root_u != cached_root {
+            cached_root = root_u;
+            prach_generate_fd(root_u, 0, n_zc, &mut zc_fd[..n_zc])?;
+            for x in fft_work[..dft_len].iter_mut() {
+                *x = Complex32::ZERO;
+            }
+            for k in 0..n_zc {
+                fft_work[k] = rx_fd[(k_start + k) % dft_len] * zc_fd[k].conj();
+            }
+            mixed_radix_dft(
+                &fft_work[..dft_len],
+                &mut pdp_buf[..dft_len],
+                &mut dft_work[..dft_len],
+                true,
+            )?;
+
+            // Accumulate baseline noise power across all PDP bins of this root.
+            for bin in &pdp_buf[..dft_len] {
+                noise_sum += bin.norm_sq();
+                noise_count += 1;
+            }
+        }
+
+        // Expected zero-delay bin m_0 = ((N_ZC - C_v) * dft_len / N_ZC) mod dft_len.
+        let m0 = ((((n_zc as u64 - c_v as u64) % n_zc as u64) * (dft_len as u64) + (n_zc as u64) / 2)
+            / (n_zc as u64)) as usize
+            % dft_len;
+
+        let mut local_peak = 0.0f32;
+        let mut local_delay = 0usize;
+        for d in 0..delay_win {
+            let idx = (m0 + d) % dft_len;
+            let p = pdp_buf[idx].norm_sq();
+            if p > local_peak {
+                local_peak = p;
+                local_delay = d;
+            }
+        }
+
+        let replace = match best {
+            Some(prev) => local_peak > prev.peak_power,
+            None => true,
+        };
+        if replace {
+            best = Some(PrachDetection {
+                preamble_id,
+                root_u,
+                c_v,
+                timing_offset_samples: local_delay,
+                timing_advance_ts: (local_delay as u32) * 16,
+                peak_power: local_peak,
+                noise_floor: 0.0,
+                snr_db: 0.0,
+            });
+        }
+    }
+
+    let Some(mut det) = best else {
+        return Ok(None);
+    };
+    let excl = noise_count.saturating_sub(1).max(1);
+    let noise_floor = max_f32((noise_sum - det.peak_power) / (excl as f32), 1.0e-12);
+    let snr_db = 10.0 * log10_f32(max_f32(det.peak_power / noise_floor, 1.0e-6));
+    det.noise_floor = noise_floor;
+    det.snr_db = snr_db;
+
+    if snr_db >= threshold_snr_db {
+        Ok(Some(det))
+    } else {
+        Ok(None)
+    }
+}
