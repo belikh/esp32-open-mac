@@ -366,6 +366,173 @@ pub mod device {
     static S_LTE_DRIVER: SyncCell<*mut LteNetifDriver> = SyncCell::new(ptr::null_mut());
     // Allocated once in PSRAM on ESP32-S3 so the 12 KiB RX/TX rings consume zero internal DRAM.
     static S_LTE_SINK: SyncCell<*mut LteNetifSink> = SyncCell::new(ptr::null_mut());
+    // 1500 B PSRAM scratch buffer used by `lte_lwip_output` to linearise chained pbufs without stack bloat.
+    static S_LTE_TX_SCRATCH: SyncCell<*mut u8> = SyncCell::new(ptr::null_mut());
+
+    // Raw L3 IPv4 lwIP vanilla netstack (`no PPP`, `no Ethernet/ARP`).
+    // Must stay `'static` because `esp_netif_new` retains the pointer.
+    #[repr(C)]
+    struct StaticLteNetstackConfig {
+        init_fn: bindings::init_fn_t,
+        input_fn: bindings::input_fn_t,
+    }
+    const _: () = assert!(
+        core::mem::size_of::<StaticLteNetstackConfig>()
+            == bindings::APP_NETIF_STACK_CFG_SIZE as usize
+    );
+    const _: () = assert!(
+        core::mem::align_of::<StaticLteNetstackConfig>()
+            == bindings::APP_NETIF_STACK_CFG_ALIGN as usize
+    );
+    const _: () = assert!(
+        core::mem::offset_of!(StaticLteNetstackConfig, init_fn)
+            == bindings::APP_NETIF_STACK_LWIP_INIT_OFF as usize
+    );
+    const _: () = assert!(
+        core::mem::offset_of!(StaticLteNetstackConfig, input_fn)
+            == bindings::APP_NETIF_STACK_LWIP_INPUT_OFF as usize
+    );
+    unsafe impl Sync for StaticLteNetstackConfig {}
+
+    static S_LTE_NETSTACK_CFG: StaticLteNetstackConfig = StaticLteNetstackConfig {
+        init_fn: Some(lte_lwip_init),
+        input_fn: Some(lte_lwip_input),
+    };
+
+    #[inline]
+    unsafe fn netif_field_ptr<T>(netif: *mut bindings::netif, offset: usize) -> *mut T {
+        (netif as *mut u8).add(offset) as *mut T
+    }
+
+    unsafe extern "C" fn lte_lwip_output(
+        netif: *mut bindings::netif,
+        p: *mut bindings::pbuf,
+        _ipaddr: *const bindings::ip4_addr_t,
+    ) -> bindings::err_t {
+        if netif.is_null() || p.is_null() {
+            return bindings::APP_ERR_IF as bindings::err_t;
+        }
+        let tot_len = (*p).tot_len as usize;
+        if !(super::IPV4_MIN_HEADER_LEN..=super::LTE_NETIF_MTU_MAX).contains(&tot_len) {
+            return bindings::APP_ERR_IF as bindings::err_t;
+        }
+        let esp_netif =
+            *netif_field_ptr::<*mut c_void>(netif, bindings::APP_NETIF_STATE_OFF)
+                as *mut bindings::esp_netif_t;
+        if esp_netif.is_null() {
+            return bindings::APP_ERR_IF as bindings::err_t;
+        }
+        let mut scratch = *S_LTE_TX_SCRATCH.get();
+        if scratch.is_null() {
+            scratch = heap_caps_calloc(1, super::LTE_NETIF_MTU_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+                as *mut u8;
+            if scratch.is_null() {
+                scratch = calloc(1, super::LTE_NETIF_MTU_MAX) as *mut u8;
+            }
+            if scratch.is_null() {
+                return bindings::APP_ERR_MEM as bindings::err_t;
+            }
+            *S_LTE_TX_SCRATCH.get() = scratch;
+        }
+        let copied = bindings::pbuf_copy_partial(p, scratch as *mut c_void, tot_len as u16, 0) as usize;
+        if copied != tot_len {
+            return bindings::APP_ERR_IF as bindings::err_t;
+        }
+        match bindings::esp_netif_transmit(esp_netif, scratch as *mut c_void, tot_len) {
+            bindings::APP_ESP_OK => bindings::APP_ERR_OK as bindings::err_t,
+            bindings::APP_ESP_ERR_NO_MEM => bindings::APP_ERR_MEM as bindings::err_t,
+            _ => bindings::APP_ERR_IF as bindings::err_t,
+        }
+    }
+
+    unsafe extern "C" fn lte_lwip_init(netif: *mut bindings::netif) -> bindings::err_t {
+        if netif.is_null() {
+            return bindings::APP_ERR_IF as bindings::err_t;
+        }
+        let name = netif_field_ptr::<[c_char; 2]>(netif, bindings::APP_NETIF_NAME_OFF);
+        (*name)[0] = b'l' as c_char;
+        (*name)[1] = b't' as c_char;
+        *netif_field_ptr::<u16>(netif, bindings::APP_NETIF_MTU_OFF) = super::LTE_NETIF_MTU_MAX as u16;
+        *netif_field_ptr::<bindings::netif_output_fn>(netif, bindings::APP_NETIF_OUTPUT_OFF) =
+            Some(lte_lwip_output);
+        *netif_field_ptr::<bindings::netif_linkoutput_fn>(
+            netif,
+            bindings::APP_NETIF_LINKOUTPUT_OFF,
+        ) = None;
+        // Raw L3 IPv4 point-to-point netif: no NETIF_FLAG_ETHERNET, no NETIF_FLAG_ETHARP.
+        *netif_field_ptr::<u8>(netif, bindings::APP_NETIF_FLAGS_OFF) = 0;
+        bindings::APP_ERR_OK as bindings::err_t
+    }
+
+    #[cfg(openmac_netif_recv_ret)]
+    unsafe extern "C" fn lte_lwip_input(
+        h: *mut c_void,
+        buffer: *mut c_void,
+        len: usize,
+        l2_buff: *mut c_void,
+    ) -> bindings::esp_err_t {
+        lte_lwip_input_inner(h, buffer, len, l2_buff)
+    }
+
+    #[cfg(not(openmac_netif_recv_ret))]
+    unsafe extern "C" fn lte_lwip_input(
+        h: *mut c_void,
+        buffer: *mut c_void,
+        len: usize,
+        l2_buff: *mut c_void,
+    ) {
+        let _ = lte_lwip_input_inner(h, buffer, len, l2_buff);
+    }
+
+    unsafe fn lte_lwip_input_inner(
+        h: *mut c_void,
+        buffer: *mut c_void,
+        len: usize,
+        l2_buff: *mut c_void,
+    ) -> bindings::esp_err_t {
+        let netif = h as *mut bindings::netif;
+        if netif.is_null() {
+            return bindings::APP_ESP_ERR_INVALID_ARG;
+        }
+        let esp_netif = *netif_field_ptr::<*mut c_void>(netif, bindings::APP_NETIF_STATE_OFF);
+        let flags = *netif_field_ptr::<u8>(netif, bindings::APP_NETIF_FLAGS_OFF);
+        let is_up = (flags & bindings::APP_NETIF_FLAG_UP) != 0;
+        let mut rc = bindings::APP_ESP_FAIL;
+        if is_up
+            && !buffer.is_null()
+            && (super::IPV4_MIN_HEADER_LEN..=super::LTE_NETIF_MTU_MAX).contains(&len)
+        {
+            let input_fn = *netif_field_ptr::<bindings::netif_input_fn>(
+                netif,
+                bindings::APP_NETIF_INPUT_OFF,
+            );
+            if let Some(input_cb) = input_fn {
+                let p = bindings::pbuf_alloc(
+                    bindings::APP_PBUF_RAW,
+                    len as u16,
+                    bindings::APP_PBUF_RAM,
+                );
+                if !p.is_null() {
+                    if bindings::pbuf_take(p, buffer, len as u16) == bindings::APP_ERR_OK as bindings::err_t
+                    {
+                        if input_cb(p, netif) == bindings::APP_ERR_OK as bindings::err_t {
+                            rc = bindings::APP_ESP_OK;
+                        } else {
+                            bindings::pbuf_free(p);
+                        }
+                    } else {
+                        bindings::pbuf_free(p);
+                    }
+                } else {
+                    rc = bindings::APP_ESP_ERR_NO_MEM;
+                }
+            }
+        }
+        if !l2_buff.is_null() && !esp_netif.is_null() {
+            bindings::esp_netif_free_rx_buffer(esp_netif, l2_buff);
+        }
+        rc
+    }
 
     unsafe fn ensure_sink() -> *mut LteNetifSink {
         let cur = *S_LTE_SINK.get();
@@ -402,8 +569,8 @@ pub mod device {
             (*sink).state.ul_drops = (*sink).state.ul_drops.saturating_add(1);
             return bindings::APP_ESP_ERR_INVALID_ARG;
         }
-        // Note: while `_g_esp_netif_netstack_default_wifi_sta` (L2 Ethernet) is active,
-        // non-IPv4 Ethernet frames are honestly rejected by `queue_ul_ipv4` validation.
+        // `_g_esp_netif_netstack` is raw L3 IPv4 (`lte_lwip_init`/`lte_lwip_output`);
+        // `queue_ul_ipv4` still enforces valid IPv4 header + MTU bounds.
         let pkt = slice::from_raw_parts(buffer as *const u8, len);
         match (*sink).queue_ul_ipv4(pkt) {
             Ok(()) => bindings::APP_ESP_OK,
@@ -462,9 +629,8 @@ pub mod device {
 
         // `flags = 0` disables DHCP client, auto-up, GARP, and IPv6 autoconfig so `lte0`
         // stays honestly down / 0.0.0.0 until a real EPS bearer attaches.
-        // `CONFIG_LWIP_PPP_SUPPORT` is unset in `sdkconfig`, so PPP netstack returns
-        // `ESP_ERR_NOT_SUPPORTED`; keep the Ethernet-framed Wi-Fi STA netstack honestly
-        // documented here until a raw-IPv4 netstack is enabled.
+        // Uses a custom raw L3 IPv4 lwIP vanilla netstack (`lte_lwip_init`/`lte_lwip_input`):
+        // zero PPP overhead and zero fake Ethernet/ARP framing.
         let mut base_cfg = bindings::_g_esp_netif_inherent_sta_config;
         base_cfg.flags = 0;
         base_cfg.ip_info = ptr::null();
@@ -477,7 +643,8 @@ pub mod device {
         let cfg = RawEspNetifConfig {
             base: &base_cfg,
             driver: ptr::null(),
-            stack: bindings::_g_esp_netif_netstack_default_wifi_sta,
+            stack: &S_LTE_NETSTACK_CFG as *const StaticLteNetstackConfig
+                as *const bindings::esp_netif_netstack_config_t,
         };
         let netif = bindings::esp_netif_new(
             &cfg as *const RawEspNetifConfig as *const bindings::esp_netif_config_t,
@@ -563,17 +730,25 @@ pub mod device {
         bindings::APP_ESP_OK
     }
 
-    /// Validates and queues a downlink raw IPv4 packet in `dl_ring` (returns `Err` when detached).
-    ///
-    /// Raw L3 IPv4 packets are held in `dl_ring` rather than passed to `esp_netif_receive`
-    /// while `lte0` uses the Ethernet-framed `wlanif` netstack (`CONFIG_LWIP_PPP_SUPPORT=0`),
-    /// preventing `ethernet_input` from misinterpreting IPv4 headers as Ethernet frames.
+    /// Validates, queues, and injects a downlink raw IPv4 packet straight into the `lte0` lwIP
+    /// raw L3 netstack when a bearer is attached and started (returns `Err` when detached).
     pub unsafe fn lte_netif_deliver_dl_ipv4(packet: &[u8]) -> LteResult<()> {
         let sink = *S_LTE_SINK.get();
         if sink.is_null() {
             return Err(LteError::InvalidState);
         }
-        (*sink).on_dl_ipv4(packet)
+        (*sink).on_dl_ipv4(packet)?;
+        let netif = *S_LTE_NETIF.get();
+        let drv = *S_LTE_DRIVER.get();
+        if !netif.is_null() && !drv.is_null() && (*drv).started {
+            let _ = bindings::esp_netif_receive(
+                netif,
+                packet.as_ptr() as *mut c_void,
+                packet.len(),
+                ptr::null_mut(),
+            );
+        }
+        Ok(())
     }
 
     /// Drains the oldest queued downlink raw IPv4 packet into `out`.
@@ -645,7 +820,7 @@ pub mod device {
             None => -1,
         };
         printf(
-            c"lte netif: if=lte0 key=OPENMAC_LTE inited=1 state=%s bearer=%d mtu=%u ip=%u.%u.%u.%u gw=%u.%u.%u.%u dl=%lu ul=%lu dl_q=%lu ul_q=%lu dl_drop=%lu ul_drop=%lu (l2_eth netstack; raw IPv4 queued, PPP disabled)\n"
+            c"lte netif: if=lte0 key=OPENMAC_LTE stack=raw_l3_ipv4 inited=1 state=%s bearer=%d mtu=%u ip=%u.%u.%u.%u gw=%u.%u.%u.%u dl=%lu ul=%lu dl_q=%lu ul_q=%lu dl_drop=%lu ul_drop=%lu\n"
                 .as_ptr(),
             if up { c"up".as_ptr() } else { c"down".as_ptr() },
             bearer_id,

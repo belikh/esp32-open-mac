@@ -17,6 +17,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(openmac_has_app_bindings)");
     println!("cargo:rustc-check-cfg=cfg(openmac_coex_ble_self_test)");
     println!("cargo:rustc-check-cfg=cfg(openmac_target_esp32s3)");
+    println!("cargo:rustc-check-cfg=cfg(openmac_netif_recv_ret)");
     println!("cargo:rerun-if-env-changed=OPENMAC_CONFIG_DIR");
     println!("cargo:rerun-if-env-changed=OPENMAC_IDF_TARGET");
     println!("cargo:rerun-if-env-changed=OPENMAC_IDF_INCLUDE_FILE");
@@ -79,6 +80,12 @@ fn generate_app_config_rs(out_dir: &Path) {
                             if rest.trim() == "1" {
                                 println!("cargo:rustc-cfg=openmac_coex_ble_self_test");
                             }
+                        } else if let Some(rest) =
+                            line.strip_prefix("#define CONFIG_ESP_NETIF_RECEIVE_REPORT_ERRORS")
+                        {
+                            if rest.trim() == "1" {
+                                println!("cargo:rustc-cfg=openmac_netif_recv_ret");
+                            }
                         }
                     }
                 }
@@ -119,6 +126,10 @@ fn generate_app_bindings(
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_netif_defaults.h"
+#include "esp_netif_net_stack.h"
+#include "lwip/netif.h"
+#include "lwip/pbuf.h"
+#include "lwip/esp_netif_net_stack.h"
 #include "esp_wifi.h"
 #include "esp_ota_ops.h"
 #include "esp_app_desc.h"
@@ -172,6 +183,28 @@ static const int APP_IP_DEFAULT_TTL = IP_DEFAULT_TTL;
 static const int32_t APP_PD_PASS = pdPASS;
 static const int32_t APP_TSK_NO_AFFINITY = tskNO_AFFINITY;
 static const uint32_t APP_CONFIG_TICK_RATE_HZ = configTICK_RATE_HZ;
+static const uint32_t APP_PBUF_RAW = (uint32_t)PBUF_RAW;
+static const uint32_t APP_PBUF_RAM = (uint32_t)PBUF_RAM;
+static const int32_t APP_ERR_OK = (int32_t)ERR_OK;
+static const int32_t APP_ERR_MEM = (int32_t)ERR_MEM;
+static const int32_t APP_ERR_IF = (int32_t)ERR_IF;
+static const uint8_t APP_NETIF_FLAG_UP = (uint8_t)NETIF_FLAG_UP;
+static const uint8_t APP_NETIF_FLAG_BROADCAST = (uint8_t)NETIF_FLAG_BROADCAST;
+
+/* `bindgen 0.69.5` emits forward-declared `struct netif` and anonymous-union
+ * `struct esp_netif_netstack_config` as empty `{ _address: u8 }` structs, so
+ * re-export their ABI-exact sizes, alignment, and field offsets directly. */
+static const size_t APP_NETIF_STATE_OFF = offsetof(struct netif, state);
+static const size_t APP_NETIF_MTU_OFF = offsetof(struct netif, mtu);
+static const size_t APP_NETIF_FLAGS_OFF = offsetof(struct netif, flags);
+static const size_t APP_NETIF_NAME_OFF = offsetof(struct netif, name);
+static const size_t APP_NETIF_INPUT_OFF = offsetof(struct netif, input);
+static const size_t APP_NETIF_OUTPUT_OFF = offsetof(struct netif, output);
+static const size_t APP_NETIF_LINKOUTPUT_OFF = offsetof(struct netif, linkoutput);
+static const size_t APP_NETIF_STACK_CFG_SIZE = sizeof(struct esp_netif_netstack_config);
+static const size_t APP_NETIF_STACK_CFG_ALIGN = _Alignof(struct esp_netif_netstack_config);
+static const size_t APP_NETIF_STACK_LWIP_INIT_OFF = offsetof(struct esp_netif_netstack_config, lwip.init_fn);
+static const size_t APP_NETIF_STACK_LWIP_INPUT_OFF = offsetof(struct esp_netif_netstack_config, lwip.input_fn);
 "#,
     )
     .expect("Failed to write app_wrapper.h");
@@ -182,9 +215,9 @@ static const uint32_t APP_CONFIG_TICK_RATE_HZ = configTICK_RATE_HZ;
         .ctypes_prefix("core::ffi")
         .generate_comments(false)
         .layout_tests(false)
-        .allowlist_type(r"(esp_err_t|esp_log_level_t|esp_mac_type_t|esp_event_base_t|esp_event_handler_t|esp_netif_.*|esp_ip4_addr_t|esp_ip_addr_t|ip_event_.*|ip_addr_t|ip4_addr_t|in_addr|sockaddr|sockaddr_in|socklen_t|timeval|esp_ping_.*|esp_partition_t|esp_ota_.*|esp_app_desc_t|mbedtls_sha256_context|TaskHandle_t|BaseType_t|UBaseType_t|TickType_t|wifi_.*|rs_mac_interface_type_t)")
+        .allowlist_type(r"(esp_err_t|esp_log_level_t|esp_mac_type_t|esp_event_base_t|esp_event_handler_t|esp_netif_.*|esp_ip4_addr_t|esp_ip_addr_t|ip_event_.*|ip_addr_t|ip4_addr_t|in_addr|sockaddr|sockaddr_in|socklen_t|timeval|esp_ping_.*|esp_partition_t|esp_ota_.*|esp_app_desc_t|mbedtls_sha256_context|TaskHandle_t|BaseType_t|UBaseType_t|TickType_t|wifi_.*|rs_mac_interface_type_t|netif|netif_input_fn|netif_output_fn|netif_linkoutput_fn|init_fn_t|input_fn_t|pbuf|pbuf_layer|pbuf_type|err_t)")
         .allowlist_var(r"(APP_.*|IP_EVENT|ESP_NETIF_DNS_.*|_g_esp_netif_inherent_sta_config|_g_esp_netif_inherent_ap_config|_g_esp_netif_netstack_default_wifi_sta|_g_esp_netif_netstack_default_wifi_ap)")
-        .allowlist_function(r"(esp_err_to_name|esp_log_write|esp_log_timestamp|esp_read_mac|esp_restart|esp_timer_get_time|heap_caps_get_free_size|nvs_flash_init|nvs_flash_erase|esp_event_loop_create_default|esp_event_handler_register|esp_netif_init|esp_netif_new|esp_netif_attach|esp_netif_set_driver_config|esp_netif_set_hostname|esp_netif_set_mac|esp_netif_set_ip_info|esp_netif_get_ip_info|esp_netif_get_dns_info|esp_netif_is_netif_up|esp_netif_get_netif_impl_index|esp_netif_get_handle_from_ifkey|esp_netif_dhcpc_start|esp_netif_dhcpc_stop|esp_netif_action_start|esp_netif_action_stop|esp_netif_action_connected|esp_netif_action_disconnected|esp_netif_receive|esp_ping_new_session|esp_ping_delete_session|esp_ping_start|esp_ping_stop|esp_ping_get_profile|esp_ota_get_running_partition|esp_ota_get_next_update_partition|esp_ota_get_state_partition|esp_ota_begin|esp_ota_write|esp_ota_end|esp_ota_abort|esp_ota_set_boot_partition|esp_ota_mark_app_valid_cancel_rollback|esp_app_get_description|mbedtls_sha256_init|mbedtls_sha256_free|mbedtls_sha256_starts|mbedtls_sha256_update|mbedtls_sha256_finish|ipaddr_aton|ipaddr_ntoa|ip4addr_aton|ip4addr_ntoa|ipaddr_addr|lwip_socket|lwip_bind|lwip_listen|lwip_accept|lwip_connect|lwip_recv|lwip_recvfrom|lwip_send|lwip_sendto|lwip_setsockopt|lwip_close|xTaskCreatePinnedToCore|vTaskDelay|vTaskDelete|__errno)");
+        .allowlist_function(r"(esp_err_to_name|esp_log_write|esp_log_timestamp|esp_read_mac|esp_restart|esp_timer_get_time|heap_caps_get_free_size|nvs_flash_init|nvs_flash_erase|esp_event_loop_create_default|esp_event_handler_register|esp_netif_init|esp_netif_new|esp_netif_attach|esp_netif_set_driver_config|esp_netif_set_hostname|esp_netif_set_mac|esp_netif_set_ip_info|esp_netif_get_ip_info|esp_netif_get_dns_info|esp_netif_is_netif_up|esp_netif_get_netif_impl_index|esp_netif_get_handle_from_ifkey|esp_netif_dhcpc_start|esp_netif_dhcpc_stop|esp_netif_action_start|esp_netif_action_stop|esp_netif_action_connected|esp_netif_action_disconnected|esp_netif_receive|esp_netif_transmit|esp_netif_free_rx_buffer|pbuf_alloc|pbuf_free|pbuf_take|pbuf_copy_partial|esp_ping_new_session|esp_ping_delete_session|esp_ping_start|esp_ping_stop|esp_ping_get_profile|esp_ota_get_running_partition|esp_ota_get_next_update_partition|esp_ota_get_state_partition|esp_ota_begin|esp_ota_write|esp_ota_end|esp_ota_abort|esp_ota_set_boot_partition|esp_ota_mark_app_valid_cancel_rollback|esp_app_get_description|mbedtls_sha256_init|mbedtls_sha256_free|mbedtls_sha256_starts|mbedtls_sha256_update|mbedtls_sha256_finish|ipaddr_aton|ipaddr_ntoa|ip4addr_aton|ip4addr_ntoa|ipaddr_addr|lwip_socket|lwip_bind|lwip_listen|lwip_accept|lwip_connect|lwip_recv|lwip_recvfrom|lwip_send|lwip_sendto|lwip_setsockopt|lwip_close|xTaskCreatePinnedToCore|vTaskDelay|vTaskDelete|__errno)");
 
     if let Ok(config_dir) = env::var("OPENMAC_CONFIG_DIR") {
         if !config_dir.is_empty() {

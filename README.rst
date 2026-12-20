@@ -204,7 +204,7 @@ BLE advertising retunes the shared RFPLL every ~50 ms. Run ``ble gatt off`` befo
 
 On the Brisbane bench (ESP32-S3R8 rev v0.2, zero modem, zero blobs), ``lte mib 2160 30`` decodes live 4-port Band 1 FDD ``PCI 151`` on attempt 1 (``bw=100PRB``, ``ports=4``, ``phich=norm/1/6``, ``snr=7.6dB``, ``overruns=0``). ``lte loopback`` finishes real-crypto Milenage, ``AUTS`` resync, ``EEA2``/``EIA2``, UDP, and TCP loopback in 34 ms. ``rc scan 2440 20`` completes in 221 ms.
 
-``PCI 151`` and ``PCI 246`` are 20 MHz (``100 PRB``) cells, so their ``PDCCH`` spans beyond the 16 MS/s dump engine and ``lte sib`` reports that limit instead of faking a decode. Weaker ``2120 MHz PCI 246`` (``-37.4 dBFS``) currently reports positive SNR after timing-slope derotation but misses ``PBCH`` at the bench antenna position. ``lte0`` stays ``down`` / ``0.0.0.0`` with raw IPv4 packets buffered in 4-slot PSRAM rings until a bearer attaches and a raw L3 netstack replaces the Wi-Fi Ethernet netstack (``CONFIG_LWIP_PPP_SUPPORT`` is off).
+``PCI 151`` and ``PCI 246`` are 20 MHz (``100 PRB``) cells, so their ``PDCCH`` spans beyond the 16 MS/s dump engine and ``lte sib`` reports that limit instead of faking a decode. Weaker ``2120 MHz PCI 246`` (``-37.4 dBFS``) currently reports positive SNR after timing-slope derotation but misses ``PBCH`` at the bench antenna position. ``lte0`` uses a custom raw L3 IPv4 lwIP netstack (no PPP or Ethernet framing) backed by 4-slot PSRAM rings, and stays ``down`` / ``0.0.0.0`` until a bearer attaches.
 
 .. list-table::
    :header-rows: 1
@@ -298,7 +298,7 @@ The ``openmac_wifi`` external component lives in `belikh/esphome-components <htt
      ampdu: true
      hw_crypto: true
 
-Run ``esphome compile esphome/esp32s3-openmac.yaml`` with ESP-IDF v5.5.2 and the ``+esp`` Rust toolchain sourced. Root `esp32-wifi.yaml <esp32-wifi.yaml>`_ is the ``svdtools`` SVD register patch for ``esp32.svd``. The CI ``esphome-check`` job currently fails on ``undefined reference to '__wrap_esp_log_format'`` inside the external ``belikh/esphome-components`` repository.
+Run ``esphome compile esphome/esp32s3-openmac.yaml`` with ESP-IDF v5.5.2 and the ``+esp`` Rust toolchain sourced. Both sample configs pin ``framework.version: 5.5.2`` to match the ESP-IDF toolchain and prevent ESPHome 2026.12 from enabling the ESP-IDF 6.1 ``__wrap_esp_log_format`` logger wrapper. Root `esp32-wifi.yaml <esp32-wifi.yaml>`_ is the ``svdtools`` SVD register patch for ``esp32.svd``.
 
 |
 
