@@ -1246,7 +1246,7 @@ pub mod device {
         let ok = bindings::xTaskCreatePinnedToCore(
             Some(openmac_ota_task),
             c"openmac_ota".as_ptr(),
-            8192,
+            5120,
             ptr::null_mut(),
             4,
             S_OTA_TASK.get(),

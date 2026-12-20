@@ -3,7 +3,7 @@
 use openmac_idf_sys::IS_ESP32S3;
 
 pub const RX_BUFFER_SIZE: usize = if IS_ESP32S3 { 2304 } else { 1800 };
-pub const RX_BUFFER_AMOUNT: usize = if IS_ESP32S3 { 20 } else { 24 };
+pub const RX_BUFFER_AMOUNT: usize = if IS_ESP32S3 { 10 } else { 24 };
 pub const TX_SLOT_CNT: usize = if IS_ESP32S3 { 4 } else { 5 };
 pub const TX_SLOT_MASK: u32 = if IS_ESP32S3 { 0x0f } else { 0x1f };
 

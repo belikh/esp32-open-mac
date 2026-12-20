@@ -16,12 +16,18 @@ fn main() {
 
     println!("cargo:rustc-check-cfg=cfg(openmac_has_app_bindings)");
     println!("cargo:rustc-check-cfg=cfg(openmac_coex_ble_self_test)");
+    println!("cargo:rustc-check-cfg=cfg(openmac_target_esp32s3)");
     println!("cargo:rerun-if-env-changed=OPENMAC_CONFIG_DIR");
     println!("cargo:rerun-if-env-changed=OPENMAC_IDF_TARGET");
     println!("cargo:rerun-if-env-changed=OPENMAC_IDF_INCLUDE_FILE");
     println!("cargo:rerun-if-env-changed=LIBCLANG_PATH");
     println!("cargo:rerun-if-changed={}", esp_wifi_inc.display());
     println!("cargo:rerun-if-changed={}", mac_inc.display());
+
+    let idf_target = env::var("OPENMAC_IDF_TARGET").unwrap_or_default();
+    if target == "xtensa-esp32s3-none-elf" || idf_target == "esp32s3" {
+        println!("cargo:rustc-cfg=openmac_target_esp32s3");
+    }
 
     generate_app_config_rs(&out_dir);
 

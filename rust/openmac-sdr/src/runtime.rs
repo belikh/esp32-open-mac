@@ -1,0 +1,1187 @@
+//! ESP32-S3 live runtime bridge for `openmac-sdr` (100% pure Rust, receive-only).
+//!
+//! Reserves dump-engine SRAM bank(s) through ESP-IDF's `.reserved_memory_address`
+//! linker section without C files, provides heap-backed burst/FFT/classifier/probe
+//! operations safe for an 8 KiB FreeRTOS CLI stack, and keeps the default build
+//! completely free of transmit code (`tx-lab` is never enabled here).
+
+#[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
+#[repr(C)]
+struct SocReservedRegion {
+    start: usize,
+    end: usize,
+}
+
+#[cfg(all(
+    target_arch = "xtensa",
+    openmac_target_esp32s3,
+    feature = "reserve-all-banks"
+))]
+#[used]
+#[link_section = ".reserved_memory_address"]
+static OPENMAC_SDR_RESERVED_BANKS: SocReservedRegion = SocReservedRegion {
+    start: 0x3fcb_0000,
+    end: 0x3fce_0000,
+};
+
+#[cfg(all(
+    target_arch = "xtensa",
+    openmac_target_esp32s3,
+    all(feature = "reserve-two-banks", not(feature = "reserve-all-banks"))
+))]
+#[used]
+#[link_section = ".reserved_memory_address"]
+static OPENMAC_SDR_RESERVED_BANKS: SocReservedRegion = SocReservedRegion {
+    start: 0x3fcc_0000,
+    end: 0x3fce_0000,
+};
+
+#[cfg(all(
+    target_arch = "xtensa",
+    openmac_target_esp32s3,
+    not(any(feature = "reserve-two-banks", feature = "reserve-all-banks"))
+))]
+#[used]
+#[link_section = ".reserved_memory_address"]
+static OPENMAC_SDR_RESERVED_BANKS: SocReservedRegion = SocReservedRegion {
+    start: 0x3fcd_0000,
+    end: 0x3fce_0000,
+};
+
+/// Return the `(start, end)` DRAM range reserved by `openmac-sdr` in this build.
+pub const fn reserved_bank_range() -> (u32, u32) {
+    #[cfg(feature = "reserve-all-banks")]
+    {
+        (0x3fcb_0000, 0x3fce_0000)
+    }
+    #[cfg(all(feature = "reserve-two-banks", not(feature = "reserve-all-banks")))]
+    {
+        (0x3fcc_0000, 0x3fce_0000)
+    }
+    #[cfg(not(any(feature = "reserve-two-banks", feature = "reserve-all-banks")))]
+    {
+        (0x3fcd_0000, 0x3fce_0000)
+    }
+}
+
+#[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
+mod device {
+    use core::cell::UnsafeCell;
+    use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    use core::slice;
+
+    use crate::classifier::{detect_burst_edge, edge_time_ps};
+    use crate::ctdo::{CtdoLockState, CtdoState};
+    use crate::dsp::{
+        apply_hann_window, bin_freq_offset_hz, estimate_iq_imbalance,
+        estimate_noise_floor_dbfs_x10, fft_q15, fft_shift_index, power_spectrum_dbfs_x10,
+        remove_dc_offset, C16,
+    };
+    use crate::lo::{
+        apply_xtal_ppb_to_phy_freq_mem, compute_rfpll_sdm, RadioLo, RxGainMode, DEFAULT_XTAL_HZ,
+    };
+    use crate::lte_scan::{decimate_16m_to_1p92m, scan_lte_1p92m_with_config, LteScanConfig};
+    use crate::lte_tables::LteDuplex;
+    use crate::probe::empirical_ksps;
+    use crate::regs::{
+        apply_bank_owner, bank_base, bank_usage_bit, check_bank_safe_live, live_sram_bounds,
+        read_ccount, DumpConfig, DumpCtrl, AGC_FORCE_REG, AGC_LIVE_REG, BBTOP_BLOCK, BBTOP_HOST,
+        BBTOP_LPF_REG_I, BBTOP_LPF_REG_Q, BURST_SENTINEL, CKGEN_BLOCK, CKGEN_HOST,
+        CKGEN_LO_DIV_REG, DAC_TRIG_REG, DUMP_CONFIG_IQ, DUMP_CONFIG_REG, DUMP_CTRL_DONE_BIT,
+        DUMP_CTRL_REG, DUMP_CTRL_TRIGGER_BIT, DUMP_TIMEOUT_US, DUMP_WRITE_INDEX_REG,
+        RFPLL_CAP_BLOCK, RFPLL_HOST, RFPLL_SDM_BLOCK, SRAM_USAGE_3_REG,
+    };
+    use crate::{IqSample, SdrError, SdrRate};
+    use openmac_idf_sys::mmio::{read32, write32};
+
+    const MALLOC_CAP_INTERNAL: u32 = 1 << 11;
+    const MALLOC_CAP_8BIT: u32 = 1 << 2;
+
+    extern "C" {
+        fn printf(fmt: *const c_char, ...) -> c_int;
+        fn calloc(nmemb: usize, size: usize) -> *mut c_void;
+        fn free(ptr: *mut c_void);
+        fn heap_caps_get_free_size(caps: u32) -> usize;
+        fn heap_caps_get_largest_free_block(caps: u32) -> usize;
+        fn ets_get_cpu_frequency() -> u32;
+        fn vTaskDelay(ticks_to_delay: u32);
+    }
+
+    #[inline]
+    fn cpu_hz() -> u32 {
+        let mhz = unsafe { ets_get_cpu_frequency() };
+        if mhz >= 40 && mhz <= 300 {
+            mhz * 1_000_000
+        } else {
+            160_000_000
+        }
+    }
+
+    struct SyncCell<T>(UnsafeCell<T>);
+    unsafe impl<T> Sync for SyncCell<T> {}
+
+    struct SdrRuntimeState {
+        inited: bool,
+        freq_mhz: u32,
+        fofs_khz: i32,
+        gain_auto: bool,
+        gain_idx: u8,
+        bw_mhz: u32,
+        lo: Option<RadioLo>,
+        ctdo: CtdoState,
+    }
+
+    impl SdrRuntimeState {
+        const fn new() -> Self {
+            Self {
+                inited: false,
+                freq_mhz: 2412,
+                fofs_khz: 0,
+                gain_auto: true,
+                gain_idx: 40,
+                bw_mhz: 0,
+                lo: None,
+                ctdo: CtdoState::new(160),
+            }
+        }
+    }
+
+    static S_STATE: SyncCell<SdrRuntimeState> = SyncCell(UnsafeCell::new(SdrRuntimeState::new()));
+
+    unsafe fn state_mut() -> &'static mut SdrRuntimeState {
+        &mut *S_STATE.0.get()
+    }
+
+    fn err_name(e: SdrError) -> *const c_char {
+        match e {
+            SdrError::UnsupportedTarget => c"unsupported".as_ptr(),
+            SdrError::InvalidArg => c"invalid_arg".as_ptr(),
+            SdrError::NotReady => c"not_ready".as_ptr(),
+            SdrError::BankUnavailable => c"bank_unavailable".as_ptr(),
+            SdrError::Timeout => c"timeout".as_ptr(),
+            SdrError::IntegrityFailed => c"integrity".as_ptr(),
+            SdrError::PllOutOfWindow => c"pll_out_of_window".as_ptr(),
+            SdrError::TxForbidden => c"tx_forbidden".as_ptr(),
+            SdrError::ParseError => c"parse".as_ptr(),
+        }
+    }
+
+    fn lock_state_name(s: CtdoLockState) -> *const c_char {
+        match s {
+            CtdoLockState::Unlocked => c"UNLOCKED".as_ptr(),
+            CtdoLockState::Acquiring => c"ACQUIRING".as_ptr(),
+            CtdoLockState::Locked => c"LOCKED".as_ptr(),
+            CtdoLockState::Holdover => c"HOLDOVER".as_ptr(),
+        }
+    }
+
+    fn now_ms() -> u64 {
+        (openmac_idf_sys::rtos::time_us().max(0) as u64) / 1000
+    }
+
+    unsafe fn ensure_lo(st: &mut SdrRuntimeState) -> Result<&mut RadioLo, SdrError> {
+        if st.lo.is_none() {
+            openmac_phy::init::esp_wifi_bt_power_domain_on();
+            let mut lo = RadioLo::new();
+            lo.set_fast_lock(true, 300);
+            st.lo = Some(lo);
+        }
+        st.inited = true;
+        Ok(st.lo.as_mut().unwrap())
+    }
+
+    unsafe fn run_raw_ctrl_capture(
+        dump_cfg: u32,
+        dump_ctrl: u32,
+        sample_count: usize,
+        bank: usize,
+        scratch: &mut [u32],
+    ) -> Result<(u32, bool), SdrError> {
+        check_bank_safe_live(bank)?;
+        let base = bank_base(bank)?;
+        let owner_bit = bank_usage_bit(bank)?;
+        let bank_ptr = base as *mut u32;
+
+        for i in 0..sample_count {
+            bank_ptr.add(i).write_volatile(BURST_SENTINEL);
+        }
+
+        let saved_owner = read32(SRAM_USAGE_3_REG);
+        let saved_cfg = read32(DUMP_CONFIG_REG);
+        let start_us = openmac_idf_sys::rtos::time_us();
+        let start_cyc = read_ccount();
+
+        write32(DUMP_CTRL_REG, 0);
+        write32(DUMP_CONFIG_REG, dump_cfg);
+        write32(SRAM_USAGE_3_REG, apply_bank_owner(saved_owner, owner_bit));
+        write32(DUMP_CTRL_REG, dump_ctrl);
+        write32(DUMP_CTRL_REG, dump_ctrl | DUMP_CTRL_TRIGGER_BIT);
+        write32(DUMP_CTRL_REG, dump_ctrl);
+
+        let mut done = false;
+        while openmac_idf_sys::rtos::time_us().saturating_sub(start_us) < DUMP_TIMEOUT_US as i64 {
+            if (read32(DUMP_CTRL_REG) & DUMP_CTRL_DONE_BIT) != 0 {
+                done = true;
+                break;
+            }
+        }
+        let elapsed_cyc = read_ccount().wrapping_sub(start_cyc);
+        write32(DUMP_CTRL_REG, 0);
+        write32(DUMP_CONFIG_REG, saved_cfg);
+        write32(SRAM_USAGE_3_REG, saved_owner);
+
+        for (i, dst) in scratch.iter_mut().take(sample_count).enumerate() {
+            *dst = bank_ptr.add(i).read_volatile();
+        }
+        Ok((elapsed_cyc, !done))
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_print_status() {
+        let st = state_mut();
+        let (res_start, res_end) = super::reserved_bank_range();
+        let b0 = check_bank_safe_live(0).is_ok();
+        let b1 = check_bank_safe_live(1).is_ok();
+        let b2 = check_bank_safe_live(2).is_ok();
+        let free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        let largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        let snap = st.ctdo.snapshot();
+
+        printf(
+            c"sdr: inited=%d reserved=0x%08lx..0x%08lx (%lu KiB) safe=[b0:%d b1:%d b2:%d]\n".as_ptr(),
+            st.inited as c_int,
+            res_start as c_ulong,
+            res_end as c_ulong,
+            ((res_end - res_start) / 1024) as c_ulong,
+            b0 as c_int,
+            b1 as c_int,
+            b2 as c_int,
+        );
+        if let Ok(b) = live_sram_bounds() {
+            printf(
+                c"sdr: bounds data_end=0x%08lx bss_end=0x%08lx iram_end=0x%08lx free_int=%lu largest_int=%lu\n"
+                    .as_ptr(),
+                b.data_end as c_ulong,
+                b.bss_end as c_ulong,
+                b.iram_end as c_ulong,
+                free_int as c_ulong,
+                largest_int as c_ulong,
+            );
+        }
+        printf(
+            c"sdr: freq=%lu MHz fofs=%ld kHz gain=%s(%u) bw=%lu MHz tx_enabled=0 (rx-only)\n".as_ptr(),
+            st.freq_mhz as c_ulong,
+            st.fofs_khz as c_int,
+            if st.gain_auto { c"auto".as_ptr() } else { c"manual".as_ptr() },
+            st.gain_idx as c_uint,
+            st.bw_mhz as c_ulong,
+        );
+        printf(
+            c"sdr: ctdo=%s corr_ppb=%ld unc_ppb=%lu pci=%u freq=%lu MHz obs=%lu\n".as_ptr(),
+            lock_state_name(snap.state),
+            snap.corr_ppb as c_int,
+            snap.uncertainty_ppb as c_ulong,
+            snap.locked_pci as c_uint,
+            snap.locked_freq_mhz as c_ulong,
+            snap.obs_count as c_ulong,
+        );
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_set_freq(freq_mhz: u32) -> c_int {
+        let st = state_mut();
+        st.freq_mhz = freq_mhz;
+        let corr = st.ctdo.corr_ppb();
+        let fofs = st.fofs_khz;
+        let lo = match ensure_lo(st) {
+            Ok(l) => l,
+            Err(e) => {
+                printf(c"sdr freq err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+        let t0 = read_ccount();
+        let res = lo.tune(freq_mhz, fofs, corr, now_ms());
+        let dt_us = read_ccount().wrapping_sub(t0) / (cpu_hz() / 1_000_000);
+        match res {
+            Ok(plan) => {
+                printf(
+                    c"sdr freq: %lu MHz div5_6=%d pll=%lu MHz+%ld kHz sdm=%02x:%02x:%02x res=%ld Hz dt=%lu us vco=OK\n"
+                        .as_ptr(),
+                    plan.rf_mhz as c_ulong,
+                    plan.use_div_5_6 as c_int,
+                    plan.pll_mhz as c_ulong,
+                    plan.pll_offset_khz as c_int,
+                    plan.sdm.bytes[0] as c_uint,
+                    plan.sdm.bytes[1] as c_uint,
+                    plan.sdm.bytes[2] as c_uint,
+                    plan.sdm.residual_hz as c_int,
+                    dt_us as c_ulong,
+                );
+                0
+            }
+            Err(SdrError::PllOutOfWindow) => {
+                printf(
+                    c"sdr freq: %lu MHz dt=%lu us vco=OUT_OF_WINDOW\n".as_ptr(),
+                    freq_mhz as c_ulong,
+                    dt_us as c_ulong,
+                );
+                -2
+            }
+            Err(e) => {
+                printf(c"sdr freq err: %s\n".as_ptr(), err_name(e));
+                -1
+            }
+        }
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_set_sdm_hz(rf_hz: u64) -> c_int {
+        let st = state_mut();
+        let corr = st.ctdo.corr_ppb();
+        let lo = match ensure_lo(st) {
+            Ok(l) => l,
+            Err(e) => {
+                printf(c"sdr sdm err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+        let t0 = read_ccount();
+        let res = lo.tune_direct_sdm(rf_hz, DEFAULT_XTAL_HZ, corr);
+        let dt_us = read_ccount().wrapping_sub(t0) / (cpu_hz() / 1_000_000);
+        let calc = compute_rfpll_sdm(rf_hz, DEFAULT_XTAL_HZ, corr);
+        match res {
+            Ok(sdm) => {
+                printf(
+                    c"sdr sdm: rf=%lu Hz div5_6=%d bytes=%02x:%02x:%02x word=0x%06lx res=%ld Hz dt=%lu us vco=OK\n"
+                        .as_ptr(),
+                    (rf_hz as u32) as c_ulong,
+                    sdm.divided as c_int,
+                    sdm.bytes[0] as c_uint,
+                    sdm.bytes[1] as c_uint,
+                    sdm.bytes[2] as c_uint,
+                    sdm.word24 as c_ulong,
+                    sdm.residual_hz as c_int,
+                    dt_us as c_ulong,
+                );
+                0
+            }
+            Err(e) => {
+                printf(
+                    c"sdr sdm: rf=%lu Hz bytes=%02x:%02x:%02x res=%ld Hz dt=%lu us err=%s\n"
+                        .as_ptr(),
+                    (rf_hz as u32) as c_ulong,
+                    calc.bytes[0] as c_uint,
+                    calc.bytes[1] as c_uint,
+                    calc.bytes[2] as c_uint,
+                    calc.residual_hz as c_int,
+                    dt_us as c_ulong,
+                    err_name(e),
+                );
+                -1
+            }
+        }
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_set_fofs(fofs_khz: i32) {
+        let st = state_mut();
+        st.fofs_khz = fofs_khz;
+        printf(c"sdr fofs: %ld kHz\n".as_ptr(), fofs_khz as c_int);
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_set_gain(auto: bool, idx: u8) -> c_int {
+        let st = state_mut();
+        let lo = match ensure_lo(st) {
+            Ok(l) => l,
+            Err(e) => {
+                printf(c"sdr gain err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+        let mode = if auto {
+            RxGainMode::Auto
+        } else {
+            RxGainMode::Manual(idx)
+        };
+        match lo.set_gain_mode(mode) {
+            Ok(()) => {
+                st.gain_auto = auto;
+                st.gain_idx = idx;
+                printf(
+                    c"sdr gain: %s(%u)\n".as_ptr(),
+                    if auto { c"auto".as_ptr() } else { c"manual".as_ptr() },
+                    idx as c_uint,
+                );
+                0
+            }
+            Err(e) => {
+                printf(c"sdr gain err: %s\n".as_ptr(), err_name(e));
+                -1
+            }
+        }
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_set_bw(bw_mhz: u32) -> c_int {
+        let st = state_mut();
+        let lo = match ensure_lo(st) {
+            Ok(l) => l,
+            Err(e) => {
+                printf(c"sdr bw err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+        if bw_mhz == 0 {
+            lo.set_lpf_auto();
+            st.bw_mhz = 0;
+            printf(c"sdr bw: auto/wide\n".as_ptr());
+            return 0;
+        }
+        match lo.set_lpf_mhz(bw_mhz) {
+            Ok(dcap) => {
+                st.bw_mhz = bw_mhz;
+                printf(c"sdr bw: %lu MHz (dcap=%u)\n".as_ptr(), bw_mhz as c_ulong, dcap as c_uint);
+                0
+            }
+            Err(e) => {
+                printf(c"sdr bw err: %s\n".as_ptr(), err_name(e));
+                -1
+            }
+        }
+    }
+
+    /// Zero-table compact word statistics helper so CLI stack stays small.
+    fn analyze_lite(words: &[u32], sentinel: u32) -> (u32, u32, u32, u8, u32) {
+        let mut nonzero = 0u32;
+        let mut sent = 0u32;
+        let mut toggle = 0u32;
+        let mut first: Option<u32> = None;
+        for &w in words {
+            if w == sentinel {
+                sent += 1;
+                continue;
+            }
+            if w != 0 {
+                nonzero += 1;
+            }
+            if let Some(f) = first {
+                toggle |= w ^ f;
+            } else {
+                first = Some(w);
+            }
+        }
+        let mut tr = 0u32;
+        if words.len() > 1 {
+            let mut prev = words[0];
+            for &w in &words[1..] {
+                if w != prev {
+                    tr += 1;
+                    prev = w;
+                }
+            }
+        }
+        (sent, nonzero, tr, toggle.count_ones() as u8, toggle)
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_capture_and_report(
+        count: usize,
+        rate_code: u8,
+        do_fft: bool,
+    ) -> c_int {
+        let Some(rate) = SdrRate::from_code(rate_code) else {
+            printf(c"sdr cap err: bad rate %u (use 0=80M, 1=40M, 6=16M)\n".as_ptr(), rate_code as c_uint);
+            return -1;
+        };
+        let n = count.clamp(256, 1024);
+        let cyc = match capture_bank2_in_place(n, rate) {
+            Ok(c) => c,
+            Err(e) => {
+                printf(c"sdr cap err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+        let bank_ptr = bank_base(2).unwrap() as *const u32;
+        let (mut min_i, mut max_i) = (i16::MAX, i16::MIN);
+        let (mut min_q, mut max_q) = (i16::MAX, i16::MIN);
+        let mut gain_min = u8::MAX;
+        let mut gain_max = u8::MIN;
+        for i in 0..n {
+            let s = IqSample::from_raw(bank_ptr.add(i).read_volatile());
+            if s.i < min_i { min_i = s.i; }
+            if s.i > max_i { max_i = s.i; }
+            if s.q < min_q { min_q = s.q; }
+            if s.q > max_q { max_q = s.q; }
+            if s.gain < gain_min { gain_min = s.gain; }
+            if s.gain > gain_max { gain_max = s.gain; }
+        }
+        let emp_ksps = empirical_ksps(n as u32, cyc, cpu_hz());
+        printf(
+            c"sdr cap: n=%lu rate=%luM emp=%lu kS/s cyc=%lu I=[%d,%d] Q=[%d,%d] gain=[%u,%u]\n"
+                .as_ptr(),
+            n as c_ulong,
+            (rate.hz() / 1_000_000) as c_ulong,
+            emp_ksps as c_ulong,
+            cyc as c_ulong,
+            min_i as c_int,
+            max_i as c_int,
+            min_q as c_int,
+            max_q as c_int,
+            gain_min as c_uint,
+            gain_max as c_uint,
+        );
+
+        let fft_n = if n >= 512 { 512 } else { 256 };
+        let c16_ptr = calloc(fft_n, core::mem::size_of::<C16>()) as *mut C16;
+        let db_ptr = calloc(fft_n, core::mem::size_of::<i16>()) as *mut i16;
+        if !c16_ptr.is_null() && !db_ptr.is_null() {
+            let c16 = slice::from_raw_parts_mut(c16_ptr, fft_n);
+            let db = slice::from_raw_parts_mut(db_ptr, fft_n);
+            for i in 0..fft_n {
+                c16[i] = C16::from_iq_sample(IqSample::from_raw(bank_ptr.add(i).read_volatile()));
+            }
+            let dc = remove_dc_offset(c16);
+            if let Some(edge) = detect_burst_edge(c16, rate, 100) {
+                let t_ps = edge_time_ps(&edge, rate);
+                printf(
+                    c"sdr edge: idx=%lu frac_q16=%u unc=%lu ps t=%lu ns\n".as_ptr(),
+                    edge.sample_idx as c_ulong,
+                    edge.frac_q16 as c_uint,
+                    edge.uncertainty_ps as c_ulong,
+                    ((t_ps / 1000) as u32) as c_ulong,
+                );
+            }
+            let imb = estimate_iq_imbalance(c16);
+            if do_fft {
+                apply_hann_window(c16);
+                if fft_q15(c16).is_ok() && power_spectrum_dbfs_x10(c16, db).is_ok() {
+                    let floor = estimate_noise_floor_dbfs_x10(db, rate, 20_000_000);
+                    let mut peak_bin = 0usize;
+                    let mut peak_db = i16::MIN;
+                    for (i, &v) in db.iter().enumerate() {
+                        if v > peak_db {
+                            peak_db = v;
+                            peak_bin = i;
+                        }
+                    }
+                    let peak_hz = bin_freq_offset_hz(peak_bin, fft_n, rate.hz());
+                    printf(
+                        c"sdr fft(%lu): dc=(%d,%d) imb=(%ld mdB,%ld ddeg) floor=%d.%d dBFS peak=%d.%d dBFS @ %ld Hz\n"
+                            .as_ptr(),
+                        fft_n as c_ulong,
+                        dc.i as c_int,
+                        dc.q as c_int,
+                        imb.gain_err_mdb as c_int,
+                        imb.phase_err_ddeg as c_int,
+                        (floor / 10) as c_int,
+                        (floor.unsigned_abs() % 10) as c_int,
+                        (peak_db / 10) as c_int,
+                        (peak_db.unsigned_abs() % 10) as c_int,
+                        peak_hz as c_int,
+                    );
+                    let mut spark = [0u8; 33];
+                    let levels = b" .:-=+*#%@";
+                    let step = fft_n / 32;
+                    for b in 0..32 {
+                        let mut mx = i16::MIN;
+                        for k in 0..step {
+                            let sidx = fft_shift_index(b * step + k, fft_n);
+                            if db[sidx] > mx {
+                                mx = db[sidx];
+                            }
+                        }
+                        let norm = ((mx as i32 - floor as i32) * 9 / 400).clamp(0, 9) as usize;
+                        spark[b] = levels[norm];
+                    }
+                    printf(c"sdr spec: |%s|\n".as_ptr(), spark.as_ptr() as *const c_char);
+                }
+            }
+        }
+        if !c16_ptr.is_null() { free(c16_ptr as *mut c_void); }
+        if !db_ptr.is_null() { free(db_ptr as *mut c_void); }
+        0
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_probe_regs() {
+        printf(c"sdr probe regs (read-only, zero TX):\n".as_ptr());
+        for off in (0x50u32..=0xfcu32).step_by(4) {
+            let addr = 0x6003_3d00 + off;
+            let val = read32(addr);
+            if val != 0 || addr == DUMP_CTRL_REG || addr == DUMP_WRITE_INDEX_REG || addr == DAC_TRIG_REG || addr == DUMP_CONFIG_REG {
+                printf(c"  0x%08lx = 0x%08lx\n".as_ptr(), addr as c_ulong, val as c_ulong);
+            }
+        }
+        printf(
+            c"  SRAM_USAGE_3(0x%08lx)=0x%08lx AGC_FORCE=0x%08lx AGC_LIVE=0x%08lx\n".as_ptr(),
+            SRAM_USAGE_3_REG as c_ulong,
+            read32(SRAM_USAGE_3_REG) as c_ulong,
+            read32(AGC_FORCE_REG) as c_ulong,
+            read32(AGC_LIVE_REG) as c_ulong,
+        );
+        let funcs_ptr = openmac_phy::esp32s3::init::g_phyFuns;
+        if !funcs_ptr.is_null() {
+            let funcs = &*funcs_ptr;
+            if let Some(rd) = funcs.i2c_readReg {
+                printf(
+                    c"  CKGEN(0x65:0)=0x%02x BBTOP(0x67:4,5)=0x%02x,0x%02x RFPLL(0x62:12)=0x%02x\n".as_ptr(),
+                    rd(CKGEN_BLOCK, CKGEN_HOST, CKGEN_LO_DIV_REG) as c_uint,
+                    rd(BBTOP_BLOCK, BBTOP_HOST, BBTOP_LPF_REG_I) as c_uint,
+                    rd(BBTOP_BLOCK, BBTOP_HOST, BBTOP_LPF_REG_Q) as c_uint,
+                    rd(RFPLL_CAP_BLOCK, RFPLL_HOST, 12) as c_uint,
+                );
+                printf(
+                    c"  RFPLL(0x63:0..5)=%02x %02x %02x %02x %02x %02x\n".as_ptr(),
+                    rd(RFPLL_SDM_BLOCK, RFPLL_HOST, 0) as c_uint,
+                    rd(RFPLL_SDM_BLOCK, RFPLL_HOST, 1) as c_uint,
+                    rd(RFPLL_SDM_BLOCK, RFPLL_HOST, 2) as c_uint,
+                    rd(RFPLL_SDM_BLOCK, RFPLL_HOST, 3) as c_uint,
+                    rd(RFPLL_SDM_BLOCK, RFPLL_HOST, 4) as c_uint,
+                    rd(RFPLL_SDM_BLOCK, RFPLL_HOST, 5) as c_uint,
+                );
+            }
+        }
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_probe_lanes() -> c_int {
+        const N: usize = 256;
+        let ptr = calloc(N, core::mem::size_of::<u32>()) as *mut u32;
+        if ptr.is_null() {
+            printf(c"sdr probe lanes err: oom\n".as_ptr());
+            return -1;
+        }
+        let scratch = slice::from_raw_parts_mut(ptr, N);
+        let ctrl = match DumpCtrl::burst(SdrRate::Msps80, N) {
+            Ok(c) => c.encode(),
+            Err(e) => {
+                free(ptr as *mut c_void);
+                printf(c"sdr probe lanes err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+        printf(c"sdr probe lanes (0..=63, n=256, 80M, bank=2):\n".as_ptr());
+        let mut interesting = 0u32;
+        for lane in 0u8..=63 {
+            let cfg = DumpConfig::uniform(lane, 0).encode();
+            match run_raw_ctrl_capture(cfg, ctrl, N, 2, scratch) {
+                Ok((_cyc, timed_out)) => {
+                    let (sent, nz, tr, bits, mask) = analyze_lite(scratch, BURST_SENTINEL);
+                    if nz > 0 || timed_out {
+                        interesting += 1;
+                        printf(
+                            c"  lane=%2u to=%d nz=%lu tr=%lu bits=%u sent=%lu mask=0x%08lx s0=0x%08lx\n"
+                                .as_ptr(),
+                            lane as c_uint,
+                            timed_out as c_int,
+                            nz as c_ulong,
+                            tr as c_ulong,
+                            bits as c_uint,
+                            sent as c_ulong,
+                            mask as c_ulong,
+                            scratch[0] as c_ulong,
+                        );
+                    }
+                }
+                Err(e) => {
+                    printf(c"  lane=%2u err=%s\n".as_ptr(), lane as c_uint, err_name(e));
+                    break;
+                }
+            }
+        }
+        printf(c"sdr probe lanes done: %lu non-dead / 64\n".as_ptr(), interesting as c_ulong);
+        free(ptr as *mut c_void);
+        0
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_probe_ctrl() -> c_int {
+        const N: usize = 512;
+        let ptr = calloc(N, core::mem::size_of::<u32>()) as *mut u32;
+        if ptr.is_null() {
+            printf(c"sdr probe ctrl err: oom\n".as_ptr());
+            return -1;
+        }
+        let scratch = slice::from_raw_parts_mut(ptr, N);
+        printf(c"sdr probe ctrl (clk_div 0..7, src 0..15, mode 0..7, n=512):\n".as_ptr());
+
+        // 1. Clock divider sweep (source=0, mode=0)
+        for clk in 0u8..=7 {
+            let Ok(ctrl) = DumpCtrl::probe(clk, 0, 0, N) else { continue };
+            match run_raw_ctrl_capture(DUMP_CONFIG_IQ, ctrl.encode(), N, 2, scratch) {
+                Ok((cyc, timed_out)) => {
+                    let ksps = empirical_ksps(N as u32, cyc, cpu_hz());
+                    let (sent, _nz, tr, bits, _mask) = analyze_lite(scratch, BURST_SENTINEL);
+                    printf(
+                        c"  clk=%u src=0 mode=0 to=%d cyc=%lu ksps=%lu tr=%lu bits=%u sent=%lu\n"
+                            .as_ptr(),
+                        clk as c_uint,
+                        timed_out as c_int,
+                        cyc as c_ulong,
+                        ksps as c_ulong,
+                        tr as c_ulong,
+                        bits as c_uint,
+                        sent as c_ulong,
+                    );
+                }
+                Err(e) => {
+                    printf(c"  clk=%u err=%s\n".as_ptr(), clk as c_uint, err_name(e));
+                    break;
+                }
+            }
+        }
+        // 2. Source sweep (clk=0, mode=0)
+        for src in 1u8..=15 {
+            let Ok(ctrl) = DumpCtrl::probe(0, src, 0, N) else { continue };
+            match run_raw_ctrl_capture(DUMP_CONFIG_IQ, ctrl.encode(), N, 2, scratch) {
+                Ok((cyc, timed_out)) => {
+                    let ksps = empirical_ksps(N as u32, cyc, cpu_hz());
+                    let (_sent, _nz, tr, bits, _mask) = analyze_lite(scratch, BURST_SENTINEL);
+                    printf(
+                        c"  clk=0 src=%2u mode=0 to=%d cyc=%lu ksps=%lu tr=%lu bits=%u s0=0x%08lx\n"
+                            .as_ptr(),
+                        src as c_uint,
+                        timed_out as c_int,
+                        cyc as c_ulong,
+                        ksps as c_ulong,
+                        tr as c_ulong,
+                        bits as c_uint,
+                        scratch[0] as c_ulong,
+                    );
+                }
+                Err(e) => {
+                    printf(c"  src=%u err=%s\n".as_ptr(), src as c_uint, err_name(e));
+                    break;
+                }
+            }
+        }
+        // 3. Mode sweep (clk=0, src=0)
+        for mode in 1u8..=7 {
+            let Ok(ctrl) = DumpCtrl::probe(0, 0, mode, N) else { continue };
+            match run_raw_ctrl_capture(DUMP_CONFIG_IQ, ctrl.encode(), N, 2, scratch) {
+                Ok((cyc, timed_out)) => {
+                    let ksps = empirical_ksps(N as u32, cyc, cpu_hz());
+                    let (_sent, _nz, tr, bits, _mask) = analyze_lite(scratch, BURST_SENTINEL);
+                    printf(
+                        c"  clk=0 src=0 mode=%u to=%d cyc=%lu ksps=%lu tr=%lu bits=%u s0=0x%08lx\n"
+                            .as_ptr(),
+                        mode as c_uint,
+                        timed_out as c_int,
+                        cyc as c_ulong,
+                        ksps as c_ulong,
+                        tr as c_ulong,
+                        bits as c_uint,
+                        scratch[0] as c_ulong,
+                    );
+                }
+                Err(e) => {
+                    printf(c"  mode=%u err=%s\n".as_ptr(), mode as c_uint, err_name(e));
+                    break;
+                }
+            }
+        }
+        free(ptr as *mut c_void);
+        0
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_probe_coex() -> c_int {
+        const N: usize = 512;
+        let ptr = calloc(N, core::mem::size_of::<u32>()) as *mut u32;
+        if ptr.is_null() {
+            printf(c"sdr probe coex err: oom\n".as_ptr());
+            return -1;
+        }
+        let scratch = slice::from_raw_parts_mut(ptr, N);
+        let ctrl = DumpCtrl::burst(SdrRate::Msps80, N).unwrap().encode();
+        match run_raw_ctrl_capture(DUMP_CONFIG_IQ, ctrl, N, 2, scratch) {
+            Ok((cyc, timed_out)) => {
+                let ksps = empirical_ksps(N as u32, cyc, cpu_hz());
+                let (sent, nz, tr, bits, _mask) = analyze_lite(scratch, BURST_SENTINEL);
+                printf(
+                    c"sdr coex: to=%d cyc=%lu ksps=%lu nz=%lu tr=%lu bits=%u sent=%lu s0=0x%08lx\n"
+                        .as_ptr(),
+                    timed_out as c_int,
+                    cyc as c_ulong,
+                    ksps as c_ulong,
+                    nz as c_ulong,
+                    tr as c_ulong,
+                    bits as c_uint,
+                    sent as c_ulong,
+                    scratch[0] as c_ulong,
+                );
+            }
+            Err(e) => {
+                printf(c"sdr coex err: %s\n".as_ptr(), err_name(e));
+            }
+        }
+        free(ptr as *mut c_void);
+        0
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_vco_sweep() -> c_int {
+        let st = state_mut();
+        let corr = st.ctdo.corr_ppb();
+        let lo = match ensure_lo(st) {
+            Ok(l) => l,
+            Err(e) => {
+                printf(c"sdr vco err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+        printf(c"sdr vco sweep (1800..=2900 MHz, step 50 MHz):\n".as_ptr());
+        for mhz in (1800u32..=2900).step_by(50) {
+            let t0 = read_ccount();
+            let res = lo.tune(mhz, 0, corr, now_ms());
+            let dt_us = read_ccount().wrapping_sub(t0) / (cpu_hz() / 1_000_000);
+            let ok = res.is_ok();
+            let div = (1842u32..2210).contains(&mhz);
+            printf(
+                c"  %4lu MHz div5_6=%d vco=%s dt=%lu us\n".as_ptr(),
+                mhz as c_ulong,
+                div as c_int,
+                if ok { c"LOCK".as_ptr() } else { c"OUT ".as_ptr() },
+                dt_us as c_ulong,
+            );
+        }
+        0
+    }
+
+    unsafe fn capture_bank2_in_place(count: usize, rate: SdrRate) -> Result<u32, SdrError> {
+        check_bank_safe_live(2)?;
+        let base = bank_base(2)?;
+        let owner_bit = bank_usage_bit(2)?;
+        let bank_ptr = base as *mut u32;
+        for i in 0..count {
+            bank_ptr.add(i).write_volatile(BURST_SENTINEL);
+        }
+        let ctrl = DumpCtrl::burst(rate, count)?.encode();
+        let saved_owner = read32(SRAM_USAGE_3_REG);
+        let start_us = openmac_idf_sys::rtos::time_us();
+        let start_cyc = read_ccount();
+        write32(DUMP_CTRL_REG, 0);
+        write32(DUMP_CONFIG_REG, DUMP_CONFIG_IQ);
+        write32(SRAM_USAGE_3_REG, apply_bank_owner(saved_owner, owner_bit));
+        write32(DUMP_CTRL_REG, ctrl);
+        write32(DUMP_CTRL_REG, ctrl | DUMP_CTRL_TRIGGER_BIT);
+        write32(DUMP_CTRL_REG, ctrl);
+        let mut done = false;
+        while openmac_idf_sys::rtos::time_us().saturating_sub(start_us) < DUMP_TIMEOUT_US as i64 {
+            if (read32(DUMP_CTRL_REG) & DUMP_CTRL_DONE_BIT) != 0 {
+                done = true;
+                break;
+            }
+        }
+        let elapsed_cyc = read_ccount().wrapping_sub(start_cyc);
+        write32(DUMP_CTRL_REG, 0);
+        write32(SRAM_USAGE_3_REG, saved_owner);
+        if !done {
+            return Err(SdrError::Timeout);
+        }
+        if bank_ptr.read_volatile() == BURST_SENTINEL
+            || bank_ptr.add(count - 1).read_volatile() == BURST_SENTINEL
+        {
+            return Err(SdrError::IntegrityFailed);
+        }
+        Ok(elapsed_cyc)
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_lte_scan(freq_mhz: u32) -> c_int {
+        let st = state_mut();
+        let corr = st.ctdo.corr_ppb();
+        if openmac_sdr_set_freq(freq_mhz) != 0 {
+            printf(c"sdr lte: warning - PLL may be out of window at %lu MHz\n".as_ptr(), freq_mhz as c_ulong);
+        }
+        // Stream 8,250-word bursts (0.515 ms @ 16 MS/s -> 990 samples @ 1.92 MS/s) from
+        // Bank 2 in-place in 250-sample chunks (1,500 B + 6,000 B <= 7,680 B largest block).
+        const TOTAL_16M: usize = 8_250;
+        const CHUNK: usize = 250;
+        let dec_cap = 1_000usize;
+        let chunk_ptr = calloc(CHUNK, core::mem::size_of::<IqSample>()) as *mut IqSample;
+        let dec_ptr = calloc(dec_cap, core::mem::size_of::<IqSample>()) as *mut IqSample;
+        if chunk_ptr.is_null() || dec_ptr.is_null() {
+            if !chunk_ptr.is_null() { free(chunk_ptr as *mut c_void); }
+            if !dec_ptr.is_null() { free(dec_ptr as *mut c_void); }
+            let largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            printf(
+                c"sdr lte err: oom (largest_int=%lu, need=6000+1500)\n".as_ptr(),
+                largest as c_ulong,
+            );
+            return -1;
+        }
+        let chunk = slice::from_raw_parts_mut(chunk_ptr, CHUNK);
+        let dec = slice::from_raw_parts_mut(dec_ptr, dec_cap);
+        let bank_ptr = match bank_base(2) {
+            Ok(b) => b as *const u32,
+            Err(e) => {
+                free(chunk_ptr as *mut c_void);
+                free(dec_ptr as *mut c_void);
+                printf(c"sdr lte err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+
+        // Tighten live multi-burst thresholds to reject 0.15-level noise false alarms
+        // while keeping real cells down to roughly -4 dB SNR detectable.
+        let scan_cfg = LteScanConfig {
+            min_pss_corr_x10k: 2_500,
+            min_sss_corr_x10k: 3_500,
+            ..LteScanConfig::default()
+        };
+        let mut found = None;
+        let mut last_dec_n = 0usize;
+        for _attempt in 0..32u32 {
+            // Yield 1 RTOS tick between bursts so IDLE1 feeds the task watchdog.
+            vTaskDelay(1);
+            let ccount_anchor = read_ccount();
+            if let Err(e) = capture_bank2_in_place(TOTAL_16M, SdrRate::Msps16) {
+                free(chunk_ptr as *mut c_void);
+                free(dec_ptr as *mut c_void);
+                printf(c"sdr lte cap err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+            let mut dec_pos = 0usize;
+            let mut src_pos = 0usize;
+            while src_pos + CHUNK <= TOTAL_16M && dec_pos + 32 <= dec_cap {
+                for j in 0..CHUNK {
+                    chunk[j] = IqSample::from_raw(bank_ptr.add(src_pos + j).read_volatile());
+                }
+                dec_pos += decimate_16m_to_1p92m(chunk, &mut dec[dec_pos..]);
+                src_pos += CHUNK;
+            }
+            last_dec_n = dec_pos;
+            if let Ok(Some(o)) = scan_lte_1p92m_with_config(
+                &dec[..dec_pos],
+                freq_mhz,
+                ccount_anchor,
+                &scan_cfg,
+            ) {
+                found = Some(o);
+                break;
+            }
+        }
+        match found {
+            Some(o) => {
+                let _ = st.ctdo.update(&o, now_ms(), 1_920_000);
+                let snap = st.ctdo.snapshot();
+                let dup = match o.duplex {
+                    LteDuplex::Fdd => c"FDD".as_ptr(),
+                    LteDuplex::Tdd => c"TDD".as_ptr(),
+                };
+                printf(
+                    c"sdr lte: HIT %lu MHz pci=%u dup=%s sf=%u pss=%u.%02u sss=%u.%02u snr=%d.%ddB pwr=%d.%ddB cfo=%ldHz xtal=%ldppb ctdo=%s(%ldppb)\n"
+                        .as_ptr(),
+                    freq_mhz as c_ulong,
+                    o.pci as c_uint,
+                    dup,
+                    o.subframe as c_uint,
+                    (o.pss_corr_x10k / 100) as c_uint,
+                    (o.pss_corr_x10k % 100) as c_uint,
+                    (o.sss_corr_x10k / 100) as c_uint,
+                    (o.sss_corr_x10k % 100) as c_uint,
+                    (o.snr_db_x10 / 10) as c_int,
+                    (o.snr_db_x10.unsigned_abs() % 10) as c_int,
+                    (o.power_db_x10 / 10) as c_int,
+                    (o.power_db_x10.unsigned_abs() % 10) as c_int,
+                    o.cfo_hz as c_int,
+                    o.xtal_ppb as c_int,
+                    lock_state_name(snap.state),
+                    snap.corr_ppb as c_int,
+                );
+            }
+            None => {
+                printf(
+                    c"sdr lte: no cell in 32x0.52ms bursts @ %lu MHz (dec=%lu samples, corr=%ldppb)\n"
+                        .as_ptr(),
+                    freq_mhz as c_ulong,
+                    last_dec_n as c_ulong,
+                    corr as c_int,
+                );
+            }
+        }
+        free(chunk_ptr as *mut c_void);
+        free(dec_ptr as *mut c_void);
+        0
+    }
+
+    /// Deep empirical characterisation of undocumented `DUMP_CTRL_REG` modes, sources,
+    /// and clock dividers using differential `ccount` timing (cancels trigger overhead).
+    pub unsafe extern "C" fn openmac_sdr_probe_deep() -> c_int {
+        let hz = cpu_hz();
+        printf(c"sdr deep probe (cpu=%lu MHz, read/capture-only, zero TX):\n".as_ptr(), (hz / 1_000_000) as c_ulong);
+        const MAX_N: usize = 1024;
+        let ptr = calloc(MAX_N, core::mem::size_of::<u32>()) as *mut u32;
+        if ptr.is_null() {
+            printf(c"sdr deep err: oom\n".as_ptr());
+            return -1;
+        }
+        let buf = slice::from_raw_parts_mut(ptr, MAX_N);
+
+        // 1. Differential sample-rate measurement for clk=0..3, src=0, mode=0
+        printf(c"[clk diff rate]\n".as_ptr());
+        for clk in 0u8..=3 {
+            let (Ok(c1), Ok(c2)) = (DumpCtrl::probe(clk, 0, 0, 256), DumpCtrl::probe(clk, 0, 0, 768)) else { continue };
+            if let (Ok((t1, false)), Ok((t2, false))) = (
+                run_raw_ctrl_capture(DUMP_CONFIG_IQ, c1.encode(), 256, 2, &mut buf[..256]),
+                run_raw_ctrl_capture(DUMP_CONFIG_IQ, c2.encode(), 768, 2, &mut buf[..768]),
+            ) {
+                let dcyc = t2.saturating_sub(t1);
+                let true_ksps = empirical_ksps(512, dcyc, hz);
+                printf(
+                    c"  clk=%u t256=%lu t768=%lu dcyc=%lu true_ksps=%lu s0=0x%08lx s1=0x%08lx s2=0x%08lx s3=0x%08lx\n"
+                        .as_ptr(),
+                    clk as c_uint,
+                    t1 as c_ulong,
+                    t2 as c_ulong,
+                    dcyc as c_ulong,
+                    true_ksps as c_ulong,
+                    buf[0] as c_ulong,
+                    buf[1] as c_ulong,
+                    buf[2] as c_ulong,
+                    buf[3] as c_ulong,
+                );
+            }
+        }
+
+        // 2. Differential rate + raw word signatures for mode=0..4 (src=0, clk=0)
+        printf(c"[mode diff rate & samples]\n".as_ptr());
+        for mode in 0u8..=4 {
+            let (Ok(c1), Ok(c2)) = (DumpCtrl::probe(0, 0, mode, 256), DumpCtrl::probe(0, 0, mode, 768)) else { continue };
+            let r1 = run_raw_ctrl_capture(DUMP_CONFIG_IQ, c1.encode(), 256, 2, &mut buf[..256]);
+            let r2 = run_raw_ctrl_capture(DUMP_CONFIG_IQ, c2.encode(), 768, 2, &mut buf[..768]);
+            if let (Ok((t1, to1)), Ok((t2, to2))) = (r1, r2) {
+                let dcyc = t2.saturating_sub(t1);
+                let true_ksps = if !to1 && !to2 { empirical_ksps(512, dcyc, hz) } else { 0 };
+                let (mut mn_i, mut mx_i, mut mn_q, mut mx_q) = (i16::MAX, i16::MIN, i16::MAX, i16::MIN);
+                let (mut hi_min, mut hi_max) = (u8::MAX, u8::MIN);
+                for &w in &buf[..256] {
+                    let s = IqSample::from_raw(w);
+                    if s.i < mn_i { mn_i = s.i; }
+                    if s.i > mx_i { mx_i = s.i; }
+                    if s.q < mn_q { mn_q = s.q; }
+                    if s.q > mx_q { mx_q = s.q; }
+                    let hb = (w >> 24) as u8;
+                    if hb < hi_min { hi_min = hb; }
+                    if hb > hi_max { hi_max = hb; }
+                }
+                printf(
+                    c"  mode=%u to=%d/%d t256=%lu t768=%lu dcyc=%lu true_ksps=%lu I=[%d,%d] Q=[%d,%d] hi=[%02x,%02x]\n"
+                        .as_ptr(),
+                    mode as c_uint,
+                    to1 as c_int,
+                    to2 as c_int,
+                    t1 as c_ulong,
+                    t2 as c_ulong,
+                    dcyc as c_ulong,
+                    true_ksps as c_ulong,
+                    mn_i as c_int,
+                    mx_i as c_int,
+                    mn_q as c_int,
+                    mx_q as c_int,
+                    hi_min as c_uint,
+                    hi_max as c_uint,
+                );
+                printf(
+                    c"    w[0..4]=%08lx %08lx %08lx %08lx | w[4..8]=%08lx %08lx %08lx %08lx\n"
+                        .as_ptr(),
+                    buf[0] as c_ulong, buf[1] as c_ulong, buf[2] as c_ulong, buf[3] as c_ulong,
+                    buf[4] as c_ulong, buf[5] as c_ulong, buf[6] as c_ulong, buf[7] as c_ulong,
+                );
+            }
+        }
+
+        // 3. Source tap signatures (clk=0, mode=0, n=256 vs 768)
+        printf(c"[src taps]\n".as_ptr());
+        for src in [0u8, 1, 2, 3, 6, 7, 14, 15] {
+            let (Ok(c1), Ok(c2)) = (DumpCtrl::probe(0, src, 0, 256), DumpCtrl::probe(0, src, 0, 768)) else { continue };
+            if let (Ok((t1, false)), Ok((t2, false))) = (
+                run_raw_ctrl_capture(DUMP_CONFIG_IQ, c1.encode(), 256, 2, &mut buf[..256]),
+                run_raw_ctrl_capture(DUMP_CONFIG_IQ, c2.encode(), 768, 2, &mut buf[..768]),
+            ) {
+                let dcyc = t2.saturating_sub(t1);
+                let true_ksps = empirical_ksps(512, dcyc, hz);
+                let (mut mn_i, mut mx_i, mut mn_q, mut mx_q) = (i16::MAX, i16::MIN, i16::MAX, i16::MIN);
+                let (mut g_min, mut g_max) = (u8::MAX, u8::MIN);
+                for &w in &buf[..256] {
+                    let s = IqSample::from_raw(w);
+                    if s.i < mn_i { mn_i = s.i; }
+                    if s.i > mx_i { mx_i = s.i; }
+                    if s.q < mn_q { mn_q = s.q; }
+                    if s.q > mx_q { mx_q = s.q; }
+                    if s.gain < g_min { g_min = s.gain; }
+                    if s.gain > g_max { g_max = s.gain; }
+                }
+                printf(
+                    c"  src=%2u dcyc=%lu true_ksps=%lu I=[%d,%d] Q=[%d,%d] g=[%02x,%02x] w0=%08lx w1=%08lx w2=%08lx\n"
+                        .as_ptr(),
+                    src as c_uint,
+                    dcyc as c_ulong,
+                    true_ksps as c_ulong,
+                    mn_i as c_int, mx_i as c_int,
+                    mn_q as c_int, mx_q as c_int,
+                    g_min as c_uint, g_max as c_uint,
+                    buf[0] as c_ulong, buf[1] as c_ulong, buf[2] as c_ulong,
+                );
+            }
+        }
+
+        // 4. Live lanes 0..4 and 23 raw words + IQ-with-state6 / IQ-with-strobe co-capture!
+        printf(c"[lane samples & co-capture]\n".as_ptr());
+        let c_lane = DumpCtrl::burst(SdrRate::Msps80, 128).unwrap().encode();
+        for lane in [0u8, 1, 2, 3, 4, 23] {
+            let cfg = DumpConfig::uniform(lane, 0).encode();
+            if let Ok((_, false)) = run_raw_ctrl_capture(cfg, c_lane, 128, 2, &mut buf[..128]) {
+                printf(
+                    c"  lane=%2u w0..4=%08lx %08lx %08lx %08lx\n".as_ptr(),
+                    lane as c_uint,
+                    buf[0] as c_ulong, buf[1] as c_ulong, buf[2] as c_ulong, buf[3] as c_ulong,
+                );
+            }
+        }
+        for (name, lane3) in [
+            (c"iq+state6(l4)".as_ptr(), crate::probe::LANE_BB_STATE6),
+            (c"iq+strobe(l23)".as_ptr(), crate::probe::LANE_HW_STROBE_BIT5),
+        ] {
+            let cfg = crate::probe::dump_cfg_iq_with_lane3(lane3, 0);
+            if let Ok((_, false)) = run_raw_ctrl_capture(cfg, c_lane, 128, 2, &mut buf[..128]) {
+                let mut hi_tr = 0u32;
+                let mut prev_hi = (buf[0] >> 24) as u8;
+                let mut hi_nz = 0u32;
+                for &w in &buf[..128] {
+                    let hi = (w >> 24) as u8;
+                    if hi != 0 { hi_nz += 1; }
+                    if hi != prev_hi { hi_tr += 1; prev_hi = hi; }
+                }
+                printf(
+                    c"  cocap %s cfg=0x%06lx hi_nz=%lu hi_tr=%lu w0..4=%08lx %08lx %08lx %08lx\n"
+                        .as_ptr(),
+                    name,
+                    cfg as c_ulong,
+                    hi_nz as c_ulong,
+                    hi_tr as c_ulong,
+                    buf[0] as c_ulong, buf[1] as c_ulong, buf[2] as c_ulong, buf[3] as c_ulong,
+                );
+            }
+        }
+
+        free(ptr as *mut c_void);
+        0
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_ctdo_apply() -> c_int {
+        let st = state_mut();
+        let ppb = st.ctdo.corr_ppb();
+        match apply_xtal_ppb_to_phy_freq_mem(ppb) {
+            Ok(delta) => {
+                printf(
+                    c"sdr ctdo apply: corr_ppb=%ld delta_ppb=%ld -> 85 HW freq-mem slots updated\n"
+                        .as_ptr(),
+                    ppb as c_int,
+                    delta as c_int,
+                );
+                0
+            }
+            Err(e) => {
+                printf(
+            c"sdr ctdo apply err: %s\n".as_ptr(),
+            err_name(e),
+        );
+                -1
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
+pub use device::*;

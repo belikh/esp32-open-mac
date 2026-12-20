@@ -1,0 +1,20 @@
+[package]
+name = "openmac-sdr"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+# Off by default: enables hardware MMIO emission for the 3-bank arbitrary I/Q DAC
+# engine. Host planning/safety tests always compile without this feature.
+tx-lab = []
+# Optional runtime helper flag reserving banks 1 & 2 (0x3fcc0000..0x3fce0000, 128 KiB)
+# for gapless 2-bank circular ring capture (e.g. continuous 16->1.92 MS/s LTE scans).
+reserve-two-banks = []
+# Optional C-ABI / runtime helper flag when reserving all three 64 KiB dump banks
+# (0x3fcb0000..0x3fce0000, 192 KiB) in firmware builds.
+reserve-all-banks = []
+
+[dependencies]
+openmac-idf-sys = { path = "../openmac-idf-sys" }
+openmac-phy = { path = "../openmac-phy" }

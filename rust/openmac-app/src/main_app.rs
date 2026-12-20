@@ -646,9 +646,296 @@ pub mod device {
   csi rate <peer_ms> [global_ms] | filter probe|ht|all | beacon <ms> | probe [ht20|ht40] [n]\n\
   ota status | confirm\n\
   ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on|off|list\n\
+  sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0\n\
+  sdr cap [n] [0|1|6] | spec [n] [0|1|6] | lte <mhz> | ctdo [apply] | vco\n\
+  sdr probe regs | lanes | ctrl | coex | deep\n\
   reboot\n"
                 .as_ptr(),
         );
+    }
+
+    #[inline(never)]
+    unsafe fn cli_handle_status() {
+        let mut ch: u8 = 0;
+        let mut sec: bindings::wifi_second_chan_t =
+            bindings::wifi_second_chan_t_WIFI_SECOND_CHAN_NONE;
+        let _ = esp_wifi_get_channel(&mut ch, &mut sec);
+        let mut mode: bindings::wifi_mode_t = bindings::wifi_mode_t_WIFI_MODE_NULL;
+        let _ = esp_wifi_get_mode(&mut mode);
+        printf(
+            c"mode=%d ch=%u sec=%d\n".as_ptr(),
+            mode as c_int,
+            ch as c_uint,
+            sec as c_int,
+        );
+        let mut ap_info: bindings::wifi_ap_record_t = mem::zeroed();
+        if esp_wifi_sta_get_ap_info(&mut ap_info) == bindings::APP_ESP_OK {
+            printf(
+                c"sta connected: ssid=%s bssid=%02x:%02x:%02x:%02x:%02x:%02x rssi=%d auth=%d ht40=%d\n"
+                    .as_ptr(),
+                ap_info.ssid.as_ptr() as *const c_char,
+                ap_info.bssid[0] as c_uint,
+                ap_info.bssid[1] as c_uint,
+                ap_info.bssid[2] as c_uint,
+                ap_info.bssid[3] as c_uint,
+                ap_info.bssid[4] as c_uint,
+                ap_info.bssid[5] as c_uint,
+                ap_info.rssi as c_int,
+                ap_info.authmode as c_int,
+                if ap_info.bandwidth == bindings::wifi_bandwidth_t_WIFI_BW_HT40 {
+                    1
+                } else {
+                    0
+                },
+            );
+        }
+        let mut sta_list: bindings::wifi_sta_list_t = mem::zeroed();
+        if esp_wifi_ap_get_sta_list(&mut sta_list) == bindings::APP_ESP_OK && sta_list.num > 0 {
+            printf(c"ap clients (%d):\n".as_ptr(), sta_list.num);
+            for i in 0..(sta_list.num as usize) {
+                let s = &sta_list.sta[i];
+                printf(
+                    c"  [%d] %02x:%02x:%02x:%02x:%02x:%02x rssi=%d\n".as_ptr(),
+                    i as c_int,
+                    s.mac[0] as c_uint,
+                    s.mac[1] as c_uint,
+                    s.mac[2] as c_uint,
+                    s.mac[3] as c_uint,
+                    s.mac[4] as c_uint,
+                    s.mac[5] as c_uint,
+                    s.rssi as c_int,
+                );
+            }
+        }
+        openmac_netif_print_status();
+    }
+
+    #[inline(never)]
+    unsafe fn cli_handle_ble(argc: usize, argv: &[*mut c_char; 8]) {
+        if strcmp(argv[1], c"status".as_ptr()) == 0 {
+            let mut st = openmac_ble::OpenmacBleStatus::default();
+            openmac_ble::openmac_ble_get_status(&mut st);
+            printf(
+                c"ble: inited=%d ver=0x%08lx mac=%02x:%02x:%02x:%02x:%02x:%02x adv=%d scan=%d conn=%d conn_cnt=%lu conn_evt=%lu conn_rx=%lu conn_tx=%lu gatt_rx=%lu gatt_tx=%lu events=%lu scan_pkts=%lu scan_devs=%lu tx_irq=%lu rx_irq=%lu end_irq=%lu skip_irq=%lu err_irq=%lu err_stat=0x%08lx fsm_err=0x%08lx\n"
+                    .as_ptr(),
+                if st.inited { 1 } else { 0 } as c_int,
+                st.rwble_version as c_ulong,
+                st.bd_addr[0] as c_uint,
+                st.bd_addr[1] as c_uint,
+                st.bd_addr[2] as c_uint,
+                st.bd_addr[3] as c_uint,
+                st.bd_addr[4] as c_uint,
+                st.bd_addr[5] as c_uint,
+                if st.adv_active { 1 } else { 0 } as c_int,
+                if st.scan_active { 1 } else { 0 } as c_int,
+                if st.connected { 1 } else { 0 } as c_int,
+                st.conn_count as c_ulong,
+                st.conn_events as c_ulong,
+                st.conn_rx_pkts as c_ulong,
+                st.conn_tx_pkts as c_ulong,
+                st.gatt_rx as c_ulong,
+                st.gatt_tx as c_ulong,
+                st.adv_events as c_ulong,
+                st.scan_pkts as c_ulong,
+                st.scan_devs as c_ulong,
+                st.tx_irq as c_ulong,
+                st.rx_irq as c_ulong,
+                st.end_irq as c_ulong,
+                st.skip_irq as c_ulong,
+                st.err_irq as c_ulong,
+                st.last_err_stat as c_ulong,
+                st.last_fsm_err as c_ulong,
+            );
+        } else if strcmp(argv[1], c"init".as_ptr()) == 0 {
+            let err = openmac_ble::openmac_ble_init();
+            printf(c"ble init: %d\n".as_ptr(), err as c_int);
+        } else if strcmp(argv[1], c"adv".as_ptr()) == 0 && argc >= 3 {
+            if strcmp(argv[2], c"on".as_ptr()) == 0 {
+                let name = if argc >= 4 { argv[3] } else { ptr::null() };
+                let err = openmac_ble::openmac_ble_adv_start(name);
+                printf(c"ble adv on: %d\n".as_ptr(), err as c_int);
+            } else if strcmp(argv[2], c"off".as_ptr()) == 0 {
+                openmac_ble::openmac_ble_adv_stop();
+                printf(c"ble adv off: ok\n".as_ptr());
+            } else {
+                printf(c"usage: ble adv on [name] | off\n".as_ptr());
+            }
+        } else if strcmp(argv[1], c"scan".as_ptr()) == 0 && argc >= 3 {
+            if strcmp(argv[2], c"on".as_ptr()) == 0 {
+                let err = openmac_ble::openmac_ble_scan_start();
+                printf(c"ble scan on: %d\n".as_ptr(), err as c_int);
+            } else if strcmp(argv[2], c"off".as_ptr()) == 0 {
+                openmac_ble::openmac_ble_scan_stop();
+                printf(c"ble scan off: ok\n".as_ptr());
+            } else if strcmp(argv[2], c"list".as_ptr()) == 0 {
+                let mut entries = [openmac_ble::BleScanEntry::default(); openmac_ble::MAX_SCAN_DEVICES];
+                let n = openmac_ble::openmac_ble_scan_snapshot(entries.as_mut_ptr(), entries.len());
+                printf(c"ble scan: %u devices\n".as_ptr(), n as c_uint);
+                for entry in entries.iter().take(n) {
+                    let mut name_c = [0 as c_char; openmac_ble::MAX_SCAN_NAME_LEN + 1];
+                    let nlen = (entry.name_len as usize).min(openmac_ble::MAX_SCAN_NAME_LEN);
+                    for j in 0..nlen {
+                        let b = entry.name[j];
+                        name_c[j] = if (0x20..=0x7e).contains(&b) { b as c_char } else { b'?' as c_char };
+                    }
+                    printf(
+                        c"  %02x:%02x:%02x:%02x:%02x:%02x (%s) rssi=%d ch=%u pdu=%u cnt=%lu name=\"%s\"\n"
+                            .as_ptr(),
+                        entry.addr[0] as c_uint,
+                        entry.addr[1] as c_uint,
+                        entry.addr[2] as c_uint,
+                        entry.addr[3] as c_uint,
+                        entry.addr[4] as c_uint,
+                        entry.addr[5] as c_uint,
+                        if entry.addr_random { c"rnd".as_ptr() } else { c"pub".as_ptr() },
+                        entry.rssi as c_int,
+                        entry.channel as c_uint,
+                        entry.pdu_type as c_uint,
+                        entry.count as c_ulong,
+                        name_c.as_ptr(),
+                    );
+                }
+            } else {
+                printf(c"usage: ble scan on | off | list\n".as_ptr());
+            }
+        } else if strcmp(argv[1], c"gatt".as_ptr()) == 0 && argc >= 3 {
+            if strcmp(argv[2], c"on".as_ptr()) == 0 {
+                let name = if argc >= 4 { argv[3] } else { ptr::null() };
+                let err = openmac_ble::openmac_ble_gatt_start(name);
+                printf(c"ble gatt on: %d\n".as_ptr(), err as c_int);
+            } else if strcmp(argv[2], c"off".as_ptr()) == 0 {
+                openmac_ble::openmac_ble_gatt_stop();
+                printf(c"ble gatt off: ok\n".as_ptr());
+            } else {
+                printf(c"usage: ble gatt on [name] | off\n".as_ptr());
+            }
+        } else if strcmp(argv[1], c"notify".as_ptr()) == 0 && argc >= 3 {
+            let err = openmac_ble::openmac_ble_gatt_notify(argv[2]);
+            printf(c"ble notify: %d\n".as_ptr(), err as c_int);
+        } else {
+            printf(c"usage: ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on | scan off | scan list\n".as_ptr());
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn cli_handle_sdr(argc: usize, argv: &[*mut c_char; 8]) {
+        #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
+        {
+            use openmac_sdr::runtime;
+            if argc < 2 || strcmp(argv[1], c"status".as_ptr()) == 0 {
+                runtime::openmac_sdr_print_status();
+            } else if strcmp(argv[1], c"freq".as_ptr()) == 0 && argc >= 3 {
+                let mhz = atoi(argv[2]).max(0) as u32;
+                let _ = runtime::openmac_sdr_set_freq(mhz);
+            } else if strcmp(argv[1], c"sdm".as_ptr()) == 0 && argc >= 3 {
+                let mut hz = 0u64;
+                let mut p = argv[2];
+                while *p != 0 {
+                    let b = *p as u8;
+                    if b.is_ascii_digit() {
+                        hz = hz.saturating_mul(10).saturating_add((b - b'0') as u64);
+                    } else {
+                        break;
+                    }
+                    p = p.add(1);
+                }
+                let _ = runtime::openmac_sdr_set_sdm_hz(hz);
+            } else if strcmp(argv[1], c"fofs".as_ptr()) == 0 && argc >= 3 {
+                runtime::openmac_sdr_set_fofs(atoi(argv[2]));
+            } else if strcmp(argv[1], c"gain".as_ptr()) == 0 && argc >= 3 {
+                if strcmp(argv[2], c"auto".as_ptr()) == 0 {
+                    let _ = runtime::openmac_sdr_set_gain(true, 40);
+                } else {
+                    let _ = runtime::openmac_sdr_set_gain(false, atoi(argv[2]).clamp(0, 82) as u8);
+                }
+            } else if strcmp(argv[1], c"bw".as_ptr()) == 0 && argc >= 3 {
+                let _ = runtime::openmac_sdr_set_bw(atoi(argv[2]).max(0) as u32);
+            } else if strcmp(argv[1], c"cap".as_ptr()) == 0 {
+                let n = if argc >= 3 { atoi(argv[2]).max(256) as usize } else { 1024 };
+                let r = if argc >= 4 { atoi(argv[3]).max(0) as u8 } else { 0 };
+                let _ = runtime::openmac_sdr_capture_and_report(n, r, false);
+            } else if strcmp(argv[1], c"spec".as_ptr()) == 0 {
+                let n = if argc >= 3 { atoi(argv[2]).max(256) as usize } else { 1024 };
+                let r = if argc >= 4 { atoi(argv[3]).max(0) as u8 } else { 0 };
+                let _ = runtime::openmac_sdr_capture_and_report(n, r, true);
+            } else if strcmp(argv[1], c"lte".as_ptr()) == 0 && argc >= 3 {
+                let _ = runtime::openmac_sdr_lte_scan(atoi(argv[2]).max(0) as u32);
+            } else if strcmp(argv[1], c"ctdo".as_ptr()) == 0 {
+                if argc >= 3 && strcmp(argv[2], c"apply".as_ptr()) == 0 {
+                    let _ = runtime::openmac_sdr_ctdo_apply();
+                } else {
+                    runtime::openmac_sdr_print_status();
+                }
+            } else if strcmp(argv[1], c"vco".as_ptr()) == 0 {
+                let _ = runtime::openmac_sdr_vco_sweep();
+            } else if strcmp(argv[1], c"probe".as_ptr()) == 0 && argc >= 3 {
+                if strcmp(argv[2], c"regs".as_ptr()) == 0 {
+                    runtime::openmac_sdr_probe_regs();
+                } else if strcmp(argv[2], c"lanes".as_ptr()) == 0 {
+                    let _ = runtime::openmac_sdr_probe_lanes();
+                } else if strcmp(argv[2], c"ctrl".as_ptr()) == 0 {
+                    let _ = runtime::openmac_sdr_probe_ctrl();
+                } else if strcmp(argv[2], c"coex".as_ptr()) == 0 {
+                    let _ = runtime::openmac_sdr_probe_coex();
+                } else if strcmp(argv[2], c"deep".as_ptr()) == 0 {
+                    let _ = runtime::openmac_sdr_probe_deep();
+                } else {
+                    printf(c"usage: sdr probe regs | lanes | ctrl | coex | deep\n".as_ptr());
+                }
+            } else {
+                printf(c"usage: sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0 | cap [n] [rate] | spec [n] [rate] | lte <mhz> | ctdo [apply] | vco | probe regs|lanes|ctrl|coex\n".as_ptr());
+            }
+        }
+        #[cfg(not(all(target_arch = "xtensa", openmac_target_esp32s3)))]
+        {
+            let _ = (argc, argv);
+            printf(c"sdr: ESP32-S3 target only\n".as_ptr());
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn cli_handle_scan(argc: usize, argv: &[*mut c_char; 8]) {
+        let mut sc: bindings::wifi_scan_config_t = mem::zeroed();
+        sc.scan_type = bindings::wifi_scan_type_t_WIFI_SCAN_TYPE_ACTIVE;
+        if argc >= 2 {
+            sc.channel = atoi(argv[1]) as u8;
+        }
+        let err = esp_wifi_scan_start(&sc, true);
+        if err == bindings::APP_ESP_OK {
+            let mut n: u16 = 16;
+            let mut recs: [bindings::wifi_ap_record_t; 16] = mem::zeroed();
+            if esp_wifi_scan_get_ap_records(&mut n, recs.as_mut_ptr()) == bindings::APP_ESP_OK {
+                printf(c"scan results (%u):\n".as_ptr(), n as c_uint);
+                for i in 0..(n as usize) {
+                    let r = &recs[i];
+                    printf(
+                        c"  [%u] ch=%2u rssi=%4d auth=%d ht40=%d ssid=%s (%02x:%02x:%02x:%02x:%02x:%02x)\n"
+                            .as_ptr(),
+                        i as c_uint,
+                        r.primary as c_uint,
+                        r.rssi as c_int,
+                        r.authmode as c_int,
+                        if r.bandwidth == bindings::wifi_bandwidth_t_WIFI_BW_HT40 {
+                            1
+                        } else {
+                            0
+                        },
+                        r.ssid.as_ptr() as *const c_char,
+                        r.bssid[0] as c_uint,
+                        r.bssid[1] as c_uint,
+                        r.bssid[2] as c_uint,
+                        r.bssid[3] as c_uint,
+                        r.bssid[4] as c_uint,
+                        r.bssid[5] as c_uint,
+                    );
+                }
+            }
+        } else {
+            printf(
+                c"scan failed: %s\n".as_ptr(),
+                bindings::esp_err_to_name(err),
+            );
+        }
     }
 
     unsafe fn cli_handle_line(line: *mut c_char) {
@@ -661,58 +948,7 @@ pub mod device {
         if strcmp(argv[0], c"help".as_ptr()) == 0 {
             cli_print_help();
         } else if strcmp(argv[0], c"status".as_ptr()) == 0 {
-            let mut ch: u8 = 0;
-            let mut sec: bindings::wifi_second_chan_t =
-                bindings::wifi_second_chan_t_WIFI_SECOND_CHAN_NONE;
-            let _ = esp_wifi_get_channel(&mut ch, &mut sec);
-            let mut mode: bindings::wifi_mode_t = bindings::wifi_mode_t_WIFI_MODE_NULL;
-            let _ = esp_wifi_get_mode(&mut mode);
-            printf(
-                c"mode=%d ch=%u sec=%d\n".as_ptr(),
-                mode as c_int,
-                ch as c_uint,
-                sec as c_int,
-            );
-            let mut ap_info: bindings::wifi_ap_record_t = mem::zeroed();
-            if esp_wifi_sta_get_ap_info(&mut ap_info) == bindings::APP_ESP_OK {
-                printf(
-                    c"sta connected: ssid=%s bssid=%02x:%02x:%02x:%02x:%02x:%02x rssi=%d auth=%d ht40=%d\n"
-                        .as_ptr(),
-                    ap_info.ssid.as_ptr() as *const c_char,
-                    ap_info.bssid[0] as c_uint,
-                    ap_info.bssid[1] as c_uint,
-                    ap_info.bssid[2] as c_uint,
-                    ap_info.bssid[3] as c_uint,
-                    ap_info.bssid[4] as c_uint,
-                    ap_info.bssid[5] as c_uint,
-                    ap_info.rssi as c_int,
-                    ap_info.authmode as c_int,
-                    if ap_info.bandwidth == bindings::wifi_bandwidth_t_WIFI_BW_HT40 {
-                        1
-                    } else {
-                        0
-                    },
-                );
-            }
-            let mut sta_list: bindings::wifi_sta_list_t = mem::zeroed();
-            if esp_wifi_ap_get_sta_list(&mut sta_list) == bindings::APP_ESP_OK && sta_list.num > 0 {
-                printf(c"ap clients (%d):\n".as_ptr(), sta_list.num);
-                for i in 0..(sta_list.num as usize) {
-                    let s = &sta_list.sta[i];
-                    printf(
-                        c"  [%d] %02x:%02x:%02x:%02x:%02x:%02x rssi=%d\n".as_ptr(),
-                        i as c_int,
-                        s.mac[0] as c_uint,
-                        s.mac[1] as c_uint,
-                        s.mac[2] as c_uint,
-                        s.mac[3] as c_uint,
-                        s.mac[4] as c_uint,
-                        s.mac[5] as c_uint,
-                        s.rssi as c_int,
-                    );
-                }
-            }
-            openmac_netif_print_status();
+            cli_handle_status();
         } else if strcmp(argv[0], c"mac".as_ptr()) == 0 {
             let mut m1 = [0u8; 6];
             let mut m2 = [0u8; 6];
@@ -839,47 +1075,7 @@ pub mod device {
                 bindings::esp_err_to_name(esp_wifi_deauth_sta(aid)),
             );
         } else if strcmp(argv[0], c"scan".as_ptr()) == 0 {
-            let mut sc: bindings::wifi_scan_config_t = mem::zeroed();
-            sc.scan_type = bindings::wifi_scan_type_t_WIFI_SCAN_TYPE_ACTIVE;
-            if argc >= 2 {
-                sc.channel = atoi(argv[1]) as u8;
-            }
-            let err = esp_wifi_scan_start(&sc, true);
-            if err == bindings::APP_ESP_OK {
-                let mut n: u16 = 16;
-                let mut recs: [bindings::wifi_ap_record_t; 16] = mem::zeroed();
-                if esp_wifi_scan_get_ap_records(&mut n, recs.as_mut_ptr()) == bindings::APP_ESP_OK {
-                    printf(c"scan results (%u):\n".as_ptr(), n as c_uint);
-                    for i in 0..(n as usize) {
-                        let r = &recs[i];
-                        printf(
-                            c"  [%u] ch=%2u rssi=%4d auth=%d ht40=%d ssid=%s (%02x:%02x:%02x:%02x:%02x:%02x)\n"
-                                .as_ptr(),
-                            i as c_uint,
-                            r.primary as c_uint,
-                            r.rssi as c_int,
-                            r.authmode as c_int,
-                            if r.bandwidth == bindings::wifi_bandwidth_t_WIFI_BW_HT40 {
-                                1
-                            } else {
-                                0
-                            },
-                            r.ssid.as_ptr() as *const c_char,
-                            r.bssid[0] as c_uint,
-                            r.bssid[1] as c_uint,
-                            r.bssid[2] as c_uint,
-                            r.bssid[3] as c_uint,
-                            r.bssid[4] as c_uint,
-                            r.bssid[5] as c_uint,
-                        );
-                    }
-                }
-            } else {
-                printf(
-                    c"scan failed: %s\n".as_ptr(),
-                    bindings::esp_err_to_name(err),
-                );
-            }
+            cli_handle_scan(argc, &argv);
         } else if (strcmp(argv[0], c"chan".as_ptr()) == 0 || strcmp(argv[0], c"csa".as_ptr()) == 0)
             && argc >= 2
         {
@@ -1117,109 +1313,9 @@ pub mod device {
                 printf(c"usage: ota status | confirm\n".as_ptr());
             }
         } else if strcmp(argv[0], c"ble".as_ptr()) == 0 && argc >= 2 {
-            if strcmp(argv[1], c"status".as_ptr()) == 0 {
-                let mut st = openmac_ble::OpenmacBleStatus::default();
-                openmac_ble::openmac_ble_get_status(&mut st);
-                printf(
-                    c"ble: inited=%d ver=0x%08lx mac=%02x:%02x:%02x:%02x:%02x:%02x adv=%d scan=%d conn=%d conn_cnt=%lu conn_evt=%lu conn_rx=%lu conn_tx=%lu gatt_rx=%lu gatt_tx=%lu events=%lu scan_pkts=%lu scan_devs=%lu tx_irq=%lu rx_irq=%lu end_irq=%lu skip_irq=%lu err_irq=%lu err_stat=0x%08lx fsm_err=0x%08lx\n"
-                        .as_ptr(),
-                    if st.inited { 1 } else { 0 } as c_int,
-                    st.rwble_version as c_ulong,
-                    st.bd_addr[0] as c_uint,
-                    st.bd_addr[1] as c_uint,
-                    st.bd_addr[2] as c_uint,
-                    st.bd_addr[3] as c_uint,
-                    st.bd_addr[4] as c_uint,
-                    st.bd_addr[5] as c_uint,
-                    if st.adv_active { 1 } else { 0 } as c_int,
-                    if st.scan_active { 1 } else { 0 } as c_int,
-                    if st.connected { 1 } else { 0 } as c_int,
-                    st.conn_count as c_ulong,
-                    st.conn_events as c_ulong,
-                    st.conn_rx_pkts as c_ulong,
-                    st.conn_tx_pkts as c_ulong,
-                    st.gatt_rx as c_ulong,
-                    st.gatt_tx as c_ulong,
-                    st.adv_events as c_ulong,
-                    st.scan_pkts as c_ulong,
-                    st.scan_devs as c_ulong,
-                    st.tx_irq as c_ulong,
-                    st.rx_irq as c_ulong,
-                    st.end_irq as c_ulong,
-                    st.skip_irq as c_ulong,
-                    st.err_irq as c_ulong,
-                    st.last_err_stat as c_ulong,
-                    st.last_fsm_err as c_ulong,
-                );
-            } else if strcmp(argv[1], c"init".as_ptr()) == 0 {
-                let err = openmac_ble::openmac_ble_init();
-                printf(c"ble init: %d\n".as_ptr(), err as c_int);
-            } else if strcmp(argv[1], c"adv".as_ptr()) == 0 && argc >= 3 {
-                if strcmp(argv[2], c"on".as_ptr()) == 0 {
-                    let name = if argc >= 4 { argv[3] } else { ptr::null() };
-                    let err = openmac_ble::openmac_ble_adv_start(name);
-                    printf(c"ble adv on: %d\n".as_ptr(), err as c_int);
-                } else if strcmp(argv[2], c"off".as_ptr()) == 0 {
-                    openmac_ble::openmac_ble_adv_stop();
-                    printf(c"ble adv off: ok\n".as_ptr());
-                } else {
-                    printf(c"usage: ble adv on [name] | off\n".as_ptr());
-                }
-            } else if strcmp(argv[1], c"scan".as_ptr()) == 0 && argc >= 3 {
-                if strcmp(argv[2], c"on".as_ptr()) == 0 {
-                    let err = openmac_ble::openmac_ble_scan_start();
-                    printf(c"ble scan on: %d\n".as_ptr(), err as c_int);
-                } else if strcmp(argv[2], c"off".as_ptr()) == 0 {
-                    openmac_ble::openmac_ble_scan_stop();
-                    printf(c"ble scan off: ok\n".as_ptr());
-                } else if strcmp(argv[2], c"list".as_ptr()) == 0 {
-                    let mut entries = [openmac_ble::BleScanEntry::default(); openmac_ble::MAX_SCAN_DEVICES];
-                    let n = openmac_ble::openmac_ble_scan_snapshot(entries.as_mut_ptr(), entries.len());
-                    printf(c"ble scan: %u devices\n".as_ptr(), n as c_uint);
-                    for entry in entries.iter().take(n) {
-                        let mut name_c = [0 as c_char; openmac_ble::MAX_SCAN_NAME_LEN + 1];
-                        let nlen = (entry.name_len as usize).min(openmac_ble::MAX_SCAN_NAME_LEN);
-                        for j in 0..nlen {
-                            let b = entry.name[j];
-                            name_c[j] = if (0x20..=0x7e).contains(&b) { b as c_char } else { b'?' as c_char };
-                        }
-                        printf(
-                            c"  %02x:%02x:%02x:%02x:%02x:%02x (%s) rssi=%d ch=%u pdu=%u cnt=%lu name=\"%s\"\n"
-                                .as_ptr(),
-                            entry.addr[0] as c_uint,
-                            entry.addr[1] as c_uint,
-                            entry.addr[2] as c_uint,
-                            entry.addr[3] as c_uint,
-                            entry.addr[4] as c_uint,
-                            entry.addr[5] as c_uint,
-                            if entry.addr_random { c"rnd".as_ptr() } else { c"pub".as_ptr() },
-                            entry.rssi as c_int,
-                            entry.channel as c_uint,
-                            entry.pdu_type as c_uint,
-                            entry.count as c_ulong,
-                            name_c.as_ptr(),
-                        );
-                    }
-                } else {
-                    printf(c"usage: ble scan on | off | list\n".as_ptr());
-                }
-            } else if strcmp(argv[1], c"gatt".as_ptr()) == 0 && argc >= 3 {
-                if strcmp(argv[2], c"on".as_ptr()) == 0 {
-                    let name = if argc >= 4 { argv[3] } else { ptr::null() };
-                    let err = openmac_ble::openmac_ble_gatt_start(name);
-                    printf(c"ble gatt on: %d\n".as_ptr(), err as c_int);
-                } else if strcmp(argv[2], c"off".as_ptr()) == 0 {
-                    openmac_ble::openmac_ble_gatt_stop();
-                    printf(c"ble gatt off: ok\n".as_ptr());
-                } else {
-                    printf(c"usage: ble gatt on [name] | off\n".as_ptr());
-                }
-            } else if strcmp(argv[1], c"notify".as_ptr()) == 0 && argc >= 3 {
-                let err = openmac_ble::openmac_ble_gatt_notify(argv[2]);
-                printf(c"ble notify: %d\n".as_ptr(), err as c_int);
-            } else {
-                printf(c"usage: ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on | scan off | scan list\n".as_ptr());
-            }
+            cli_handle_ble(argc, &argv);
+        } else if strcmp(argv[0], c"sdr".as_ptr()) == 0 {
+            cli_handle_sdr(argc, &argv);
         } else if strcmp(argv[0], c"reboot".as_ptr()) == 0 {
             printf(c"rebooting...\n".as_ptr());
             bindings::vTaskDelay(pd_ms_to_ticks(100));
@@ -1357,7 +1453,7 @@ pub mod device {
             let cli_ok = bindings::xTaskCreatePinnedToCore(
                 Some(openmac_cli_task),
                 c"openmac_cli".as_ptr(),
-                8192,
+                5120,
                 ptr::null_mut(),
                 4,
                 ptr::null_mut(),

@@ -15,9 +15,9 @@ pub mod device {
 
     const IEEE80211_MAX_FRAME_LEN: usize = 2352;
     const IEEE80211_MAX_PAYLOAD_LEN: usize = 2304;
-    const NUM_TX_SMART_FRAME_BUFFERS: usize = 8;
+    const NUM_TX_SMART_FRAME_BUFFERS: usize = 4;
     const NUM_TX_STATUS_BUFFERS: usize = 16;
-    const NUM_RX_BUFFERS: usize = 8;
+    const NUM_RX_BUFFERS: usize = 4;
     const MAC_EVENT_QUEUE_DEPTH: u32 = 64;
     const MAC_CMD_QUEUE_DEPTH: u32 = 16;
 
