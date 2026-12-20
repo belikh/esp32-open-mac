@@ -157,7 +157,9 @@ pub(crate) unsafe fn ensure_ble_task_started() -> i32 {
         let ok = xTaskCreatePinnedToCore(
             Some(ble_sched_task),
             c"openmac_ble".as_ptr(),
-            6144,
+            // Compiled ble_sched_task chain is <1 KiB; 3584 B leaves >2.5 KiB margin
+            // and fits cleanly alongside 8 MB Octal PSRAM + reserved SDR Bank 2.
+            3584,
             ptr::null_mut(),
             23,
             &mut handle,

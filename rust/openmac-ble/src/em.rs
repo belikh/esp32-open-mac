@@ -321,10 +321,30 @@ impl EmPools {
 
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]
 unsafe fn alloc_dma_zeroed(size: usize) -> *mut u8 {
-    use openmac_idf_sys::raw::{heap_caps_calloc, MALLOC_CAP_DMA, MALLOC_CAP_INTERNAL};
-    let p = heap_caps_calloc(1, size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) as *mut u8;
+    use openmac_idf_sys::raw::{
+        heap_caps_calloc, heap_caps_get_free_size, heap_caps_get_largest_free_block,
+        MALLOC_CAP_DMA, MALLOC_CAP_INTERNAL,
+    };
+    extern "C" {
+        fn printf(fmt: *const core::ffi::c_char, ...) -> core::ffi::c_int;
+    }
+    let caps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
+    let p = heap_caps_calloc(1, size, caps) as *mut u8;
+    if p.is_null() {
+        let free_dma = heap_caps_get_free_size(caps);
+        let largest_dma = heap_caps_get_largest_free_block(caps);
+        printf(
+            c"ble em alloc fail: size=%lu free_dma=%lu largest_dma=%lu\n".as_ptr(),
+            size as u32,
+            free_dma as u32,
+            largest_dma as u32,
+        );
+    }
     assert!(!p.is_null(), "openmac-ble: DMA alloc failed");
     let addr = p as u32;
+    if (addr & 0xfff0_0003) != 0x3fc0_0000 {
+        printf(c"ble em bad addr: 0x%08lx size=%lu\n".as_ptr(), addr, size as u32);
+    }
     assert!(
         (addr & 0xfff0_0003) == 0x3fc0_0000,
         "openmac-ble: EM buffer not 4-byte aligned in internal DRAM"

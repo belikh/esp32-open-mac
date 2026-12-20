@@ -11,8 +11,8 @@ use openmac_sdr::ctdo::{
     CTDO_NVS_RECORD_LEN,
 };
 use openmac_sdr::lte_scan::{
-    atan2_q16, decode_sss_factored, estimate_xtal_ppb, isqrt_u64, log10_db_x10, scan_lte_1p92m,
-    scan_lte_burst, LteCellObservation,
+    atan2_q16, decode_sss_factored, estimate_xtal_ppb, isqrt_u64, log10_db_x10,
+    resample_2m_to_1p92m, scan_lte_1p92m, scan_lte_burst, LteCellObservation,
 };
 use openmac_sdr::lte_tables::{
     band_for_freq_mhz, earfcn_to_khz, earfcn_to_mhz, generate_sss, khz_to_earfcn, mhz_to_earfcn,
@@ -560,6 +560,52 @@ fn resampling_16m_to_1p92m_detects_lte_cell() {
     assert_eq!(
         scan_lte_burst(&burst_16m, SdrRate::Msps80, 2140, 0, &mut scratch),
         Err(SdrError::InvalidArg)
+    );
+}
+
+#[test]
+fn resampling_boxcar_8_to_2m_to_1p92m_detects_lte_cell() {
+    let pci = 139u16;
+    let cfo_hz = -14_200.0;
+    let burst_16m = synth_lte_burst(
+        pci,
+        5,
+        LteDuplex::Fdd,
+        16_000_000.0,
+        16_000,
+        9_600,
+        cfo_hz,
+        180.0,
+        14.0,
+        (6.0, -4.0),
+        0.65,
+        0x77b0_2026,
+    );
+    // Simulate runtime 8:1 boxcar decimator (16 MS/s -> 2.0 MS/s).
+    let mut buf_2m = Vec::with_capacity(burst_16m.len() / 8);
+    for chunk in burst_16m.chunks_exact(8) {
+        let mut ai: i32 = 0;
+        let mut aq: i32 = 0;
+        for s in chunk {
+            ai += s.i as i32;
+            aq += s.q as i32;
+        }
+        buf_2m.push(((ai >> 3) as i16, (aq >> 3) as i16));
+    }
+    let mut buf_1p92m = vec![IqSample::default(); 2_000];
+    let n = resample_2m_to_1p92m(&buf_2m, 42, &mut buf_1p92m);
+    assert!(n >= 1_900);
+    let obs = scan_lte_1p92m(&buf_1p92m[..n], 2660, 0)
+        .expect("2->1.92 MS/s scan ok")
+        .expect("LTE cell detected after 8:1 boxcar + 24:25 resample");
+    assert_eq!(obs.pci, pci);
+    assert_eq!(obs.duplex, LteDuplex::Fdd);
+    assert_eq!(obs.subframe, 5);
+    assert!(
+        (obs.cfo_hz - cfo_hz as i32).abs() < 800,
+        "cfo={} expected={}",
+        obs.cfo_hz,
+        cfo_hz
     );
 }
 

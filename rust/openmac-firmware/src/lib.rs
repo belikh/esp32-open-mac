@@ -45,7 +45,22 @@ pub use netif_fallback::*;
 
 #[cfg(all(not(test), any(target_arch = "xtensa", target_os = "none")))]
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    extern "C" {
+        fn printf(fmt: *const core::ffi::c_char, ...) -> core::ffi::c_int;
+    }
     rust_crate::ffi::log_msg(1, "openmac_rs", "fatal panic in openmac Rust firmware");
+    if let Some(loc) = info.location() {
+        let f = loc.file();
+        unsafe {
+            printf(
+                c"E (openmac_rs) panic at %.*s:%lu:%lu\n".as_ptr(),
+                f.len() as core::ffi::c_int,
+                f.as_ptr(),
+                loc.line() as core::ffi::c_ulong,
+                loc.column() as core::ffi::c_ulong,
+            );
+        }
+    }
     loop {}
 }

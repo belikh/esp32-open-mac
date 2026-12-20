@@ -402,6 +402,43 @@ struct RefinedPss {
     snr_db_x10: i16,
 }
 
+/// Summary of the strongest PSS candidate seen during a scan (even below threshold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PssPeakSummary {
+    /// Normalised quarter-symbol PSS score (`0..=10_000`).
+    pub score_x10k: u16,
+    /// Sector ID (`0..=2`).
+    pub nid2: u8,
+    /// Coarse CFO hypothesis in Hz.
+    pub coarse_cfo_hz: i32,
+    /// Burst RMS power in tenths of a dBFS.
+    pub power_db_x10: i16,
+}
+
+/// Resample a 2.0 MS/s boxcar-decimated complex I/Q stream to 1.92 MS/s (`24:25`).
+///
+/// Writes up to `min(out.len(), src.len() * 24 / 25)` samples using fixed-point
+/// linear interpolation (`i * 25 / 24`). Zero heap allocation.
+pub fn resample_2m_to_1p92m(src: &[(i16, i16)], gain: u8, out: &mut [IqSample]) -> usize {
+    if src.len() < 2 || out.is_empty() {
+        return 0;
+    }
+    let max_by_src = ((src.len() - 1) * 24) / 25;
+    let count = max_by_src.min(out.len());
+    for (m, dst) in out.iter_mut().take(count).enumerate() {
+        let num = m * 25;
+        let idx = num / 24;
+        let frac = (num % 24) as i32;
+        let inv = 24 - frac;
+        let (i0, q0) = src[idx];
+        let (i1, q1) = src[idx + 1];
+        let oi = ((i0 as i32 * inv + i1 as i32 * frac + 12) / 24).clamp(-512, 511) as i16;
+        let oq = ((q0 as i32 * inv + q1 as i32 * frac + 12) / 24).clamp(-512, 511) as i16;
+        *dst = IqSample { i: oi, q: oq, gain };
+    }
+    count
+}
+
 /// Scan a 1.92 MS/s `IqSample` burst with custom thresholds and duplex options.
 pub fn scan_lte_1p92m_with_config(
     samples: &[IqSample],
@@ -409,6 +446,16 @@ pub fn scan_lte_1p92m_with_config(
     ccount_anchor: u32,
     cfg: &LteScanConfig,
 ) -> Result<Option<LteCellObservation>, SdrError> {
+    scan_lte_1p92m_detailed(samples, rf_mhz, ccount_anchor, cfg).map(|(obs, _)| obs)
+}
+
+/// Scan a 1.92 MS/s `IqSample` burst and also return the strongest raw PSS peak seen.
+pub fn scan_lte_1p92m_detailed(
+    samples: &[IqSample],
+    rf_mhz: u32,
+    ccount_anchor: u32,
+    cfg: &LteScanConfig,
+) -> Result<(Option<LteCellObservation>, PssPeakSummary), SdrError> {
     if samples.len() < MIN_SCAN_SAMPLES_1P92M || rf_mhz == 0 {
         return Err(SdrError::InvalidArg);
     }
@@ -419,7 +466,7 @@ pub fn scan_lte_1p92m_with_config(
     // 1. Global DC offset removal and burst RMS power estimation.
     let (mean_i, mean_q, total_var) = compute_dc_and_var(samples);
     if total_var == 0 {
-        return Ok(None);
+        return Ok((None, PssPeakSummary::default()));
     }
     let power_db_x10 = log10_db_x10(total_var, FULL_SCALE_SQ);
 
@@ -429,7 +476,7 @@ pub fn scan_lte_1p92m_with_config(
     let mut cands = [PssCandidate::default(); MAX_PSS_CANDIDATES];
     let mut num_cands = 0usize;
 
-    find_pss_candidates(
+    let mut peak = find_pss_candidates(
         samples,
         mean_i,
         mean_q,
@@ -437,9 +484,10 @@ pub fn scan_lte_1p92m_with_config(
         &mut cands,
         &mut num_cands,
     );
+    peak.power_db_x10 = power_db_x10;
 
     if num_cands == 0 {
-        return Ok(None);
+        return Ok((None, peak));
     }
 
     // 3. Refine timing & CFO (quarter-symbol -> split-half x2), then verify SSS.
@@ -559,7 +607,7 @@ pub fn scan_lte_1p92m_with_config(
         }
     }
 
-    Ok(best_obs)
+    Ok((best_obs, peak))
 }
 
 fn compute_dc_and_var(samples: &[IqSample]) -> (i32, i32, u64) {
@@ -619,8 +667,9 @@ fn find_pss_candidates(
     max_cands: usize,
     cands: &mut [PssCandidate; MAX_PSS_CANDIDATES],
     num_cands: &mut usize,
-) {
+) -> PssPeakSummary {
     let last_start = samples.len() - PSS_FFT_LEN;
+    let mut best_peak = PssPeakSummary::default();
     // Reuse a single shifted PSS template buffer (512 B stack, zero heap).
     let mut tmpl = [(0i16, 0i16); PSS_FFT_LEN];
     for &df in &COARSE_CFO_BINS_HZ {
@@ -666,6 +715,14 @@ fn find_pss_candidates(
                 }
                 let den = (win_e as u128) * (tmpl_e as u128);
                 let score = ((sum_q2 * 40_000u128 + den / 2) / den).min(10_000) as u32;
+                if (score as u16) > best_peak.score_x10k {
+                    best_peak = PssPeakSummary {
+                        score_x10k: score as u16,
+                        nid2: nid2 as u8,
+                        coarse_cfo_hz: df,
+                        power_db_x10: 0,
+                    };
+                }
 
                 // Fast pre-gate before peak insertion (noise mean is ~312; max ~3000).
                 if score >= 1_200 {
@@ -684,6 +741,7 @@ fn find_pss_candidates(
             }
         }
     }
+    best_peak
 }
 
 /// Compute 4 × 32-sample quarter correlations using overflow-proof 32-bit math.

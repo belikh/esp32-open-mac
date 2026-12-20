@@ -19,7 +19,12 @@ pub mod sta;
 pub mod types;
 
 use core::cell::UnsafeCell;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use core::mem::ManuallyDrop;
+#[cfg(not(all(
+    openmac_target_esp32s3,
+    any(target_arch = "xtensa", target_os = "none")
+)))]
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use ampdu::{BaSessionTable, TxAmpduCollector, DEFAULT_ADDBA_TIMEOUT_US, DEFAULT_REORDER_TIMEOUT_US, MAX_AMPDU_FRAME_LEN};
@@ -138,7 +143,13 @@ static QUERY_SNAPSHOT: SnapshotCell = SnapshotCell {
     data: UnsafeCell::new(MacQuerySnapshot::zeroed()),
 };
 
-// Uninitialised static places `STATIC_MAC_RUNTIME` in `.dram0.bss` (zero flash overhead).
+// On classic ESP32 and host builds, keep `STATIC_MAC_RUNTIME` in `.dram0.bss` (zero flash overhead).
+// On ESP32-S3, `rust_mac_task()` allocates it in optional 8 MB Octal PSRAM (falling back to
+// internal DRAM when PSRAM is absent), freeing ~112 KiB of precious internal DRAM for BLE/SDR.
+#[cfg(not(all(
+    openmac_target_esp32s3,
+    any(target_arch = "xtensa", target_os = "none")
+)))]
 #[cfg_attr(not(test), allow(dead_code))]
 static mut STATIC_MAC_RUNTIME: MaybeUninit<MacRuntime<HardwareBackendIo>> = MaybeUninit::uninit();
 
@@ -1557,9 +1568,41 @@ pub extern "C" fn rust_mac_task() {
     ffi::log_msg(3, "rust_mac", "Rust 802.11 MAC task started");
 
     let mut io = HardwareBackendIo;
-    // Zero-initialise static `.dram0.bss` runtime directly in place (zero stack temporary).
-    let rt_ptr = core::ptr::addr_of_mut!(STATIC_MAC_RUNTIME) as *mut MacRuntime<HardwareBackendIo>;
-    unsafe { core::ptr::write_bytes(rt_ptr, 0, 1) };
+    #[cfg(not(all(
+        openmac_target_esp32s3,
+        any(target_arch = "xtensa", target_os = "none")
+    )))]
+    let rt_ptr = {
+        // Zero-initialise static `.dram0.bss` runtime directly in place (zero stack temporary).
+        let p = core::ptr::addr_of_mut!(STATIC_MAC_RUNTIME) as *mut MacRuntime<HardwareBackendIo>;
+        unsafe { core::ptr::write_bytes(p, 0, 1) };
+        p
+    };
+    #[cfg(all(
+        openmac_target_esp32s3,
+        any(target_arch = "xtensa", target_os = "none")
+    ))]
+    let rt_ptr = unsafe {
+        const MALLOC_CAP_SPIRAM: u32 = 1 << 10;
+        let sz = core::mem::size_of::<MacRuntime<HardwareBackendIo>>();
+        let mut p = openmac_idf_sys::raw::heap_caps_calloc(
+            1,
+            sz,
+            MALLOC_CAP_SPIRAM | openmac_idf_sys::raw::MALLOC_CAP_8BIT,
+        ) as *mut MacRuntime<HardwareBackendIo>;
+        if p.is_null() {
+            p = openmac_idf_sys::raw::heap_caps_calloc(
+                1,
+                sz,
+                openmac_idf_sys::raw::MALLOC_CAP_INTERNAL | openmac_idf_sys::raw::MALLOC_CAP_8BIT,
+            ) as *mut MacRuntime<HardwareBackendIo>;
+            ffi::log_msg(3, "rust_mac", "MacRuntime allocated in internal DRAM");
+        } else {
+            ffi::log_msg(3, "rust_mac", "MacRuntime allocated in PSRAM");
+        }
+        assert!(!p.is_null(), "rust_mac: failed to allocate MacRuntime");
+        p
+    };
     let rt = unsafe { &mut *rt_ptr };
     let mut now_us = init_runtime_from_c(rt, &mut io);
 

@@ -859,7 +859,11 @@ pub mod device {
                 let r = if argc >= 4 { atoi(argv[3]).max(0) as u8 } else { 0 };
                 let _ = runtime::openmac_sdr_capture_and_report(n, r, true);
             } else if strcmp(argv[1], c"lte".as_ptr()) == 0 && argc >= 3 {
-                let _ = runtime::openmac_sdr_lte_scan(atoi(argv[2]).max(0) as u32);
+                let dur = if argc >= 4 { atoi(argv[3]).max(0) as u32 } else { 0 };
+                let _ = runtime::openmac_sdr_lte_scan(atoi(argv[2]).max(0) as u32, dur);
+            } else if strcmp(argv[1], c"ring".as_ptr()) == 0 {
+                let dur = if argc >= 3 { atoi(argv[2]).max(2) as u32 } else { 20 };
+                let _ = runtime::openmac_sdr_ring_test(dur);
             } else if strcmp(argv[1], c"ctdo".as_ptr()) == 0 {
                 if argc >= 3 && strcmp(argv[2], c"apply".as_ptr()) == 0 {
                     let _ = runtime::openmac_sdr_ctdo_apply();
@@ -1457,7 +1461,8 @@ pub mod device {
                 ptr::null_mut(),
                 4,
                 ptr::null_mut(),
-                bindings::APP_TSK_NO_AFFINITY,
+                // Pin CLI to Core 1 so per-core `ccount` timing never jumps cores.
+                if cfg!(openmac_target_esp32s3) { 1 } else { bindings::APP_TSK_NO_AFFINITY },
             );
             assert_eq!(cli_ok, bindings::APP_PD_PASS);
         }

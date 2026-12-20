@@ -463,6 +463,19 @@ impl FastLockCache {
         write_sdm_bytes_to_i2c(i2c, [prof.r63[3], prof.r63[4], prof.r63[5]]);
         true
     }
+
+    /// Restore only the cached VCO cap code (`0x62:1/2`) and latch a caller-supplied
+    /// `sdm` word so `fofs_khz` and CTDO `corr_ppb` updates are never overwritten by
+    /// stale cached `r63[3..6]` bytes.
+    pub fn restore_cap_and_sdm(&self, freq_mhz: u32, sdm: [u8; 3], i2c: &mut impl RfI2c) -> bool {
+        let Some(prof) = self.get(freq_mhz) else {
+            return false;
+        };
+        i2c.write_reg(RFPLL_CAP_BLOCK, RFPLL_HOST, 1, prof.r62[1]);
+        i2c.write_reg(RFPLL_CAP_BLOCK, RFPLL_HOST, 2, prof.r62[2]);
+        write_sdm_bytes_to_i2c(i2c, sdm);
+        true
+    }
 }
 
 /// Write a 3-byte SDM word using the ESP32-S3 latch sequence (`0x63:0 = 0x07 -> 3/4/5 -> 0x17`).
@@ -950,8 +963,8 @@ impl RadioLo {
             );
         }
 
-        let used_fast_lock =
-            self.fast_lock.is_enabled() && self.fast_lock.restore_to_i2c(freq_mhz, &mut i2c);
+        let used_fast_lock = self.fast_lock.is_enabled()
+            && self.fast_lock.restore_cap_and_sdm(freq_mhz, plan.sdm.bytes, &mut i2c);
         if !used_fast_lock {
             let cal_mhz = if plan.is_wifi_channel {
                 freq_mhz as u16
@@ -967,9 +980,6 @@ impl RadioLo {
                         plan.pll_offset_khz as i16,
                     );
                 }
-            }
-            if self.fast_lock.is_enabled() {
-                self.fast_lock.save_from_i2c(freq_mhz, &mut i2c);
             }
         }
 
@@ -997,7 +1007,11 @@ impl RadioLo {
 
         self.last_plan = Some(plan);
         if !self.pll_in_window()? {
+            self.fast_lock.invalidate(freq_mhz);
             return Err(SdrError::PllOutOfWindow);
+        }
+        if !used_fast_lock && self.fast_lock.is_enabled() {
+            self.fast_lock.save_from_i2c(freq_mhz, &mut i2c);
         }
         Ok(plan)
     }

@@ -80,7 +80,9 @@ mod device {
     use crate::lo::{
         apply_xtal_ppb_to_phy_freq_mem, compute_rfpll_sdm, RadioLo, RxGainMode, DEFAULT_XTAL_HZ,
     };
-    use crate::lte_scan::{decimate_16m_to_1p92m, scan_lte_1p92m_with_config, LteScanConfig};
+    use crate::lte_scan::{
+        decimate_16m_to_1p92m, scan_lte_1p92m_detailed, LteScanConfig, PssPeakSummary,
+    };
     use crate::lte_tables::LteDuplex;
     use crate::probe::empirical_ksps;
     use crate::regs::{
@@ -88,12 +90,13 @@ mod device {
         read_ccount, DumpConfig, DumpCtrl, AGC_FORCE_REG, AGC_LIVE_REG, BBTOP_BLOCK, BBTOP_HOST,
         BBTOP_LPF_REG_I, BBTOP_LPF_REG_Q, BURST_SENTINEL, CKGEN_BLOCK, CKGEN_HOST,
         CKGEN_LO_DIV_REG, DAC_TRIG_REG, DUMP_CONFIG_IQ, DUMP_CONFIG_REG, DUMP_CTRL_DONE_BIT,
-        DUMP_CTRL_REG, DUMP_CTRL_TRIGGER_BIT, DUMP_TIMEOUT_US, DUMP_WRITE_INDEX_REG,
-        RFPLL_CAP_BLOCK, RFPLL_HOST, RFPLL_SDM_BLOCK, SRAM_USAGE_3_REG,
+        DUMP_CTRL_ENABLE_BIT, DUMP_CTRL_REG, DUMP_CTRL_TRIGGER_BIT, DUMP_TIMEOUT_US,
+        DUMP_WRITE_INDEX_REG, RFPLL_CAP_BLOCK, RFPLL_HOST, RFPLL_SDM_BLOCK, SRAM_USAGE_3_REG,
     };
     use crate::{IqSample, SdrError, SdrRate};
     use openmac_idf_sys::mmio::{read32, write32};
 
+    const MALLOC_CAP_SPIRAM: u32 = 1 << 10;
     const MALLOC_CAP_INTERNAL: u32 = 1 << 11;
     const MALLOC_CAP_8BIT: u32 = 1 << 2;
 
@@ -101,10 +104,16 @@ mod device {
         fn printf(fmt: *const c_char, ...) -> c_int;
         fn calloc(nmemb: usize, size: usize) -> *mut c_void;
         fn free(ptr: *mut c_void);
+        fn heap_caps_calloc(nmemb: usize, size: usize, caps: u32) -> *mut c_void;
         fn heap_caps_get_free_size(caps: u32) -> usize;
         fn heap_caps_get_largest_free_block(caps: u32) -> usize;
         fn ets_get_cpu_frequency() -> u32;
         fn vTaskDelay(ticks_to_delay: u32);
+    }
+
+    #[inline]
+    unsafe fn alloc_psram_only(nmemb: usize, size: usize) -> *mut c_void {
+        heap_caps_calloc(nmemb, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
     }
 
     #[inline]
@@ -185,6 +194,9 @@ mod device {
             let mut lo = RadioLo::new();
             lo.set_fast_lock(true, 300);
             st.lo = Some(lo);
+            if st.ctdo.snapshot().obs_count == 0 {
+                st.ctdo = CtdoState::new(cpu_hz() / 1_000_000);
+            }
         }
         st.inited = true;
         Ok(st.lo.as_mut().unwrap())
@@ -244,11 +256,14 @@ mod device {
         let b2 = check_bank_safe_live(2).is_ok();
         let free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         let largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        let free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        let largest_psram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         let snap = st.ctdo.snapshot();
 
         printf(
-            c"sdr: inited=%d reserved=0x%08lx..0x%08lx (%lu KiB) safe=[b0:%d b1:%d b2:%d]\n".as_ptr(),
+            c"sdr: inited=%d cpu=%luMHz reserved=0x%08lx..0x%08lx (%lu KiB) safe=[b0:%d b1:%d b2:%d]\n".as_ptr(),
             st.inited as c_int,
+            (cpu_hz() / 1_000_000) as c_ulong,
             res_start as c_ulong,
             res_end as c_ulong,
             ((res_end - res_start) / 1024) as c_ulong,
@@ -258,13 +273,15 @@ mod device {
         );
         if let Ok(b) = live_sram_bounds() {
             printf(
-                c"sdr: bounds data_end=0x%08lx bss_end=0x%08lx iram_end=0x%08lx free_int=%lu largest_int=%lu\n"
+                c"sdr: bounds data_end=0x%08lx bss_end=0x%08lx iram_end=0x%08lx free_int=%lu largest_int=%lu free_psram=%lu largest_psram=%lu\n"
                     .as_ptr(),
                 b.data_end as c_ulong,
                 b.bss_end as c_ulong,
                 b.iram_end as c_ulong,
                 free_int as c_ulong,
                 largest_int as c_ulong,
+                free_psram as c_ulong,
+                largest_psram as c_ulong,
             );
         }
         printf(
@@ -877,19 +894,104 @@ mod device {
         Ok(elapsed_cyc)
     }
 
-    pub unsafe extern "C" fn openmac_sdr_lte_scan(freq_mhz: u32) -> c_int {
+    /// Verify ESP32-S3 Bank 2 circular-ring mode empirically.
+    ///
+    /// Note: on ESP32-S3 rev v0.2, `SRAM_USAGE_3_REG` exclusively owns the active
+    /// bank for the dump engine while enabled (concurrent CPU reads to the active
+    /// bank return latched word 0). Gapless streaming therefore requires 2-bank
+    /// ping-pong (`Bank 1` <-> `Bank 2`); single-bank builds use full 16,380-word
+    /// (`1.024 ms`) bursts released back to CPU between captures.
+    pub unsafe extern "C" fn openmac_sdr_ring_test(dur_ms_arg: u32) -> c_int {
+        if let Err(e) = check_bank_safe_live(2) {
+            printf(c"sdr ring err: %s\n".as_ptr(), err_name(e));
+            return -1;
+        }
+        let bank_ptr = bank_base(2).unwrap() as *mut u32;
+        let owner_bit = bank_usage_bit(2).unwrap();
+        let saved_owner = read32(SRAM_USAGE_3_REG);
+        let saved_cfg = read32(DUMP_CONFIG_REG);
+        let hold_us = (dur_ms_arg.clamp(1, 20) as i64) * 1_000;
+
+        for i in 0..128usize {
+            bank_ptr.add(i).write_volatile(BURST_SENTINEL);
+        }
+        // Circular mode (0x80034000) advances without TRIGGER_BIT; pulsing TRIGGER_BIT stalls it.
+        let ctrl_base = DumpCtrl::circular_iq(SdrRate::Msps16).encode() & !DUMP_CTRL_ENABLE_BIT;
+        write32(DUMP_CTRL_REG, 0);
+        write32(DUMP_CONFIG_REG, DUMP_CONFIG_IQ);
+        write32(DUMP_CTRL_REG, ctrl_base);
+        write32(SRAM_USAGE_3_REG, apply_bank_owner(saved_owner, owner_bit));
+        write32(DUMP_CTRL_REG, ctrl_base | DUMP_CTRL_ENABLE_BIT);
+        let w0 = read32(DUMP_WRITE_INDEX_REG);
+        let t0 = openmac_idf_sys::rtos::time_us();
+        while openmac_idf_sys::rtos::time_us().saturating_sub(t0) < hold_us {}
+        let w1 = read32(DUMP_WRITE_INDEX_REG);
+        let ctrl_rd = read32(DUMP_CTRL_REG);
+        write32(DUMP_CTRL_REG, 0);
+        write32(DUMP_CONFIG_REG, saved_cfg);
+        write32(SRAM_USAGE_3_REG, saved_owner);
+
+        let mut sent = 0u32;
+        for i in 0..128usize {
+            if bank_ptr.add(i).read_volatile() == BURST_SENTINEL {
+                sent += 1;
+            }
+        }
+        printf(
+            c"sdr ring: hold=%ldus w0=0x%04lx w1=0x%04lx ctrl=0x%08lx sent=%lu b[0..4]=%08lx %08lx %08lx %08lx\n"
+                .as_ptr(),
+            hold_us as c_int,
+            w0 as c_ulong,
+            w1 as c_ulong,
+            ctrl_rd as c_ulong,
+            sent as c_ulong,
+            bank_ptr.add(0).read_volatile() as c_ulong,
+            bank_ptr.add(1).read_volatile() as c_ulong,
+            bank_ptr.add(2).read_volatile() as c_ulong,
+            bank_ptr.add(3).read_volatile() as c_ulong,
+        );
+        0
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_lte_scan(freq_mhz: u32, bursts_arg: u32) -> c_int {
         let st = state_mut();
         let corr = st.ctdo.corr_ppb();
         if openmac_sdr_set_freq(freq_mhz) != 0 {
             printf(c"sdr lte: warning - PLL may be out of window at %lu MHz\n".as_ptr(), freq_mhz as c_ulong);
         }
-        // Stream 8,250-word bursts (0.515 ms @ 16 MS/s -> 990 samples @ 1.92 MS/s) from
-        // Bank 2 in-place in 250-sample chunks (1,500 B + 6,000 B <= 7,680 B largest block).
-        const TOTAL_16M: usize = 8_250;
+        // Tighten live multi-burst thresholds to reject 0.15-level noise false alarms
+        // while keeping real cells down to roughly -4 dB SNR detectable.
+        let scan_cfg = LteScanConfig {
+            min_pss_corr_x10k: 2_500,
+            min_sss_corr_x10k: 3_500,
+            ..LteScanConfig::default()
+        };
+
+        // Full Bank 2 burst capture (16,380 words = 1.024 ms @ 16 MS/s -> 1,965 samples @ 1.92 MS/s).
+        // With 8 MB Octal PSRAM active, allocate the full burst + decimated buffers in PSRAM
+        // (zero internal DRAM pressure, safe alongside BLE/Wi-Fi). Falls back to 8,250-word
+        // streamed bursts in internal DRAM on PSRAM-less boards.
+        let n_bursts = if bursts_arg == 0 { 32 } else { bursts_arg.clamp(4, 128) };
+        let full_16m = 16_380usize;
+        let full_dec = 1_968usize;
+        let psram_raw = alloc_psram_only(full_16m, core::mem::size_of::<IqSample>()) as *mut IqSample;
+        let psram_dec = alloc_psram_only(full_dec, core::mem::size_of::<IqSample>()) as *mut IqSample;
+        let use_psram = !psram_raw.is_null() && !psram_dec.is_null();
+
+        const FALLBACK_16M: usize = 8_250;
         const CHUNK: usize = 250;
-        let dec_cap = 1_000usize;
-        let chunk_ptr = calloc(CHUNK, core::mem::size_of::<IqSample>()) as *mut IqSample;
-        let dec_ptr = calloc(dec_cap, core::mem::size_of::<IqSample>()) as *mut IqSample;
+        let (chunk_ptr, dec_ptr, total_16m, dec_cap) = if use_psram {
+            (psram_raw, psram_dec, full_16m, full_dec)
+        } else {
+            if !psram_raw.is_null() { free(psram_raw as *mut c_void); }
+            if !psram_dec.is_null() { free(psram_dec as *mut c_void); }
+            (
+                calloc(CHUNK, core::mem::size_of::<IqSample>()) as *mut IqSample,
+                calloc(1_000, core::mem::size_of::<IqSample>()) as *mut IqSample,
+                FALLBACK_16M,
+                1_000usize,
+            )
+        };
         if chunk_ptr.is_null() || dec_ptr.is_null() {
             if !chunk_ptr.is_null() { free(chunk_ptr as *mut c_void); }
             if !dec_ptr.is_null() { free(dec_ptr as *mut c_void); }
@@ -900,7 +1002,6 @@ mod device {
             );
             return -1;
         }
-        let chunk = slice::from_raw_parts_mut(chunk_ptr, CHUNK);
         let dec = slice::from_raw_parts_mut(dec_ptr, dec_cap);
         let bank_ptr = match bank_base(2) {
             Ok(b) => b as *const u32,
@@ -912,47 +1013,73 @@ mod device {
             }
         };
 
-        // Tighten live multi-burst thresholds to reject 0.15-level noise false alarms
-        // while keeping real cells down to roughly -4 dB SNR detectable.
-        let scan_cfg = LteScanConfig {
-            min_pss_corr_x10k: 2_500,
-            min_sss_corr_x10k: 3_500,
-            ..LteScanConfig::default()
-        };
         let mut found = None;
+        let mut best_peak = PssPeakSummary::default();
         let mut last_dec_n = 0usize;
-        for _attempt in 0..32u32 {
+        let mut max_pwr_x10 = i16::MIN;
+        let mut last_gain = 0u8;
+
+        for _attempt in 0..n_bursts {
             // Yield 1 RTOS tick between bursts so IDLE1 feeds the task watchdog.
             vTaskDelay(1);
             let ccount_anchor = read_ccount();
-            if let Err(e) = capture_bank2_in_place(TOTAL_16M, SdrRate::Msps16) {
+            if let Err(e) = capture_bank2_in_place(total_16m, SdrRate::Msps16) {
                 free(chunk_ptr as *mut c_void);
                 free(dec_ptr as *mut c_void);
                 printf(c"sdr lte cap err: %s\n".as_ptr(), err_name(e));
                 return -1;
             }
-            let mut dec_pos = 0usize;
-            let mut src_pos = 0usize;
-            while src_pos + CHUNK <= TOTAL_16M && dec_pos + 32 <= dec_cap {
-                for j in 0..CHUNK {
-                    chunk[j] = IqSample::from_raw(bank_ptr.add(src_pos + j).read_volatile());
+            let dec_pos = if use_psram {
+                let raw = slice::from_raw_parts_mut(chunk_ptr, total_16m);
+                for (j, dst) in raw.iter_mut().enumerate() {
+                    let mut s = IqSample::from_raw(bank_ptr.add(j).read_volatile());
+                    // Empirically verified on live Band 1 (2160 MHz, PCI 151 FDD): ESP32-S3
+                    // DUMP_CONFIG_IQ delivers spectrally inverted baseband (I - jQ).
+                    s.q = s.q.saturating_neg();
+                    *dst = s;
                 }
-                dec_pos += decimate_16m_to_1p92m(chunk, &mut dec[dec_pos..]);
-                src_pos += CHUNK;
-            }
+                last_gain = raw[total_16m - 1].gain;
+                decimate_16m_to_1p92m(raw, dec)
+            } else {
+                let chunk = slice::from_raw_parts_mut(chunk_ptr, CHUNK);
+                let mut dpos = 0usize;
+                let mut spos = 0usize;
+                while spos + CHUNK <= total_16m && dpos + 32 <= dec_cap {
+                    for (j, dst) in chunk.iter_mut().enumerate() {
+                        let mut s = IqSample::from_raw(bank_ptr.add(spos + j).read_volatile());
+                        s.q = s.q.saturating_neg();
+                        *dst = s;
+                    }
+                    last_gain = chunk[CHUNK - 1].gain;
+                    dpos += decimate_16m_to_1p92m(chunk, &mut dec[dpos..]);
+                    spos += CHUNK;
+                }
+                dpos
+            };
             last_dec_n = dec_pos;
-            if let Ok(Some(o)) = scan_lte_1p92m_with_config(
+            if let Ok((obs, pk)) = scan_lte_1p92m_detailed(
                 &dec[..dec_pos],
                 freq_mhz,
                 ccount_anchor,
                 &scan_cfg,
             ) {
-                found = Some(o);
-                break;
+                if pk.power_db_x10 > max_pwr_x10 {
+                    max_pwr_x10 = pk.power_db_x10;
+                }
+                if pk.score_x10k > best_peak.score_x10k {
+                    best_peak = pk;
+                }
+                if let Some(o) = obs {
+                    found = Some(o);
+                    break;
+                }
             }
         }
         match found {
-            Some(o) => {
+            Some(mut o) => {
+                // `o.xtal_ppb` is the residual error measured *after* tuning with `corr` ppb applied,
+                // so add `corr` to give CTDO the true absolute crystal error (prevents halving).
+                o.xtal_ppb = o.xtal_ppb.saturating_add(corr);
                 let _ = st.ctdo.update(&o, now_ms(), 1_920_000);
                 let snap = st.ctdo.snapshot();
                 let dup = match o.duplex {
@@ -960,7 +1087,7 @@ mod device {
                     LteDuplex::Tdd => c"TDD".as_ptr(),
                 };
                 printf(
-                    c"sdr lte: HIT %lu MHz pci=%u dup=%s sf=%u pss=%u.%02u sss=%u.%02u snr=%d.%ddB pwr=%d.%ddB cfo=%ldHz xtal=%ldppb ctdo=%s(%ldppb)\n"
+                    c"sdr lte: HIT %lu MHz pci=%u dup=%s sf=%u pss=%u.%02u sss=%u.%02u snr=%d.%ddB pwr=%d.%ddB cfo=%ldHz xtal=%ldppb gain=%u ctdo=%s(%ldppb)\n"
                         .as_ptr(),
                     freq_mhz as c_ulong,
                     o.pci as c_uint,
@@ -976,16 +1103,27 @@ mod device {
                     (o.power_db_x10.unsigned_abs() % 10) as c_int,
                     o.cfo_hz as c_int,
                     o.xtal_ppb as c_int,
+                    last_gain as c_uint,
                     lock_state_name(snap.state),
                     snap.corr_ppb as c_int,
                 );
             }
             None => {
+                let pwr_disp = if max_pwr_x10 == i16::MIN { 0 } else { max_pwr_x10 };
                 printf(
-                    c"sdr lte: no cell in 32x0.52ms bursts @ %lu MHz (dec=%lu samples, corr=%ldppb)\n"
+                    c"sdr lte: no cell in %lux%s bursts @ %lu MHz (dec=%lu best_pss=%u.%02u nid2=%u cfo=%ldHz pwr=%d.%ddB gain=%u corr=%ldppb)\n"
                         .as_ptr(),
+                    n_bursts as c_ulong,
+                    if use_psram { c"1.02ms(psram)".as_ptr() } else { c"0.52ms(dram)".as_ptr() },
                     freq_mhz as c_ulong,
                     last_dec_n as c_ulong,
+                    (best_peak.score_x10k / 100) as c_uint,
+                    (best_peak.score_x10k % 100) as c_uint,
+                    best_peak.nid2 as c_uint,
+                    best_peak.coarse_cfo_hz as c_int,
+                    (pwr_disp / 10) as c_int,
+                    (pwr_disp.unsigned_abs() % 10) as c_int,
+                    last_gain as c_uint,
                     corr as c_int,
                 );
             }
