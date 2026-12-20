@@ -2,28 +2,59 @@
 
 # esp32-open-mac
 
-`esp32-open-mac` builds Wi-Fi firmware for ESP32-S3 and ESP32 with `CONFIG_APP_NO_BLOBS=y` and zero proprietary binary archives. It pairs an all-Rust IEEE 802.11 MAC layer with clean-room `esp_wifi` APIs, hardware coexistence drivers, and open C PHY code patched onto silicon mask ROM.
+`esp32-open-mac` builds pure-Rust radio firmware for ESP32-S3 and ESP32 with `CONFIG_APP_NO_BLOBS=y`, zero proprietary binary archives, and zero C source files in `main/` or `components/`. The workspace contains 19 Cargo members: 18 crates in `rust/` plus the 802.11 MAC crate in `components/80211_mac_rust/rust_crate/`.
+
+It forks [esp32-open-mac](https://github.com/esp32-open-mac/esp32-open-mac) and replaces the vendored `esp_phy`, `esp_wifi`, `btbb`, and `btdm` archives with Rust crates patched onto silicon mask ROM. ESP32-S3 is verified on hardware; legacy ESP32 is verified by blob-free compilation, linker-map checks, and host tests because no ESP32 board sits on the bench.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-dark.svg"><img alt="" src="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-light.svg" width="50%"></picture></p>
 
-## Capabilities
+## Platform capabilities
 
-The Rust MAC crate (`components/80211_mac_rust/rust_crate/`) implements STA (Open, WPA2-PSK, WPA3-SAE), SoftAP (Open, WPA2-PSK), AP+STA concurrency, and encrypted IEEE 802.11s mesh. Mesh peering uses SAE Group 19 (H2E and Hunting-and-Pecking), AMPE AES-SIV, PMF BIP-CMAC-128, HWMP with proactive RANN, PERR path recovery, proxy updates, and channel switch handling.
+The Wi-Fi stack implements STA (Open, WPA2-PSK, WPA3-SAE), SoftAP (Open, WPA2-PSK), AP+STA concurrency, and encrypted IEEE 802.11s mesh. Mesh peering uses [SAE](reference/glossary.md#term-sae) Group 19, [AMPE](reference/glossary.md#term-ampe) AES-SIV, [PMF](reference/glossary.md#term-pmf) BIP-CMAC-128, and [HWMP](reference/glossary.md#term-hwmp) with proactive [RANN](reference/glossary.md#term-rann), PERR recovery, proxy updates, and channel switching. On ESP32-S3 it adds 802.11n HT20/HT40, dynamic MCS0 to MCS7 rate control, and [A-MPDU](reference/glossary.md#term-a-mpdu) with Block Ack.
 
-High-throughput features run across STA, AP, and mesh modes:
+Hardware [CCMP-128](reference/glossary.md#term-ccmp-128) offload protects STA and SoftAP unicast data frames with software fallback, while four-address mesh data always uses software CCMP. Inline [CSI](reference/glossary.md#term-csi) extraction captures raw subcarriers with fixed-gain [AGC](reference/glossary.md#term-agc) lock, hardware [CFO](reference/glossary.md#term-cfo) readout, and [AQCI](reference/glossary.md#term-aqci) v1.1 UDP streaming. A pure-Rust [BLE](reference/glossary.md#term-ble) 5.0 [GATT](reference/glossary.md#term-gatt) peripheral shares the radio using hardware [PTI](reference/glossary.md#term-pti) arbitration.
 
-- 802.11n HT20 and HT40 capabilities and operation elements
-- Dynamic MCS0 to MCS7 and legacy rate control driven by hardware TX status feedback
-- TX A-MPDU batch aggregation and RX Block Ack session reordering
-- Hardware CCMP-128 key slot offload for STA and SoftAP data, with software fallback (mesh data uses software CCMP)
-- Blob-free ESP32-S3 [CSI](reference/configuration.md#term-csi) capture with fixed-gain RX lock, hardware [CFO](reference/configuration.md#term-cfo) readout, 80 MHz stepped-band sweeps, and [AQCI](reference/configuration.md#term-aqci) v1.1 UDP streaming
+The SDR stack captures dual-bank ping-pong I/Q samples into 8 MB Octal [PSRAM](reference/glossary.md#term-psram) and runs passive LTE cell locking with [CTDO](reference/glossary.md#term-ctdo) crystal tracking. It decodes live LTE [PBCH](reference/glossary.md#term-pbch)/[MIB](reference/glossary.md#term-mib) broadcasts and includes a [SoftSIM](reference/glossary.md#term-softsim) with [Milenage](reference/glossary.md#term-milenage), [EEA2](reference/glossary.md#term-eea2), and [EIA2](reference/glossary.md#term-eia2) loopback testing. Six `no_std` crates add [ELRS](reference/glossary.md#term-elrs), proprietary RC, Nordic [ESB](reference/glossary.md#term-esb) and ANT+, [DECT](reference/glossary.md#term-dect), [NTN](reference/glossary.md#term-ntn), and [DVB-T](reference/glossary.md#term-dvb-t). All transmit paths stay gated behind the `tx-lab` feature, which is off by default (`TX_LAB_HW_SYMS=0`).
 
-ESP32-S3 is verified on hardware against an OpenWrt `mac80211` peer and in host tests. Legacy ESP32 is verified by blob-free compilation, linker-map checks, and host MMIO unit tests because no physical ESP32 board is on the test bench.
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-dark.svg"><img alt="" src="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-light.svg" width="50%"></picture></p>
+
+## Documentation sections
+
+### Start
+
+- [Build and flash](start/install.md): install ESP-IDF v5.5.2 and the `+esp` Rust toolchain, review `partitions.csv`, build, flash, and verify zero blobs.
+
+### Guides
+
+- [Operating modes and OpenWrt mesh](guides/modes.md): configure STA, SoftAP, AP+STA, and encrypted 802.11s mesh with an OpenWrt peer.
+- [ESPHome integration](guides/esphome.md): compile `openmac_wifi` through `belikh/esphome-components` with `framework.version: 5.5.2`.
+- [OTA updates and BLE coexistence](guides/ota-and-coex.md): push SHA-256 verified A/B firmware updates with `tools/ota_flash.py` and configure Wi-Fi/BLE [PTI](reference/glossary.md#term-pti) arbitration.
+- [CSI sensing and Aquila streaming](guides/csi-sensing.md): stream gain-locked [AQCI](reference/glossary.md#term-aqci) v1.1 datagrams over UDP port `9100` and run 80 MHz stepped-band sweeps.
+- [BLE 5.0 peripheral and GATT](guides/ble.md): run the pure-Rust [BLE](reference/glossary.md#term-ble) controller and handle shared [RFPLL](reference/glossary.md#term-rfpll) caveats.
+- [SDR capture and LTE](guides/sdr-and-lte.md): lock cells with [CTDO](reference/glossary.md#term-ctdo), decode [MIB](reference/glossary.md#term-mib) and [SIB1](reference/glossary.md#term-sib1), inspect `lte0`, and run crypto loopback.
+- [Multi-protocol radio](guides/multi-protocol-radio.md): scan [ELRS](reference/glossary.md#term-elrs), RC, [ESB](reference/glossary.md#term-esb), ANT+, [DECT](reference/glossary.md#term-dect), [NTN](reference/glossary.md#term-ntn), and [DVB-T](reference/glossary.md#term-dvb-t) within ESP32-S3 tuning limits.
+
+### Concepts
+
+- [Architecture](concepts/architecture.md): workspace layout, zero-C structure, ESP32-S3 memory map, and task/ISR model.
+- [Zero-blob PHY and compatibility](concepts/zero-blob-phy.md): mask ROM bindings and pure-Rust replacements for proprietary archives.
+- [LTE and SDR design](concepts/lte-and-sdr-design.md): ping-pong DMA pipeline, spectral inversion fix, `lte0` raw L3 netstack, and `tx-lab` boundary.
+
+### Reference
+
+- [Configuration reference](reference/configuration.md): every Kconfig option, `sdkconfig.defaults` layer, partition layout, and environment variable.
+- [CLI command reference](reference/cli-commands.md): syntax, arguments, and sample output for every serial and remote command.
+- [Workspace crates reference](reference/crates.md): all 18 crates in `rust/`, their Cargo features, `no_std` status, and modules.
+- [Glossary](reference/glossary.md): definitions of radio, Wi-Fi, LTE, SDR, and hardware terms used across the project.
+
+### Develop
+
+- [Build, test, and CI](develop/build-and-test.md): run host workspace tests, target builds, ELF symbol audits, and CI checks.
+- [Troubleshooting](develop/troubleshooting.md): exact error messages, causes, and fixes for common build and radio failures.
 
 **See also**
 
-- [Install and build](start/install.md)
-- [Operating modes and CLI](guides/modes.md)
-- [CSI sensing and Aquila streaming](guides/csi-sensing.md)
-- [ESPHome integration](guides/esphome.md)
-- [Configuration reference](reference/configuration.md)
+- [Build and flash](start/install.md)
+- [Operating modes and OpenWrt mesh](guides/modes.md)
+- [Architecture](concepts/architecture.md)
+- [Workspace crates reference](reference/crates.md)

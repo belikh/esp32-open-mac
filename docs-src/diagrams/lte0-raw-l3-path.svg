@@ -1,0 +1,50 @@
+<svg viewBox="0 0 720 238" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <defs>
+    <marker id="dl-a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M1.5 1 L7 4 L1.5 7" stroke="var(--jp-ok)"/>
+    </marker>
+    <marker id="ul-a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M1.5 1 L7 4 L1.5 7" stroke="var(--jp-warn)"/>
+    </marker>
+  </defs>
+
+  <rect x="16" y="30" width="136" height="136"/>
+  <text x="28" y="54" font-size="14" font-weight="700" fill="currentColor" stroke="none">LteUe</text>
+  <text x="28" y="76" font-size="13" fill="var(--jp-text-muted)" stroke="none">IpSink trait</text>
+  <text x="28" y="96" font-size="13" fill="var(--jp-text-muted)" stroke="none">EPS bearer</text>
+  <text x="28" y="116" font-size="13" fill="var(--jp-text-muted)" stroke="none">down if no</text>
+  <text x="28" y="136" font-size="13" fill="var(--jp-text-muted)" stroke="none">bearer set</text>
+
+  <rect x="184" y="30" width="160" height="136" stroke="var(--jp-info)"/>
+  <text x="196" y="54" font-size="14" font-weight="700" fill="var(--jp-info)" stroke="none">LteNetifSink</text>
+  <text x="196" y="76" font-size="13" fill="var(--jp-text-muted)" stroke="none">PSRAM rings</text>
+  <text x="196" y="96" font-size="13" fill="var(--jp-text-muted)" stroke="none">dl 4 x 1500 B</text>
+  <text x="196" y="116" font-size="13" fill="var(--jp-text-muted)" stroke="none">ul 4 x 1500 B</text>
+  <text x="196" y="136" font-size="13" fill="var(--jp-text-muted)" stroke="none">IPv4/MTU gate</text>
+
+  <rect x="376" y="30" width="168" height="136" stroke="var(--jp-accent)"/>
+  <text x="388" y="54" font-size="14" font-weight="700" fill="var(--jp-accent)" stroke="none">esp_netif lte0</text>
+  <text x="388" y="76" font-size="13" fill="var(--jp-text-muted)" stroke="none">StaticLteNetstack</text>
+  <text x="388" y="96" font-size="13" fill="var(--jp-text-muted)" stroke="none">flags = 0</text>
+  <text x="388" y="116" font-size="13" fill="var(--jp-text-muted)" stroke="none">no ETH or ARP</text>
+  <text x="388" y="136" font-size="13" fill="var(--jp-text-muted)" stroke="none">no PPP</text>
+
+  <rect x="576" y="30" width="128" height="136"/>
+  <text x="588" y="54" font-size="14" font-weight="700" fill="currentColor" stroke="none">lwIP L3</text>
+  <text x="588" y="76" font-size="13" fill="var(--jp-text-muted)" stroke="none">netif-&gt;input</text>
+  <text x="588" y="96" font-size="13" fill="var(--jp-text-muted)" stroke="none">output cb</text>
+  <text x="588" y="116" font-size="13" fill="var(--jp-text-muted)" stroke="none">PBUF_RAW</text>
+  <text x="588" y="136" font-size="13" fill="var(--jp-text-muted)" stroke="none">MTU 1500</text>
+
+  <text x="196" y="19" font-size="13" fill="var(--jp-ok)" stroke="none">DL raw IPv4 (esp_netif_receive)</text>
+  <path d="M152 68 H180" stroke="var(--jp-ok)" marker-end="url(#dl-a)"/>
+  <path d="M344 68 H372" stroke="var(--jp-ok)" marker-end="url(#dl-a)"/>
+  <path d="M544 68 H572" stroke="var(--jp-ok)" marker-end="url(#dl-a)"/>
+
+  <path d="M576 146 H548" stroke="var(--jp-warn)" marker-end="url(#ul-a)"/>
+  <path d="M376 146 H348" stroke="var(--jp-warn)" marker-end="url(#ul-a)"/>
+  <path d="M184 146 H156" stroke="var(--jp-warn)" marker-end="url(#ul-a)"/>
+  <text x="120" y="190" font-size="13" fill="var(--jp-warn)" stroke="none">UL raw IPv4 via pbuf_copy_partial (1500 B PSRAM scratch)</text>
+
+  <text x="16" y="218" font-size="13" fill="var(--jp-text-muted)" stroke="none">build.rs exports offsetof/sizeof for bindgen 0.69.5 opaque lwIP structs.</text>
+</svg>

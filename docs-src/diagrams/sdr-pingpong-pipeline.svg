@@ -1,0 +1,49 @@
+<svg viewBox="0 0 720 246" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <defs>
+    <marker id="pa" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M1.5 1 L7 4 L1.5 7"/>
+    </marker>
+    <marker id="pa-acc" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M1.5 1 L7 4 L1.5 7" stroke="var(--jp-accent)"/>
+    </marker>
+    <marker id="pa-ok" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M1.5 1 L7 4 L1.5 7" stroke="var(--jp-ok)"/>
+    </marker>
+  </defs>
+
+  <rect x="16" y="18" width="206" height="66"/>
+  <text x="28" y="42" font-size="14" font-weight="700" fill="currentColor" stroke="none">DUMP_CONFIG_IQ</text>
+  <text x="28" y="64" font-size="13" fill="var(--jp-text-muted)" stroke="none">I - jQ, 16 MS/s</text>
+
+  <path d="M222 51 H252" stroke="var(--jp-accent)" marker-end="url(#pa-acc)"/>
+
+  <rect x="256" y="18" width="206" height="66" stroke="var(--jp-accent)"/>
+  <text x="268" y="42" font-size="14" font-weight="700" fill="var(--jp-accent)" stroke="none">Bank 2 &lt;-&gt; Bank 1</text>
+  <text x="268" y="64" font-size="13" fill="var(--jp-text-muted)" stroke="none">12,288 words (768 us)</text>
+
+  <path d="M462 51 H492" marker-end="url(#pa)"/>
+
+  <rect x="496" y="18" width="208" height="66"/>
+  <text x="508" y="42" font-size="14" font-weight="700" fill="currentColor" stroke="none">IRAM SWAR Boxcar8</text>
+  <text x="508" y="64" font-size="13" fill="var(--jp-text-muted)" stroke="none">negate Q, /8, 2 MS/s</text>
+
+  <path d="M600 84 V108 H119 V128" marker-end="url(#pa)"/>
+
+  <rect x="16" y="132" width="206" height="66" stroke="var(--jp-info)"/>
+  <text x="28" y="156" font-size="14" font-weight="700" fill="var(--jp-info)" stroke="none">Octal PSRAM buf_2m</text>
+  <text x="28" y="178" font-size="13" fill="var(--jp-text-muted)" stroke="none">2.0 MS/s, I + jQ</text>
+
+  <path d="M222 165 H252" marker-end="url(#pa)"/>
+
+  <rect x="256" y="132" width="206" height="66"/>
+  <text x="268" y="156" font-size="14" font-weight="700" fill="currentColor" stroke="none">Catmull-Rom 24:25</text>
+  <text x="268" y="178" font-size="13" fill="var(--jp-text-muted)" stroke="none">cubic -&gt; 1.92 MS/s</text>
+
+  <path d="M462 165 H492" stroke="var(--jp-ok)" marker-end="url(#pa-ok)"/>
+
+  <rect x="496" y="132" width="208" height="66" stroke="var(--jp-ok)"/>
+  <text x="508" y="156" font-size="14" font-weight="700" fill="var(--jp-ok)" stroke="none">openmac-lte &amp; CTDO</text>
+  <text x="508" y="178" font-size="13" fill="var(--jp-text-muted)" stroke="none">PBCH/MIB, cell lock</text>
+
+  <text x="16" y="226" font-size="13" fill="var(--jp-text-muted)" stroke="none">Disjoint 0xa5c33c5a sentinels verify every bank seam modulo 16,384 words.</text>
+</svg>

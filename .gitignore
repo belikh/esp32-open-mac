@@ -1,5 +1,6 @@
 build/
 build_*/
+dist/
 *.bin
 *.elf
 *.map

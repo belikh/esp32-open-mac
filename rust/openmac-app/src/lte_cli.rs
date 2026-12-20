@@ -1758,10 +1758,7 @@ pub mod device {
         }
 
         if mib.num_ant_ports >= 4 {
-            printf(
-                c"lte sib: note - 4-port SFBC-FSTD PDCCH/PDSCH not yet implemented; trying 2-port fallback\n"
-                    .as_ptr(),
-            );
+            printf(c"lte sib: using 4-port SFBC-FSTD PCFICH/PDCCH/PDSCH decode\n".as_ptr());
         }
 
         if mib.dl_bw_prb == 6 {

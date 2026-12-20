@@ -2,33 +2,71 @@
 
 # Architecture
 
-## Layer split
+`esp32-open-mac` runs the Wi-Fi MAC, PHY, BLE 5.0 controller, coexistence logic, CSI streamer, SDR engine, LTE stack, and application CLI in pure Rust. The repository has zero `.c` source files under `main/` or `components/`, and builds link zero proprietary wireless archives.
 
-`esp32-open-mac` keeps hardware-specific register access and ESP-IDF integration in C while placing the entire IEEE 802.11 MAC state machine in Rust (`components/80211_mac_rust/rust_crate/`).
+## Rust workspace and zero-C tree
 
-| Layer | Location | Responsibilities |
+`Cargo.toml` declares 19 workspace members: 18 crates under `rust/` plus the IEEE 802.11 MAC crate at `components/80211_mac_rust/rust_crate`. Every firmware crate builds with `#![cfg_attr(..., no_std)]` on Xtensa targets and keeps `std`-based host unit tests on Linux.
+
+The `main/`, `components/esp_phy/`, and `components/esp_wifi/` directories hold public headers, Kconfig definitions, and CMake shims. Running `find main components -name '*.c'` returns no files. All hardware register access, DMA ring management, RFPLL tuning, and application tasks live in Rust.
+
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="../diagrams/system-architecture-dark.svg"><img alt="Layer split of the pure-Rust esp32-open-mac firmware from application crates to mask ROM and SRAM banks" src="../diagrams/system-architecture-light.svg"></picture></p>
+
+`openmac-firmware` acts as the `staticlib` root linked by ESP-IDF. It re-exports the core radio, driver, and shim crates, and optionally links `openmac-app` under the `app` feature. Six extra zero-dependency crates cover ExpressLRS, proprietary 2.4 GHz RC, Nordic ESB and ANT+, DECT, 3GPP NTN, and DVB-T.
+
+## Zero-blob verification
+
+Every target configuration sets `CONFIG_APP_NO_BLOBS=y`, `CONFIG_BT_ENABLED=n`, and `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=n`. No `.a` or `.bin` files sit under `components/`.
+
+The linker map for both ESP32-S3 and legacy ESP32 excludes `libphy.a`, `librtc.a`, `libpp.a`, `libnet80211.a`, `libcore.a`, `libcoexist.a`, `libmesh.a`, `libsmartconfig.a`, `libespnow.a`, `libbtbb.a`, and `libbtdm_app.a`. Only fixed silicon mask ROM entry points remain, paired with clean-room Rust RAM overrides. See [Zero-blob PHY and radio shims](zero-blob-phy.md) for the full replacement mapping.
+
+## ESP32-S3 memory map
+
+On ESP32-S3 with 8 MB Octal [PSRAM](../reference/glossary.md#term-psram), `openmac-sdr` reserves Bank 1 and Bank 2 via the `.reserved_memory_address` linker section. Enabling `reserve-two-banks` claims `0x3fcc0000..0x3fce0000` (128 KiB) for gapless ping-pong capture. The default single-bank feature claims Bank 2 (`0x3fcd0000..0x3fce0000`), and `reserve-all-banks` claims Banks 0 through 2 (`0x3fcb0000..0x3fce0000`). Bank 3 overlaps ROM data and is never used.
+
+`openmac-sdr/src/regs.rs` checks `_data_end`, `_bss_end`, and `_iram_end` (mapped through `DIRAM_I_TO_D_OFFSET`) against each bank base before arming the dump engine. Any overlap returns `SdrError::BankUnavailable`.
+
+| Region | Location | Contents |
 | --- | --- | --- |
-| Rust 802.11 MAC | `components/80211_mac_rust/rust_crate/src/` | Frame codecs, SAE/AMPE/RSNA crypto, rate control, A-MPDU/BA, 802.11s mesh, STA, AP, and `rust_mac_task()`. |
-| C–Rust and MbedTLS FFI | `components/80211_mac_rust/` | DMA buffer pools, command/event queues, `bindgen` ABI checks, and FreeRTOS-free MbedTLS wrappers. |
-| Hardware MAC HAL | `main/hardware.c`, `main/hwinit.c`, `main/coex*.c`, `main/csi.c`, `main/aquila_stream.c`, `main/ota_server.c` | TX/RX DMA rings, interrupts, HT40 channel programming, HW CCMP-128 slots, PTI coex, inline CSI extraction, `AQCI` v1.1 streaming, and HTTP A/B OTA. |
-| Open PHY | `components/esp_phy/src/{esp32,esp32s3}/` | Open I2C, RFPLL tuning, calibration, ESP32-S3 RX AGC gain lock (`phy_s3_rx_gain.c`), and mask ROM symbol patching. |
-| Clean-room Wi-Fi API | `components/esp_wifi/` | Standard `esp_wifi_*`, `esp_netif`, and `WIFI_EVENT` APIs for standalone apps and ESPHome. |
+| App slot (`ota_0` / `ota_1`) | Flash `0x20000`, `0x210000` | `0x1f0000` bytes each; current S3 image uses `0x109540` bytes. |
+| Dump Banks 1 and 2 | Internal SRAM `0x3fcc0000..0x3fce0000` | Reserved 128 KiB for 16 MS/s ping-pong capture (Bank 0 at `0x3fcb0000` optional). |
+| Hot ISRs and decimation | `.iram1.openmac` | `rwble_isr`, Wi-Fi ISR queue helpers, `Boxcar8Decimator`, RF freq-mem routines. |
+| Internal DRAM heap | Internal SRAM | Task stacks, Wi-Fi TX/RX DMA rings, BLE Exchange Memory, `LteNetifDriver`. |
+| Octal [PSRAM](../reference/glossary.md#term-psram) | External 8 MB (`MALLOC_CAP_SPIRAM`) | `MacRuntime`, SDR capture buffers, `LteNetifSink` (12,000 B rings), TX scratch (1,500 B). |
 
-## Rust crate modules
+`rust_mac_task()` in `components/80211_mac_rust/rust_crate/src/lib.rs` allocates `MacRuntime` in Octal PSRAM on ESP32-S3, freeing roughly 112 KiB of internal DRAM. If PSRAM is absent, it falls back to internal DRAM. On legacy ESP32, `STATIC_MAC_RUNTIME` stays in `.dram0.bss`.
 
-The crate compiles `#![cfg_attr(not(test), no_std)]` with zero heap `alloc` on Xtensa targets (`-Zbuild-std=core`) and runs full `cargo test` simulations on Linux hosts via the `MacBackendIo` trait in `types.rs`:
+With `MacRuntime` moved to PSRAM and `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=n`, task stacks remain in internal DRAM for cache safety. On the ESP32-S3 bench build, `README.rst` records `59975` bytes of free internal DRAM (`31744` bytes largest block) with all three dump banks clear (`safe=[b0:1 b1:1 b2:1]`).
 
-- `frame.rs`, `crypto.rs`, `rsna.rs`: 802.11/802.11s/HT/CSA/BA/PXU codecs, key zeroisation on drop, constant-time comparisons, SAE Group 19, AMPE AES-SIV, CCMP-128, BIP-CMAC-128, and WPA2/WPA3 4-way handshake.
-- `rate.rs`, `ampdu.rs`: dynamic MCS0 to MCS7 (LGI/SGI, HT20/HT40) and legacy rate controller, ADDBA/DELBA/BAR/BA state machine, TX A-MPDU batching, and RX BA reordering scoreboard.
-- `mesh_peering.rs`, `mesh_hwmp.rs`, `mesh_fwd.rs`, `mesh_node.rs`: SAE/AMPE peering, HWMP reactive and RANN proactive routing, PERR recovery, PXU/PXUC proxy updates, and channel switching.
-- `sta.rs`, `ap.rs`, `lib.rs`: STA, SoftAP, AP+STA concurrency, and the top-level `rust_mac_task()` loop.
+`sdkconfig.defaults.esp32s3` sets `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=128`, `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768`, and `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`. Small allocations stay fast in internal DRAM while large protocol buffers go to PSRAM.
 
-## Zero-blob compliance
+## Task and ISR model
 
-Every build sets `CONFIG_APP_NO_BLOBS=y`, `CONFIG_BT_ENABLED=n`, and `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=n`. No `.a` or `.bin` files reside under `components/`, and linker maps are checked in CI for both `esp32s3` and `esp32`. See `license/BLOB_AUDIT.md` for the full archive inventory.
+Time-critical radio tasks run pinned to Core 0 at priorities 22 and 23. Interactive CLI and heavy DSP jobs run on Core 1 at priority 4 so Xtensa `ccount` cycle reads stay on one core. `CONFIG_FREERTOS_HZ=1000` gives a 1 ms tick for the 2 ms A-MPDU aggregation flush deadline.
+
+| Task | Stack (B) | Priority | Core | Source |
+| --- | --- | --- | --- | --- |
+| `wifi_hardware` | `6144` | `23` | `0` | `rust/openmac-app/src/main_app.rs` |
+| `openmac_ble` | `3584` | `23` | `0` | `rust/openmac-ble/src/adv.rs` |
+| `rs_wifi` | `24576` (S3) / `16384` (ESP32) | `22` | `0` | `rust/openmac-hal/src/hardware.rs` |
+| `openmac_cli` | `5120` | `4` | `1` (S3) / any | `rust/openmac-app/src/main_app.rs` |
+| `openmac_ota` | `5120` | `4` | any | `rust/openmac-app/src/ota_server.rs` |
+| `aquila_csi` | `4096` | `4` | any | `rust/openmac-csi/src/stream.rs` |
+| `openmac_iperf` | `4096` | `4` | any | `rust/openmac-app/src/main_app.rs` |
+| `lte_loop` | `12288` | `4` | `1` (S3) / any | `rust/openmac-app/src/lte_cli.rs` |
+| `lte_mib` | `18432` | `4` | `1` | `rust/openmac-app/src/lte_cli.rs` |
+| `lte_sib` | `20480` | `4` | `1` | `rust/openmac-app/src/lte_cli.rs` |
+| `radio_scan` | `16384` | `4` | `1` (S3) / any | `rust/openmac-app/src/radio_cli.rs` |
+
+Two hardware interrupt paths sit in IRAM. `openmac-hal` routes `ETS_WIFI_MAC_INTR_SOURCE` (and `ETS_WIFI_PWR_INTR_SOURCE` on ESP32-S3) to `ETS_WMAC_INUM` on Core 0 and signals `wifi_hardware` via IRAM queue and semaphore helpers.
+
+`openmac-ble` registers `rwble_isr` with `ESP_INTR_FLAG_IRAM` on `ETS_RWBLE_INTR_SOURCE`. On `INT_RX`, `INT_ENDEVT`, or `INT_SKIPEVT`, the ISR wakes `openmac_ble` using `vTaskGenericNotifyGiveFromISR` and yields via `_frxt_setup_switch`.
+
+ESP32-S3 behaviour is verified on hardware. Legacy ESP32 is verified by blob-free builds, linker-map checks, and host tests because no ESP32 board sits on the test bench.
 
 **See also**
 
-- [Build and flash](../start/install.md)
-- [CSI sensing and Aquila streaming](../guides/csi-sensing.md)
-- [Host tests and CI](../develop/build-and-test.md)
+- [Zero-blob PHY and radio shims](zero-blob-phy.md)
+- [LTE and SDR design](lte-and-sdr-design.md)
+- [Crate reference](../reference/crates.md)
+- [Build and test](../develop/build-and-test.md)

@@ -6,18 +6,17 @@
 //! real EPS bearer attaches.
 //!
 //! Packet buffering uses fixed-capacity zero-heap FIFO rings
-//! ([`LTE_NETIF_RING_CAP`] `×` [`LTE_NETIF_MTU_MAX`] `= 6 KiB` each for DL and
-//! UL). On ESP32-S3, the sink is allocated once in Octal PSRAM so internal DRAM
-//! stays untouched.
+//! ([`LTE_NETIF_RING_CAP`] `×` [`LTE_NETIF_MTU_MAX`] `= 6,000 B` each,
+//! `12,000 B` total for DL and UL). On ESP32-S3, the sink is allocated once in
+//! Octal PSRAM so internal DRAM stays untouched.
 //!
 //! Netstack note: `CONFIG_LWIP_PPP_SUPPORT` is disabled in this project's
 //! `sdkconfig`, so `ESP_NETIF_NETSTACK_DEFAULT_PPP` / `ESP_NETIF_FLAG_IS_PPP`
-//! returns `ESP_ERR_NOT_SUPPORTED` in `esp_netif_lwip.c`. The device handle
-//! therefore stays honestly on `flags = 0` with
-//! `_g_esp_netif_netstack_default_wifi_sta` (`NETIF_FLAG_ETHERNET |
-//! NETIF_FLAG_ETHARP` in `wlanif.c`); raw L3 IPv4 packets are validated and
-//! queued in `dl_ring` rather than being mis-framed into `ethernet_input`, and
-//! `lte_driver_transmit` validates IPv4 before queueing uplink packets.
+//! returns `ESP_ERR_NOT_SUPPORTED` in `esp_netif_lwip.c`. Instead of using the
+//! Wi-Fi Ethernet netstack, `lte0` registers a custom raw L3 IPv4 lwIP vanilla
+//! netstack (`StaticLteNetstackConfig` with `lte_lwip_init`, `lte_lwip_input`,
+//! and `lte_lwip_output`) with `flags = 0` so lwIP dispatches straight to
+//! `ip_input` with no PPP or Ethernet/ARP framing.
 
 use openmac_lte::stack::traits::{BearerInfo, IpSink};
 use openmac_lte::{LteError, LteResult};
@@ -26,7 +25,7 @@ use openmac_lte::{LteError, LteResult};
 pub const LTE_NETIF_MTU_MAX: usize = 1500;
 /// Minimum valid IPv4 header length in bytes (no options).
 pub const IPV4_MIN_HEADER_LEN: usize = 20;
-/// Fixed slot count per direction (`4 × 1500 B = 6 KiB` RX, `6 KiB` TX).
+/// Fixed slot count per direction (`4 × 1500 B = 6,000 B` RX, `6,000 B` TX; `12,000 B` total).
 pub const LTE_NETIF_RING_CAP: usize = 4;
 
 #[derive(Clone, Copy)]
