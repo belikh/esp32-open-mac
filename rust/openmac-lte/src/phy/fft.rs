@@ -1,0 +1,382 @@
+//! Radix-2 complex FFT/IFFT and LTE cyclic-prefix OFDM modulator/demodulator.
+//!
+//! Designed for `no_std` Xtensa ESP32-S3 builds:
+//! - In-place power-of-two radix-2 DIT FFT (`128`, `256`, `512`, `1024`, `2048`, ...).
+//! - Standard 3GPP TS 36.211 normal and extended CP lengths for `1.92 MS/s` (`N_FFT = 128`)
+//!   through `30.72 MS/s` (`N_FFT = 2048`).
+//! - LTE frequency mapping skips the DC subcarrier (`bin 0`).
+
+use crate::phy::math::{sin_cos_f32, Complex32, TAU};
+use crate::{Iq16, LteError, LteResult};
+
+/// Number of subcarriers per physical resource block (3GPP TS 36.211 §6.2.3).
+pub const N_SC_RB: usize = 12;
+
+/// Cyclic prefix configuration (3GPP TS 36.211 §6.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CyclicPrefix {
+    Normal,
+    Extended,
+}
+
+impl CyclicPrefix {
+    #[inline]
+    pub const fn symbols_per_slot(self) -> usize {
+        match self {
+            Self::Normal => 7,
+            Self::Extended => 6,
+        }
+    }
+
+    #[inline]
+    pub const fn symbols_per_subframe(self) -> usize {
+        self.symbols_per_slot() * 2
+    }
+
+    /// Cyclic prefix length in samples for symbol index `sym_in_slot` at FFT size `n_fft`.
+    ///
+    /// Exact TS 36.211 Table 6.12-1 scaling (`160/144` for normal CP, `512` for extended CP
+    /// at `n_fft = 2048`).
+    pub const fn cp_len(self, n_fft: usize, sym_in_slot: usize) -> usize {
+        match self {
+            Self::Normal => {
+                if sym_in_slot == 0 {
+                    (160 * n_fft) / 2048
+                } else {
+                    (144 * n_fft) / 2048
+                }
+            }
+            Self::Extended => (512 * n_fft) / 2048,
+        }
+    }
+
+    /// Sample offset of `sym_in_slot` (`0..symbols_per_slot`) relative to the slot start.
+    pub const fn symbol_offset_in_slot(self, n_fft: usize, sym_in_slot: usize) -> usize {
+        let mut off = 0usize;
+        let mut s = 0usize;
+        while s < sym_in_slot {
+            off += self.cp_len(n_fft, s) + n_fft;
+            s += 1;
+        }
+        off
+    }
+
+    /// Total number of samples in one `0.5 ms` slot (`960` at `1.92 MS/s`).
+    pub const fn slot_samples(self, n_fft: usize) -> usize {
+        self.symbol_offset_in_slot(n_fft, self.symbols_per_slot())
+    }
+
+    /// Total number of samples in one `1.0 ms` subframe (`1920` at `1.92 MS/s`).
+    pub const fn subframe_samples(self, n_fft: usize) -> usize {
+        self.slot_samples(n_fft) * 2
+    }
+
+    /// Parameter `N_CP` used in CRS initialisation (TS 36.211 §6.10.1.1).
+    #[inline]
+    pub const fn n_cp(self) -> u32 {
+        match self {
+            Self::Normal => 1,
+            Self::Extended => 0,
+        }
+    }
+}
+
+/// Validates power-of-two FFT length (`2..=4096`).
+#[inline]
+const fn is_valid_fft_len(n: usize) -> bool {
+    n >= 2 && n <= 4096 && (n & (n - 1)) == 0
+}
+
+/// In-place iterative radix-2 DIT forward FFT (`inverse = false`) or inverse FFT (`inverse = true`).
+///
+/// The inverse FFT multiplies output bins by `1 / N`.
+pub fn fft_radix2_inplace(buf: &mut [Complex32], inverse: bool) -> LteResult<()> {
+    let n = buf.len();
+    if !is_valid_fft_len(n) {
+        return Err(LteError::InvalidArg);
+    }
+
+    // Bit-reversal permutation.
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+
+    // Cooley-Tukey butterflies.
+    let sign = if inverse { 1.0f32 } else { -1.0f32 };
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle_step = sign * TAU / (len as f32);
+        let (s_step, c_step) = sin_cos_f32(angle_step);
+        let w_len = Complex32::new(c_step, s_step);
+
+        let mut base = 0usize;
+        while base < n {
+            let mut w = Complex32::ONE;
+            for k in 0..half {
+                let u = buf[base + k];
+                let v = buf[base + k + half] * w;
+                buf[base + k] = u + v;
+                buf[base + k + half] = u - v;
+                w = w * w_len;
+            }
+            base += len;
+        }
+        len <<= 1;
+    }
+
+    if inverse {
+        let inv_n = 1.0 / (n as f32);
+        for x in buf.iter_mut() {
+            *x = x.scale(inv_n);
+        }
+    }
+
+    Ok(())
+}
+
+/// Convenience in-place forward FFT for arbitrary power-of-two sizes (`128..=2048+`).
+#[inline]
+pub fn fft_inplace(buf: &mut [Complex32]) -> LteResult<()> {
+    fft_radix2_inplace(buf, false)
+}
+
+/// Convenience in-place inverse FFT (normalised by `1 / N`).
+#[inline]
+pub fn ifft_inplace(buf: &mut [Complex32]) -> LteResult<()> {
+    fft_radix2_inplace(buf, true)
+}
+
+/// Convenience `128`-point forward FFT in place (`1024 B` stack).
+#[inline]
+pub fn fft_128(buf: &mut [Complex32; 128]) {
+    let _ = fft_radix2_inplace(buf, false);
+}
+
+/// Convenience `128`-point inverse FFT in place (`1024 B` stack).
+#[inline]
+pub fn ifft_128(buf: &mut [Complex32; 128]) {
+    let _ = fft_radix2_inplace(buf, true);
+}
+
+/// Maps LTE active subcarrier index `k` (`0..n_rb_dl * 12`, excluding DC) to FFT bin `0..n_fft`.
+///
+/// Negative subcarriers wrap to `n_fft - half_sc .. n_fft` and positive subcarriers occupy
+/// `1 ..= half_sc`.
+#[inline]
+pub const fn active_sc_to_fft_bin(k: usize, n_rb_dl: usize, n_fft: usize) -> usize {
+    let half_sc = (n_rb_dl * N_SC_RB) / 2;
+    if k < half_sc {
+        n_fft - half_sc + k
+    } else {
+        k - half_sc + 1
+    }
+}
+
+/// Recommended power-of-two FFT size for a given `n_rb_dl` (`6 -> 128`, `15 -> 256`, ..., `100 -> 2048`).
+pub const fn fft_len_for_prb(n_rb_dl: usize) -> Option<usize> {
+    match n_rb_dl {
+        6 => Some(128),
+        15 => Some(256),
+        25 => Some(512),
+        50 => Some(1024),
+        75 | 100 => Some(2048),
+        _ => None,
+    }
+}
+
+/// Demodulates one cyclic-prefix OFDM symbol starting at `sym_samples[0]` (CP included)
+/// and writes the active `n_rb_dl * 12` subcarriers (DC omitted) into `out_sc`.
+///
+/// `fft_work` must have length `n_fft` (power of two). Output is scaled by `1 / sqrt(n_fft)`
+/// so unit-amplitude subcarriers keep unit variance through FFT/IFFT roundtrips.
+pub fn ofdm_demod_symbol(
+    sym_samples: &[Complex32],
+    cp_len: usize,
+    n_rb_dl: usize,
+    fft_work: &mut [Complex32],
+    out_sc: &mut [Complex32],
+) -> LteResult<()> {
+    let n_fft = fft_work.len();
+    let n_sc = n_rb_dl * N_SC_RB;
+    if !is_valid_fft_len(n_fft) || n_sc >= n_fft {
+        return Err(LteError::InvalidArg);
+    }
+    if sym_samples.len() < cp_len + n_fft {
+        return Err(LteError::BufferTooShort);
+    }
+    if out_sc.len() < n_sc {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    fft_work.copy_from_slice(&sym_samples[cp_len..cp_len + n_fft]);
+    fft_inplace(fft_work)?;
+
+    let scale = 1.0 / crate::phy::math::sqrt_f32(n_fft as f32);
+    for (k, dst) in out_sc[..n_sc].iter_mut().enumerate() {
+        let bin = active_sc_to_fft_bin(k, n_rb_dl, n_fft);
+        *dst = fft_work[bin].scale(scale);
+    }
+    Ok(())
+}
+
+/// Demodulates one OFDM symbol directly from `Iq16` samples, applying CFO derotation
+/// `exp(-j * 2 * pi * cfo_hz * (global_start + i) / sample_rate_hz)`.
+#[allow(clippy::too_many_arguments)]
+pub fn ofdm_demod_symbol_iq16(
+    samples: &[Iq16],
+    sym_start: usize,
+    cp_len: usize,
+    n_rb_dl: usize,
+    cfo_hz: f32,
+    sample_rate_hz: f32,
+    fft_work: &mut [Complex32],
+    out_sc: &mut [Complex32],
+) -> LteResult<()> {
+    let n_fft = fft_work.len();
+    let n_sc = n_rb_dl * N_SC_RB;
+    if !is_valid_fft_len(n_fft) || n_sc >= n_fft {
+        return Err(LteError::InvalidArg);
+    }
+    let data_start = sym_start + cp_len;
+    if samples.len() < data_start + n_fft {
+        return Err(LteError::BufferTooShort);
+    }
+    if out_sc.len() < n_sc {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    crate::phy::math::apply_cfo_correction_slice(
+        &samples[data_start..data_start + n_fft],
+        data_start,
+        sample_rate_hz,
+        cfo_hz,
+        fft_work,
+    );
+    fft_inplace(fft_work)?;
+
+    let scale = 1.0 / crate::phy::math::sqrt_f32(n_fft as f32);
+    for (k, dst) in out_sc[..n_sc].iter_mut().enumerate() {
+        let bin = active_sc_to_fft_bin(k, n_rb_dl, n_fft);
+        *dst = fft_work[bin].scale(scale);
+    }
+    Ok(())
+}
+
+/// Modulates active subcarriers `in_sc[0..n_rb_dl * 12]` into one CP-prepended OFDM symbol.
+///
+/// Output is scaled by `sqrt(n_fft)` to match [`ofdm_demod_symbol`]'s `1 / sqrt(n_fft)`.
+pub fn ofdm_mod_symbol(
+    in_sc: &[Complex32],
+    cp_len: usize,
+    n_rb_dl: usize,
+    fft_work: &mut [Complex32],
+    out_samples: &mut [Complex32],
+) -> LteResult<()> {
+    let n_fft = fft_work.len();
+    let n_sc = n_rb_dl * N_SC_RB;
+    if !is_valid_fft_len(n_fft) || n_sc >= n_fft {
+        return Err(LteError::InvalidArg);
+    }
+    if in_sc.len() < n_sc {
+        return Err(LteError::BufferTooShort);
+    }
+    if out_samples.len() < cp_len + n_fft {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    for x in fft_work.iter_mut() {
+        *x = Complex32::ZERO;
+    }
+    for (k, &val) in in_sc[..n_sc].iter().enumerate() {
+        let bin = active_sc_to_fft_bin(k, n_rb_dl, n_fft);
+        fft_work[bin] = val;
+    }
+    ifft_inplace(fft_work)?;
+
+    let scale = crate::phy::math::sqrt_f32(n_fft as f32);
+    let tail_start = n_fft - cp_len;
+    for i in 0..cp_len {
+        out_samples[i] = fft_work[tail_start + i].scale(scale);
+    }
+    for i in 0..n_fft {
+        out_samples[cp_len + i] = fft_work[i].scale(scale);
+    }
+    Ok(())
+}
+
+/// Demodulates an entire slot (`7` normal / `6` extended symbols) into row-major `out_grid`
+/// of shape `[symbols_per_slot][n_rb_dl * 12]`.
+pub fn ofdm_demod_slot(
+    slot_samples: &[Complex32],
+    cp: CyclicPrefix,
+    n_rb_dl: usize,
+    fft_work: &mut [Complex32],
+    out_grid: &mut [Complex32],
+) -> LteResult<()> {
+    let n_fft = fft_work.len();
+    let n_sc = n_rb_dl * N_SC_RB;
+    let n_sym = cp.symbols_per_slot();
+    if slot_samples.len() < cp.slot_samples(n_fft) {
+        return Err(LteError::BufferTooShort);
+    }
+    if out_grid.len() < n_sym * n_sc {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    let mut off = 0usize;
+    for sym in 0..n_sym {
+        let cp_len = cp.cp_len(n_fft, sym);
+        ofdm_demod_symbol(
+            &slot_samples[off..],
+            cp_len,
+            n_rb_dl,
+            fft_work,
+            &mut out_grid[sym * n_sc..(sym + 1) * n_sc],
+        )?;
+        off += cp_len + n_fft;
+    }
+    Ok(())
+}
+
+/// Modulates an entire slot (`[symbols_per_slot][n_rb_dl * 12]`) into CP-prepended time samples.
+pub fn ofdm_mod_slot(
+    in_grid: &[Complex32],
+    cp: CyclicPrefix,
+    n_rb_dl: usize,
+    fft_work: &mut [Complex32],
+    out_samples: &mut [Complex32],
+) -> LteResult<()> {
+    let n_fft = fft_work.len();
+    let n_sc = n_rb_dl * N_SC_RB;
+    let n_sym = cp.symbols_per_slot();
+    if in_grid.len() < n_sym * n_sc {
+        return Err(LteError::BufferTooShort);
+    }
+    if out_samples.len() < cp.slot_samples(n_fft) {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    let mut off = 0usize;
+    for sym in 0..n_sym {
+        let cp_len = cp.cp_len(n_fft, sym);
+        ofdm_mod_symbol(
+            &in_grid[sym * n_sc..(sym + 1) * n_sc],
+            cp_len,
+            n_rb_dl,
+            fft_work,
+            &mut out_samples[off..],
+        )?;
+        off += cp_len + n_fft;
+    }
+    Ok(())
+}

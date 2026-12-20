@@ -123,6 +123,7 @@ pub(crate) mod util {
     }
 }
 
+pub mod lte_cli;
 pub mod mac;
 pub mod main_app;
 pub mod ota_server;

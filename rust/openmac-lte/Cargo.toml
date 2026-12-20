@@ -1,0 +1,12 @@
+[package]
+name = "openmac-lte"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+# Off by default: reserves uplink cellular framing hooks for host loopback/lab testing only.
+# Hardware RF emission remains gated separately by `openmac-sdr/tx-lab` and `TxPermit`.
+tx-lab = []
+
+[dependencies]

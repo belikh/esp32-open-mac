@@ -649,6 +649,7 @@ pub mod device {
   sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0\n\
   sdr cap [n] [0|1|6] | spec [n] [0|1|6] | lte <mhz> | ctdo [apply] | vco\n\
   sdr probe regs | lanes | ctrl | coex | deep\n\
+  lte status | sim status|load <kv>|clear | mib <mhz> [ms] | loopback\n\
   reboot\n"
                 .as_ptr(),
         );
@@ -1320,6 +1321,8 @@ pub mod device {
             cli_handle_ble(argc, &argv);
         } else if strcmp(argv[0], c"sdr".as_ptr()) == 0 {
             cli_handle_sdr(argc, &argv);
+        } else if strcmp(argv[0], c"lte".as_ptr()) == 0 {
+            crate::lte_cli::device::cli_handle_lte(argc, &argv);
         } else if strcmp(argv[0], c"reboot".as_ptr()) == 0 {
             printf(c"rebooting...\n".as_ptr());
             bindings::vTaskDelay(pd_ms_to_ticks(100));

@@ -70,6 +70,12 @@ mod device {
     use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
     use core::slice;
 
+    #[cfg(any(feature = "reserve-two-banks", feature = "reserve-all-banks"))]
+    use crate::capture::{
+        Boxcar8Decimator, PingPongStatus, PingPongTracker, PINGPONG_1P92M_SAMPLES_PER_MS,
+        PINGPONG_MAX_MS, PINGPONG_MAX_PAIRS, PINGPONG_RAW_SAMPLES_PER_MS,
+        PINGPONG_START_BACKSCAN,
+    };
     use crate::classifier::{detect_burst_edge, edge_time_ps};
     use crate::ctdo::{CtdoLockState, CtdoState};
     use crate::dsp::{
@@ -85,6 +91,8 @@ mod device {
     };
     use crate::lte_tables::LteDuplex;
     use crate::probe::empirical_ksps;
+    #[cfg(any(feature = "reserve-two-banks", feature = "reserve-all-banks"))]
+    use crate::regs::{DUMP_BANK_WORDS, DUMP_RING_MASK, RING_SENTINEL};
     use crate::regs::{
         apply_bank_owner, bank_base, bank_usage_bit, check_bank_safe_live, live_sram_bounds,
         read_ccount, DumpConfig, DumpCtrl, AGC_FORCE_REG, AGC_LIVE_REG, BBTOP_BLOCK, BBTOP_HOST,
@@ -1319,7 +1327,336 @@ mod device {
             }
         }
     }
+
+    #[cfg(any(feature = "reserve-two-banks", feature = "reserve-all-banks"))]
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
+    #[inline(never)]
+    unsafe fn fill_words_unrolled(mut ptr: *mut u32, mut count: usize, val: u32) {
+        while count >= 8 {
+            *ptr.add(0) = val;
+            *ptr.add(1) = val;
+            *ptr.add(2) = val;
+            *ptr.add(3) = val;
+            *ptr.add(4) = val;
+            *ptr.add(5) = val;
+            *ptr.add(6) = val;
+            *ptr.add(7) = val;
+            ptr = ptr.add(8);
+            count -= 8;
+        }
+        while count != 0 {
+            *ptr = val;
+            ptr = ptr.add(1);
+            count -= 1;
+        }
+    }
+
+    #[cfg(any(feature = "reserve-two-banks", feature = "reserve-all-banks"))]
+    #[inline]
+    unsafe fn fill_pingpong_sentinel(bank_idx: usize, at: u32, count: usize) {
+        let base = bank_base(bank_idx).unwrap() as *mut u32;
+        let start = (at & DUMP_RING_MASK) as usize;
+        let first = count.min(DUMP_BANK_WORDS - start);
+        fill_words_unrolled(base.add(start), first, RING_SENTINEL);
+        let rem = count - first;
+        if rem != 0 {
+            fill_words_unrolled(base, rem, RING_SENTINEL);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        core::arch::asm!("memw", options(nostack, preserves_flags));
+    }
+
+    /// Capture contiguous `1.92 MS/s` baseband I/Q frames using 2-bank ping-pong
+    /// (`Bank 2` `0x3fcd_0000` <-> `Bank 1` `0x3fcc_0000`) with zero-multiply online
+    /// `÷8` boxcar drainage into PSRAM (`2.0 MS/s`) followed by exact integer `24:25`
+    /// Catmull-Rom resampling into `out_iq` (recommended to reside in Octal PSRAM).
+    ///
+    /// Samples are written as `[i, q]` pairs in standard `I + jQ` orientation
+    /// (signed 10-bit range `-512..=511`, matching `openmac-lte::Iq16`) with `Q`
+    /// already negated to compensate `DUMP_CONFIG_IQ` spectral inversion.
+    ///
+    /// Returns the number of `1.92 MS/s` samples written (`>= 0`) on success, or:
+    /// - `-1`: invalid argument (`out_iq` null, `max_samples == 0`, or `target_ms` not in `1..=40`)
+    /// - `-2`: unavailable (banks 1/2 overlap static SRAM or build lacks `reserve-two-banks`)
+    /// - `-3`: PSRAM allocation failed
+    /// - `-4`: hardware capture timeout or wrap limit reached
+    /// - `-5`: fatal seam/integrity failure (see `*out_overruns`)
+    #[cfg(any(feature = "reserve-two-banks", feature = "reserve-all-banks"))]
+    pub unsafe extern "C" fn openmac_sdr_pingpong_capture_1p92m(
+        out_iq: *mut [i16; 2],
+        max_samples: usize,
+        target_ms: u32,
+        out_overruns: *mut u32,
+    ) -> i32 {
+        if !out_overruns.is_null() {
+            *out_overruns = 0;
+        }
+        if out_iq.is_null() || max_samples == 0 || target_ms == 0 || target_ms > PINGPONG_MAX_MS {
+            return -1;
+        }
+        if let Err(e) = check_bank_safe_live(1).and_then(|_| check_bank_safe_live(2)) {
+            printf(c"sdr pingpong err: banks 1/2 %s\n".as_ptr(), err_name(e));
+            return -2;
+        }
+
+        let target_samples = max_samples.min((target_ms as usize) * PINGPONG_1P92M_SAMPLES_PER_MS);
+        let stop_raw = ((target_ms as usize) * PINGPONG_RAW_SAMPLES_PER_MS)
+            .min((target_samples.saturating_add(32).saturating_mul(25)) / 3);
+        let cap_2m = (stop_raw + PINGPONG_MAX_PAIRS + PINGPONG_START_BACKSCAN + 64) / 8;
+        let buf_2m_ptr = alloc_psram_only(cap_2m, core::mem::size_of::<[i16; 2]>()) as *mut [i16; 2];
+        if buf_2m_ptr.is_null() {
+            printf(
+                c"sdr pingpong err: psram oom (need %lu bytes)\n".as_ptr(),
+                (cap_2m * core::mem::size_of::<[i16; 2]>()) as c_ulong,
+            );
+            return -3;
+        }
+
+        let buf_2m = slice::from_raw_parts_mut(buf_2m_ptr, cap_2m);
+        let mut tracker = PingPongTracker::new();
+        let mut boxcar = Boxcar8Decimator::new();
+        let hz = cpu_hz();
+        let max_bank_cyc = PingPongTracker::max_bank_cycles(hz);
+        let hard_wrap_cyc = PingPongTracker::hard_wrap_cycles(hz);
+        let ctrl_base = DumpCtrl::circular_iq(SdrRate::Msps16).encode() & !DUMP_CTRL_ENABLE_BIT;
+        let max_wall_us = (target_ms as i64 + 15) * 1_000;
+
+        // Yield before the contiguous capture window so IDLE1 feeds the task watchdog.
+        vTaskDelay(1);
+
+        // Pre-fill both ping-pong banks completely before arming the dump engine.
+        fill_pingpong_sentinel(2, 0, DUMP_BANK_WORDS);
+        fill_pingpong_sentinel(1, 0, DUMP_BANK_WORDS);
+
+        let saved_ctrl = read32(DUMP_CTRL_REG);
+        let saved_cfg = read32(DUMP_CONFIG_REG);
+        let saved_owner = read32(SRAM_USAGE_3_REG);
+
+        let mut fail_diag: (u64, usize, u32, u32, u32, u32, u32, i64, u8) =
+            (0, 0, 0, 0, 0, 0, 0, 0, 0);
+        let capture_res: Result<usize, i32> = (|| {
+            let mut pos_2m = 0usize;
+            let mut raw_drained = 0usize;
+            let mut last_drain_cyc = 0u32;
+            let mut last_paint_cyc = 0u32;
+            let wall_start_us = openmac_idf_sys::rtos::time_us();
+
+            // Arm circular 16 MS/s IQ mode on Bank 2 (`0x8003_4000`, TRIGGER_BIT = 0).
+            write32(DUMP_CTRL_REG, 0);
+            write32(DUMP_CONFIG_REG, DUMP_CONFIG_IQ);
+            write32(DUMP_CTRL_REG, ctrl_base);
+            write32(
+                SRAM_USAGE_3_REG,
+                apply_bank_owner(saved_owner, bank_usage_bit(tracker.active_bank()).unwrap()),
+            );
+            write32(DUMP_CTRL_REG, ctrl_base | DUMP_CTRL_ENABLE_BIT);
+            let mut active_start_cyc = read_ccount();
+            let mut active_origin = read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK;
+
+            loop {
+                loop {
+                    let wi = read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK;
+                    if PingPongTracker::should_switch(active_origin, wi).is_some() {
+                        break;
+                    }
+                    let now_cyc = read_ccount();
+                    let el = now_cyc.wrapping_sub(active_start_cyc);
+                    if PingPongTracker::check_age(now_cyc, active_start_cyc, hard_wrap_cyc)
+                        == PingPongStatus::AgeExceeded
+                    {
+                        fail_diag = (
+                            tracker.unit_seq(),
+                            tracker.active_bank(),
+                            active_origin,
+                            wi,
+                            el,
+                            last_drain_cyc,
+                            last_paint_cyc,
+                            openmac_idf_sys::rtos::time_us().saturating_sub(wall_start_us),
+                            1,
+                        );
+                        tracker.record_overrun(PingPongStatus::AgeExceeded);
+                        return Err(-4);
+                    }
+                    if openmac_idf_sys::rtos::time_us().saturating_sub(wall_start_us) > max_wall_us
+                    {
+                        fail_diag = (
+                            tracker.unit_seq(),
+                            tracker.active_bank(),
+                            active_origin,
+                            wi,
+                            el,
+                            last_drain_cyc,
+                            last_paint_cyc,
+                            openmac_idf_sys::rtos::time_us().saturating_sub(wall_start_us),
+                            2,
+                        );
+                        tracker.record_overrun(PingPongStatus::AgeExceeded);
+                        return Err(-4);
+                    }
+                }
+
+                let wi_switch = read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK;
+                let elapsed_cyc = read_ccount().wrapping_sub(active_start_cyc);
+                let finished_bank = tracker.active_bank();
+                let finished_origin = active_origin;
+                let next_bank = tracker.next_bank();
+
+                // Exclusively hand the alternate bank to the dump engine before reading `finished_bank`.
+                write32(
+                    SRAM_USAGE_3_REG,
+                    apply_bank_owner(saved_owner, bank_usage_bit(next_bank).unwrap()),
+                );
+                active_start_cyc = read_ccount();
+                active_origin = read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK;
+
+                let bank_ref = &*(bank_base(finished_bank).unwrap() as *const [u32; DUMP_BANK_WORDS]);
+                let unit = match tracker.record_switch(
+                    bank_ref,
+                    finished_origin,
+                    wi_switch,
+                    Some(elapsed_cyc),
+                    Some(max_bank_cyc),
+                ) {
+                    Ok(u) => u,
+                    Err(st) => {
+                        fail_diag = (
+                            tracker.unit_seq(),
+                            finished_bank,
+                            finished_origin,
+                            wi_switch,
+                            elapsed_cyc,
+                            last_drain_cyc,
+                            last_paint_cyc,
+                            openmac_idf_sys::rtos::time_us().saturating_sub(wall_start_us),
+                            st as u8 + 10,
+                        );
+                        return Err(-5);
+                    }
+                };
+
+                let d0 = read_ccount();
+                pos_2m += boxcar.push_bank_wrap(
+                    bank_ref,
+                    unit.first,
+                    unit.count,
+                    true,
+                    &mut buf_2m[pos_2m..],
+                );
+                last_drain_cyc = read_ccount().wrapping_sub(d0);
+                raw_drained += unit.count;
+
+                if raw_drained >= stop_raw {
+                    break;
+                }
+
+                // Repaint disjoint start/end sentinel guards for this bank's next visit (`seq + 2`).
+                let p0 = read_ccount();
+                fill_pingpong_sentinel(
+                    finished_bank,
+                    unit.next_sentinels.start_origin,
+                    unit.next_sentinels.start_len,
+                );
+                fill_pingpong_sentinel(
+                    finished_bank,
+                    unit.next_sentinels.end_origin,
+                    unit.next_sentinels.end_len,
+                );
+                last_paint_cyc = read_ccount().wrapping_sub(p0);
+            }
+
+            Ok(pos_2m)
+        })();
+
+        // Always disarm the dump engine and restore all three registers on every exit path.
+        write32(DUMP_CTRL_REG, 0);
+        write32(DUMP_CONFIG_REG, saved_cfg);
+        write32(SRAM_USAGE_3_REG, saved_owner);
+        write32(DUMP_CTRL_REG, saved_ctrl & !DUMP_CTRL_ENABLE_BIT);
+
+        // Yield after the capture window so IDLE1 feeds the task watchdog before resampling.
+        vTaskDelay(1);
+
+        if !out_overruns.is_null() {
+            *out_overruns = tracker.overruns();
+        }
+
+        let pos_2m = match capture_res {
+            Ok(n) => n,
+            Err(code) => {
+                printf(
+                    c"sdr pingpong diag: rc=%ld reason=%u seq=%lu bank=%lu orig=0x%04lx wi=0x%04lx el_cyc=%lu hard=%lu drain_cyc=%lu paint_cyc=%lu wall_us=%ld\n"
+                        .as_ptr(),
+                    code as c_int,
+                    fail_diag.8 as c_uint,
+                    fail_diag.0 as c_ulong,
+                    fail_diag.1 as c_ulong,
+                    fail_diag.2 as c_ulong,
+                    fail_diag.3 as c_ulong,
+                    fail_diag.4 as c_ulong,
+                    hard_wrap_cyc as c_ulong,
+                    fail_diag.5 as c_ulong,
+                    fail_diag.6 as c_ulong,
+                    fail_diag.7 as c_int,
+                );
+                free(buf_2m_ptr as *mut c_void);
+                return code;
+            }
+        };
+
+        let out_slice = slice::from_raw_parts_mut(out_iq, target_samples);
+        let written = crate::capture::resample_2m_to_1p92m_cubic(&buf_2m[..pos_2m], out_slice);
+        free(buf_2m_ptr as *mut c_void);
+        vTaskDelay(1);
+        written as i32
+    }
+
+    /// Honest fallback when firmware is built without `reserve-two-banks` / `reserve-all-banks`.
+    #[cfg(not(any(feature = "reserve-two-banks", feature = "reserve-all-banks")))]
+    pub unsafe extern "C" fn openmac_sdr_pingpong_capture_1p92m(
+        out_iq: *mut [i16; 2],
+        max_samples: usize,
+        target_ms: u32,
+        out_overruns: *mut u32,
+    ) -> i32 {
+        if !out_overruns.is_null() {
+            *out_overruns = 0;
+        }
+        if out_iq.is_null()
+            || max_samples == 0
+            || target_ms == 0
+            || target_ms > crate::capture::PINGPONG_MAX_MS
+        {
+            return -1;
+        }
+        printf(
+            c"sdr pingpong unavailable: rebuild openmac-sdr with feature reserve-two-banks\n"
+                .as_ptr(),
+        );
+        -2
+    }
 }
 
 #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
 pub use device::*;
+
+/// Host / non-ESP32-S3 fallback matching the Xtensa `openmac_sdr_pingpong_capture_1p92m` ABI.
+#[cfg(not(all(target_arch = "xtensa", openmac_target_esp32s3)))]
+pub unsafe extern "C" fn openmac_sdr_pingpong_capture_1p92m(
+    out_iq: *mut [i16; 2],
+    max_samples: usize,
+    target_ms: u32,
+    out_overruns: *mut u32,
+) -> i32 {
+    if !out_overruns.is_null() {
+        *out_overruns = 0;
+    }
+    if out_iq.is_null()
+        || max_samples == 0
+        || target_ms == 0
+        || target_ms > crate::capture::PINGPONG_MAX_MS
+    {
+        return -1;
+    }
+    -2
+}

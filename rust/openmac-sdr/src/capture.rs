@@ -1,8 +1,9 @@
-//! ESP32-S3 burst capture, 3-bank gapless span capture, and continuous ring state machine.
+//! ESP32-S3 burst capture, 3-bank gapless span capture, continuous 3-bank ring
+//! state machine, and 2-bank ping-pong capture with phase-continuous decimation.
 //!
-//! All planning, sentinel seam verification, and ring-tracking logic is pure `core`
-//! Rust and fully host-testable. Hardware MMIO execution is gated behind
-//! `#[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]`.
+//! All planning, sentinel seam verification, ring-tracking, and streaming
+//! decimation logic is pure `core` Rust and fully host-testable. Hardware MMIO
+//! execution is gated behind `#[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]`.
 
 use crate::regs::{
     bank_base, DumpCtrl, BURST_SENTINEL, DUMP_BANKS, DUMP_BANK_WORDS, DUMP_BURST_MAX_WORDS,
@@ -866,4 +867,871 @@ impl RingTracker {
     pub const fn last_status(&self) -> RingStatus {
         self.last_status
     }
+}
+
+// ---------------------------------------------------------------------------
+// 4. 2-bank ping-pong capture state machine & phase-continuous decimation
+// ---------------------------------------------------------------------------
+
+/// Default 2-bank ping-pong order (`Bank 2` `0x3fcd_0000` <-> `Bank 1` `0x3fcc_0000`).
+pub const PINGPONG_BANKS: [usize; 2] = [2, 1];
+
+/// Target words written per bank visit before flipping `SRAM_USAGE_3_REG`
+/// (`12_288 / 16 MS/s = 768 us`, divisible by `8` for aligned boxcar drainage).
+pub const PINGPONG_THRESHOLD: usize = 12_288;
+
+/// Guard lead words painted prior to each predicted bank handoff (`64 / 16 MS/s = 4 us`).
+pub const PINGPONG_LEAD: usize = 64;
+
+/// Maximum permitted switch lateness past `PINGPONG_THRESHOLD` (`960 / 16 MS/s = 60 us`).
+pub const PINGPONG_LATE_LIMIT: usize = 960;
+
+/// Sentinel guard length covering the earliest possible start of a bank visit.
+pub const PINGPONG_START_GUARD: usize = 1_792;
+
+/// Sentinel guard length covering the earliest possible end of a bank visit.
+pub const PINGPONG_END_GUARD: usize = 2_176;
+
+/// Maximum plausible length of one verified ping-pong bank visit (excluding unit 0 backscan).
+pub const PINGPONG_MAX_PAIRS: usize = PINGPONG_THRESHOLD + PINGPONG_LATE_LIMIT + 64;
+
+/// Maximum backward scan distance when locating unit 0 start inside the initial bank.
+pub const PINGPONG_START_BACKSCAN: usize = 256;
+
+/// Maximum contiguous ping-pong capture duration supported by the runtime (ms).
+pub const PINGPONG_MAX_MS: u32 = 40;
+
+/// Raw dump-engine words per millisecond at `SdrRate::Msps16`.
+pub const PINGPONG_RAW_SAMPLES_PER_MS: usize = 16_000;
+
+/// Intermediate samples per millisecond after `÷8` boxcar decimation (`2.0 MS/s`).
+pub const PINGPONG_BOXCAR_SAMPLES_PER_MS: usize = 2_000;
+
+/// Output LTE baseband samples per millisecond at `1.92 MS/s`.
+pub const PINGPONG_1P92M_SAMPLES_PER_MS: usize = 1_920;
+
+// Compile-time invariants proving start and end sentinel windows remain strictly
+// disjoint modulo 16,384 words even under consecutive worst-case late switches.
+const _: () = {
+    assert!(PINGPONG_THRESHOLD % 8 == 0);
+    assert!(PINGPONG_LEAD > 0 && PINGPONG_LEAD < PINGPONG_START_GUARD);
+    assert!(PINGPONG_THRESHOLD > PINGPONG_LEAD);
+    assert!(PINGPONG_LATE_LIMIT + PINGPONG_LEAD + 64 < PINGPONG_START_GUARD);
+    assert!(2 * PINGPONG_LATE_LIMIT + PINGPONG_LEAD + 64 < PINGPONG_END_GUARD);
+    assert!(PINGPONG_START_GUARD + PINGPONG_THRESHOLD <= DUMP_BANK_WORDS);
+    assert!(PINGPONG_END_GUARD + PINGPONG_THRESHOLD <= DUMP_BANK_WORDS);
+    let end_mod = (2 * PINGPONG_THRESHOLD) % DUMP_BANK_WORDS;
+    assert!(end_mod >= PINGPONG_LEAD);
+    let end_lo = end_mod - PINGPONG_LEAD;
+    let end_hi = end_lo + PINGPONG_END_GUARD;
+    let start_lo = PINGPONG_THRESHOLD - PINGPONG_LEAD;
+    let start_hi = start_lo + PINGPONG_START_GUARD;
+    assert!(end_hi <= start_lo);
+    assert!(start_hi <= end_lo + DUMP_BANK_WORDS);
+};
+
+/// Status returned by [`PingPongTracker`] verification transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PingPongStatus {
+    Ok,
+    Late,
+    AgeExceeded,
+    StartMismatch,
+    EndNotFound,
+    LengthInvalid,
+}
+
+/// Sentinel guard windows to paint onto the just-drained bank prior to its next visit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingPongSentinelPlan {
+    pub start_origin: u32,
+    pub start_len: usize,
+    pub end_origin: u32,
+    pub end_len: usize,
+}
+
+/// Verified unit descriptor emitted after each 2-bank ping-pong flip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingPongUnit {
+    pub seq: u64,
+    pub bank: usize,
+    pub first: u32,
+    pub end: u32,
+    pub count: usize,
+    pub late_words: u32,
+    /// Guard windows to repaint onto `bank` before the dump engine returns to it (`seq + 2`).
+    pub next_sentinels: PingPongSentinelPlan,
+}
+
+/// Pure-Rust 2-bank ping-pong rotation state machine (`Bank 2` <-> `Bank 1`)
+/// with modulo-16,384 sentinel seam proofs and wrap/overrun detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingPongTracker {
+    banks: [usize; 2],
+    active_slot: usize,
+    unit_seq: u64,
+    prev_end: Option<u32>,
+    pending_sentinels: [Option<PingPongSentinelPlan>; 2],
+    total_words: u64,
+    late_max: u32,
+    overruns: u32,
+    last_status: PingPongStatus,
+}
+
+impl Default for PingPongTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PingPongTracker {
+    /// Initialise a ping-pong tracker alternating `Bank 2` (`0x3fcd_0000`) <-> `Bank 1` (`0x3fcc_0000`).
+    pub const fn new() -> Self {
+        Self {
+            banks: PINGPONG_BANKS,
+            active_slot: 0,
+            unit_seq: 0,
+            prev_end: None,
+            pending_sentinels: [None, None],
+            total_words: 0,
+            late_max: 0,
+            overruns: 0,
+            last_status: PingPongStatus::Ok,
+        }
+    }
+
+    /// Initialise a ping-pong tracker with two distinct dump banks (`0..=2`).
+    pub const fn with_banks(banks: [usize; 2]) -> Result<Self, SdrError> {
+        if banks[0] >= DUMP_BANKS || banks[1] >= DUMP_BANKS || banks[0] == banks[1] {
+            return Err(SdrError::InvalidArg);
+        }
+        Ok(Self {
+            banks,
+            active_slot: 0,
+            unit_seq: 0,
+            prev_end: None,
+            pending_sentinels: [None, None],
+            total_words: 0,
+            late_max: 0,
+            overruns: 0,
+            last_status: PingPongStatus::Ok,
+        })
+    }
+
+    /// Return the bank index currently owned by the dump engine.
+    #[inline]
+    pub const fn active_bank(&self) -> usize {
+        self.banks[self.active_slot]
+    }
+
+    /// Return the idle bank index that will take ownership on the next flip.
+    #[inline]
+    pub const fn next_bank(&self) -> usize {
+        self.banks[self.active_slot ^ 1]
+    }
+
+    /// Return the configured `[first, second]` bank pair.
+    #[inline]
+    pub const fn banks(&self) -> [usize; 2] {
+        self.banks
+    }
+
+    /// Return the sequence index of the next unit to be verified.
+    #[inline]
+    pub const fn unit_seq(&self) -> u64 {
+        self.unit_seq
+    }
+
+    /// Return the verified exclusive end index of the previous unit.
+    #[inline]
+    pub const fn prev_end(&self) -> Option<u32> {
+        self.prev_end
+    }
+
+    /// Total verified raw 32-bit words drained across all completed visits.
+    #[inline]
+    pub const fn total_words(&self) -> u64 {
+        self.total_words
+    }
+
+    /// Maximum switch lateness observed past `PINGPONG_THRESHOLD` (words).
+    #[inline]
+    pub const fn late_max(&self) -> u32 {
+        self.late_max
+    }
+
+    /// Number of overrun or seam-integrity errors recorded.
+    #[inline]
+    pub const fn overruns(&self) -> u32 {
+        self.overruns
+    }
+
+    /// Status from the most recent verification or overrun event.
+    #[inline]
+    pub const fn last_status(&self) -> PingPongStatus {
+        self.last_status
+    }
+
+    /// Cycle budget corresponding to `PINGPONG_THRESHOLD + PINGPONG_LATE_LIMIT` words at `16 MS/s`.
+    #[inline]
+    pub const fn max_bank_cycles(cpu_hz: u32) -> u32 {
+        let words = (PINGPONG_THRESHOLD + PINGPONG_LATE_LIMIT) as u64;
+        ((words * cpu_hz as u64) / 16_000_000) as u32
+    }
+
+    /// Hard cycle limit corresponding to `DUMP_BANK_WORDS - 256` words at `16 MS/s` (pre-wrap guard).
+    #[inline]
+    pub const fn hard_wrap_cycles(cpu_hz: u32) -> u32 {
+        let words = (DUMP_BANK_WORDS - 256) as u64;
+        ((words * cpu_hz as u64) / 16_000_000) as u32
+    }
+
+    /// Return `Some(late_words)` once `write_index` has advanced `>= PINGPONG_THRESHOLD` from `origin`.
+    #[inline]
+    pub const fn should_switch(origin: u32, write_index: u32) -> Option<u32> {
+        let written = write_index.wrapping_sub(origin) & DUMP_RING_MASK;
+        if written >= PINGPONG_THRESHOLD as u32 {
+            Some(written - PINGPONG_THRESHOLD as u32)
+        } else {
+            None
+        }
+    }
+
+    /// Verify that the currently active bank has not exceeded `max_cycles` (wrap-safe `u32` delta).
+    #[inline]
+    pub const fn check_age(
+        now_cycles: u32,
+        bank_start_cycles: u32,
+        max_cycles: u32,
+    ) -> PingPongStatus {
+        if now_cycles.wrapping_sub(bank_start_cycles) > max_cycles {
+            PingPongStatus::AgeExceeded
+        } else {
+            PingPongStatus::Ok
+        }
+    }
+
+    /// Compute the sentinel windows for visit 1 given visit 0's verified exclusive end.
+    /// (Assumes the entire slot-1 bank was pre-filled with `RING_SENTINEL` before arming.)
+    #[inline]
+    pub const fn sentinel_plan_for_unit1(unit0_end: u32) -> PingPongSentinelPlan {
+        let mask = DUMP_RING_MASK;
+        PingPongSentinelPlan {
+            start_origin: unit0_end.wrapping_sub(PINGPONG_LEAD as u32) & mask,
+            start_len: PINGPONG_START_GUARD,
+            end_origin: unit0_end
+                .wrapping_add(PINGPONG_THRESHOLD as u32)
+                .wrapping_sub(PINGPONG_LEAD as u32)
+                & mask,
+            end_len: PINGPONG_END_GUARD,
+        }
+    }
+
+    /// Compute the sentinel windows to paint onto a just-drained bank for its next visit (`seq + 2`).
+    #[inline]
+    pub const fn sentinel_plan_for_next_visit(finished_end: u32) -> PingPongSentinelPlan {
+        let mask = DUMP_RING_MASK;
+        PingPongSentinelPlan {
+            start_origin: finished_end
+                .wrapping_add(PINGPONG_THRESHOLD as u32)
+                .wrapping_sub(PINGPONG_LEAD as u32)
+                & mask,
+            start_len: PINGPONG_START_GUARD,
+            end_origin: finished_end
+                .wrapping_add((2 * PINGPONG_THRESHOLD) as u32)
+                .wrapping_sub(PINGPONG_LEAD as u32)
+                & mask,
+            end_len: PINGPONG_END_GUARD,
+        }
+    }
+
+    /// Record an externally detected overrun (for example, poll-loop wrap timeout).
+    #[inline]
+    pub fn record_overrun(&mut self, status: PingPongStatus) {
+        self.overruns = self.overruns.saturating_add(1);
+        self.last_status = status;
+    }
+
+    /// Verify one completed bank visit, prove gapless continuity with `prev_end`,
+    /// update overrun/lateness counters, and advance to the alternate bank.
+    pub fn record_switch(
+        &mut self,
+        finished_bank: &[u32; DUMP_BANK_WORDS],
+        origin_hint: u32,
+        write_index: u32,
+        elapsed_cycles: Option<u32>,
+        max_cycles: Option<u32>,
+    ) -> Result<PingPongUnit, PingPongStatus> {
+        if let (Some(elapsed), Some(limit)) = (elapsed_cycles, max_cycles) {
+            if elapsed > limit {
+                self.record_overrun(PingPongStatus::AgeExceeded);
+                return Err(PingPongStatus::AgeExceeded);
+            }
+        }
+
+        let mask = DUMP_RING_MASK;
+        let origin_m = origin_hint & mask;
+        let wi_m = write_index & mask;
+        let written = wi_m.wrapping_sub(origin_m) & mask;
+        let late_words = written.saturating_sub(PINGPONG_THRESHOLD as u32);
+        if late_words > PINGPONG_LATE_LIMIT as u32 {
+            self.record_overrun(PingPongStatus::Late);
+            return Err(PingPongStatus::Late);
+        }
+
+        let slot = self.active_slot;
+        let is_unit0 = self.prev_end.is_none();
+
+        let (first, end_origin) = if is_unit0 {
+            let mut back = 0usize;
+            while back < PINGPONG_START_BACKSCAN
+                && finished_bank[(origin_m.wrapping_sub(back as u32 + 1) & mask) as usize]
+                    != RING_SENTINEL
+            {
+                back += 1;
+            }
+            if back == PINGPONG_START_BACKSCAN {
+                self.record_overrun(PingPongStatus::StartMismatch);
+                return Err(PingPongStatus::StartMismatch);
+            }
+            let first0 = origin_m.wrapping_sub(back as u32) & mask;
+            let end_org0 = origin_m
+                .wrapping_add(PINGPONG_THRESHOLD as u32)
+                .wrapping_sub(PINGPONG_LEAD as u32)
+                & mask;
+            (first0, end_org0)
+        } else {
+            let Some(plan) = self.pending_sentinels[slot] else {
+                self.record_overrun(PingPongStatus::StartMismatch);
+                return Err(PingPongStatus::StartMismatch);
+            };
+            let Some(found) = ring_find_first(finished_bank, plan.start_origin, plan.start_len)
+            else {
+                self.record_overrun(PingPongStatus::StartMismatch);
+                return Err(PingPongStatus::StartMismatch);
+            };
+            if Some(found) != self.prev_end {
+                self.record_overrun(PingPongStatus::StartMismatch);
+                return Err(PingPongStatus::StartMismatch);
+            }
+            (found, plan.end_origin)
+        };
+
+        let Some(end) = ring_find_end(finished_bank, end_origin, wi_m, PINGPONG_END_GUARD) else {
+            self.record_overrun(PingPongStatus::EndNotFound);
+            return Err(PingPongStatus::EndNotFound);
+        };
+        if finished_bank[(end.wrapping_sub(1) & mask) as usize] == RING_SENTINEL {
+            self.record_overrun(PingPongStatus::LengthInvalid);
+            return Err(PingPongStatus::LengthInvalid);
+        }
+
+        let count = (end.wrapping_sub(first) & mask) as usize;
+        let min_count = PINGPONG_THRESHOLD - PINGPONG_LEAD;
+        let max_count = if is_unit0 {
+            PINGPONG_MAX_PAIRS + PINGPONG_START_BACKSCAN
+        } else {
+            PINGPONG_MAX_PAIRS
+        };
+        if !(min_count..=max_count).contains(&count) {
+            self.record_overrun(PingPongStatus::LengthInvalid);
+            return Err(PingPongStatus::LengthInvalid);
+        }
+
+        let next_sentinels = Self::sentinel_plan_for_next_visit(end);
+        if is_unit0 {
+            self.pending_sentinels[slot ^ 1] = Some(Self::sentinel_plan_for_unit1(end));
+        }
+        self.pending_sentinels[slot] = Some(next_sentinels);
+
+        let bank = self.banks[slot];
+        let seq = self.unit_seq;
+        self.active_slot = slot ^ 1;
+        self.unit_seq += 1;
+        self.prev_end = Some(end);
+        self.total_words += count as u64;
+        if late_words > self.late_max {
+            self.late_max = late_words;
+        }
+        self.last_status = PingPongStatus::Ok;
+
+        Ok(PingPongUnit {
+            seq,
+            bank,
+            first,
+            end,
+            count,
+            late_words,
+            next_sentinels,
+        })
+    }
+}
+
+/// Copy `count` contiguous words starting at circular index `first` out of `bank` into `dst`.
+pub fn copy_bank_wrap(
+    bank: &[u32; DUMP_BANK_WORDS],
+    first: u32,
+    count: usize,
+    dst: &mut [u32],
+) -> Result<usize, SdrError> {
+    if count > DUMP_BANK_WORDS || dst.len() < count {
+        return Err(SdrError::InvalidArg);
+    }
+    let start = (first & DUMP_RING_MASK) as usize;
+    let first_chunk = count.min(DUMP_BANK_WORDS - start);
+    dst[..first_chunk].copy_from_slice(&bank[start..start + first_chunk]);
+    let rem = count - first_chunk;
+    if rem != 0 {
+        dst[first_chunk..count].copy_from_slice(&bank[..rem]);
+    }
+    Ok(count)
+}
+
+/// Unpack one 32-bit ESP32-S3 dump word into signed 10-bit `(i, q)`.
+///
+/// When `invert_q` is true, negates `q` via `saturating_neg()` to compensate
+/// `DUMP_CONFIG_IQ` spectral inversion (`I - jQ -> I + jQ`).
+#[inline]
+pub const fn unpack_iq10(word: u32, invert_q: bool) -> (i16, i16) {
+    let i = (((word << 22) as i32) >> 22) as i16;
+    let q_raw = (((word << 12) as i32) >> 22) as i16;
+    let q = if invert_q {
+        q_raw.saturating_neg()
+    } else {
+        q_raw
+    };
+    (i, q)
+}
+
+/// Exact 3-phase, 25-tap Hann-windowed sinc anti-aliasing FIR (`16 MS/s -> 1.92 MS/s`, Q15).
+///
+/// Identical coefficients to `lte_scan::decimate_16m_to_1p92m`; each phase sums to `32_768`.
+const PP_DECIM_TAPS: usize = 25;
+const PP_DECIM_HALF: usize = 12;
+const PP_DECIM_RING_LEN: usize = 32;
+const PP_DECIM_RING_MASK: usize = PP_DECIM_RING_LEN - 1;
+const PP_DECIM_3PHASE_Q15: [[i16; PP_DECIM_TAPS]; 3] = [
+    [
+        -11, -35, -42, 8, 161, 449, 885, 1447, 2082, 2712, 3249, 3610, 3738, 3610, 3249, 2712,
+        2082, 1447, 885, 449, 161, 8, -42, -35, -11,
+    ],
+    [
+        -5, -27, -44, -18, 96, 337, 724, 1248, 1867, 2508, 3086, 3513, 3723, 3680, 3392, 2906,
+        2297, 1654, 1060, 578, 241, 46, -34, -41, -19,
+    ],
+    [
+        -1, -19, -41, -34, 46, 241, 578, 1060, 1654, 2297, 2906, 3392, 3678, 3722, 3513, 3086,
+        2508, 1866, 1248, 724, 337, 96, -18, -44, -27,
+    ],
+];
+
+/// Streaming, phase-continuous `3:25` polyphase FIR decimator (`16 MS/s -> 1.92 MS/s`).
+///
+/// Maintains its exact 32-sample circular delay line and rational `(next_base, phase)`
+/// cursor across arbitrary bank or chunk boundaries, producing output bit-for-bit
+/// identical to `lte_scan::decimate_16m_to_1p92m` on the concatenated stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decimator16mTo1p92m {
+    ring: [(i16, i16); PP_DECIM_RING_LEN],
+    input_count: u64,
+    output_count: u64,
+    next_base: u64,
+    phase: u8,
+}
+
+impl Default for Decimator16mTo1p92m {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Decimator16mTo1p92m {
+    /// Construct a fresh decimator starting at input index `0`, phase `0`.
+    pub const fn new() -> Self {
+        Self {
+            ring: [(0, 0); PP_DECIM_RING_LEN],
+            input_count: 0,
+            output_count: 0,
+            next_base: 0,
+            phase: 0,
+        }
+    }
+
+    /// Clear delay history and reset rational phase back to zero.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Total `16 MS/s` input samples ingested so far.
+    #[inline]
+    pub const fn input_count(&self) -> u64 {
+        self.input_count
+    }
+
+    /// Total `1.92 MS/s` output samples emitted so far.
+    #[inline]
+    pub const fn output_count(&self) -> u64 {
+        self.output_count
+    }
+
+    /// Current polyphase branch (`0`, `1`, or `2`).
+    #[inline]
+    pub const fn phase(&self) -> u8 {
+        self.phase
+    }
+
+    /// Push one `16 MS/s` sample (`i`, `q` in `-512..=512`), returning an output sample
+    /// whenever the delay line completes `[next_base - 12 ..= next_base + 12]`.
+    #[inline]
+    pub fn push_sample(&mut self, i: i16, q: i16) -> Option<[i16; 2]> {
+        let idx = self.input_count;
+        self.ring[(idx as usize) & PP_DECIM_RING_MASK] = (i, q);
+        self.input_count = idx + 1;
+
+        if idx == self.next_base + PP_DECIM_HALF as u64 {
+            let taps = &PP_DECIM_3PHASE_Q15[self.phase as usize];
+            let start = self.next_base.wrapping_sub(PP_DECIM_HALF as u64) as usize;
+            let mut acc_i: i32 = 0;
+            let mut acc_q: i32 = 0;
+            for (k, &w) in taps.iter().enumerate() {
+                let (si, sq) = self.ring[start.wrapping_add(k) & PP_DECIM_RING_MASK];
+                let wi = w as i32;
+                acc_i += si as i32 * wi;
+                acc_q += sq as i32 * wi;
+            }
+            let oi = ((acc_i + (1 << 14)) >> 15).clamp(-512, 511) as i16;
+            let oq = ((acc_q + (1 << 14)) >> 15).clamp(-512, 511) as i16;
+
+            // Advance rational cursor by 25/3 without division overflow.
+            let adv = 25u64 + self.phase as u64;
+            self.next_base += adv / 3;
+            self.phase = (adv % 3) as u8;
+            self.output_count += 1;
+            Some([oi, oq])
+        } else {
+            None
+        }
+    }
+
+    /// Push one raw dump-engine 32-bit word (`invert_q = true` for `DUMP_CONFIG_IQ`).
+    #[inline]
+    pub fn push_raw_word(&mut self, word: u32, invert_q: bool) -> Option<[i16; 2]> {
+        let (i, q) = unpack_iq10(word, invert_q);
+        self.push_sample(i, q)
+    }
+
+    /// Push a slice of raw dump words into `out`, returning output samples written.
+    pub fn push_raw_slice(&mut self, words: &[u32], invert_q: bool, out: &mut [[i16; 2]]) -> usize {
+        let mut written = 0usize;
+        for &w in words {
+            if written >= out.len() {
+                break;
+            }
+            if let Some(s) = self.push_raw_word(w, invert_q) {
+                out[written] = s;
+                written += 1;
+            }
+        }
+        written
+    }
+
+    /// Stream `count` contiguous words starting at circular index `first` out of `bank` into `out`.
+    pub fn push_bank_wrap(
+        &mut self,
+        bank: &[u32; DUMP_BANK_WORDS],
+        first: u32,
+        count: usize,
+        invert_q: bool,
+        out: &mut [[i16; 2]],
+    ) -> usize {
+        let start = (first & DUMP_RING_MASK) as usize;
+        let first_chunk = count.min(DUMP_BANK_WORDS - start);
+        let mut written = self.push_raw_slice(&bank[start..start + first_chunk], invert_q, out);
+        let rem = count - first_chunk;
+        if rem != 0 && written < out.len() {
+            written += self.push_raw_slice(&bank[..rem], invert_q, &mut out[written..]);
+        }
+        written
+    }
+
+    /// Flush trailing zero-padded samples so total output equals `(input_count * 3) / 25`,
+    /// matching `lte_scan::decimate_16m_to_1p92m`.
+    pub fn flush(&mut self, out: &mut [[i16; 2]]) -> usize {
+        let target_out = ((self.input_count as u128 * 3) / 25) as u64;
+        let mut written = 0usize;
+        while self.output_count < target_out && written < out.len() {
+            if let Some(s) = self.push_sample(0, 0) {
+                out[written] = s;
+                written += 1;
+            }
+        }
+        written
+    }
+}
+
+/// Zero-multiply streaming `÷8` boxcar decimator (`16 MS/s -> 2.0 MS/s`).
+///
+/// Designed for real-time ESP32-S3 2-bank ping-pong drainage where every `768 us`
+/// bank visit must finish well inside the hardware fill window while preserving
+/// exact sample phase across arbitrary (even non-multiple-of-8) bank seams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Boxcar8Decimator {
+    acc_i: i32,
+    acc_q: i32,
+    phase: u8,
+    input_count: u64,
+    output_count: u64,
+}
+
+impl Boxcar8Decimator {
+    pub const fn new() -> Self {
+        Self {
+            acc_i: 0,
+            acc_q: 0,
+            phase: 0,
+            input_count: 0,
+            output_count: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    #[inline]
+    pub const fn phase(&self) -> u8 {
+        self.phase
+    }
+
+    #[inline]
+    pub const fn input_count(&self) -> u64 {
+        self.input_count
+    }
+
+    #[inline]
+    pub const fn output_count(&self) -> u64 {
+        self.output_count
+    }
+
+    /// Push one raw dump word, emitting one `2.0 MS/s` `[i, q]` sample every 8 words.
+    #[inline]
+    pub fn push_raw_word(&mut self, word: u32, invert_q: bool) -> Option<[i16; 2]> {
+        let (i, q) = unpack_iq10(word, invert_q);
+        self.acc_i += i as i32;
+        self.acc_q += q as i32;
+        self.input_count += 1;
+        self.phase += 1;
+        if self.phase == 8 {
+            let oi = ((self.acc_i + 4) >> 3).clamp(-512, 511) as i16;
+            let oq = ((self.acc_q + 4) >> 3).clamp(-512, 511) as i16;
+            self.acc_i = 0;
+            self.acc_q = 0;
+            self.phase = 0;
+            self.output_count += 1;
+            Some([oi, oq])
+        } else {
+            None
+        }
+    }
+
+    /// Drain a contiguous raw slice into `out`, using a branchless unrolled 8-word fast path
+    /// whenever aligned to `phase == 0`.
+    #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
+    pub fn push_raw_slice(&mut self, words: &[u32], invert_q: bool, out: &mut [[i16; 2]]) -> usize {
+        let mut idx = 0usize;
+        let mut out_pos = 0usize;
+        let len = words.len();
+        let out_len = out.len();
+
+        // Finish any partial boxcar carried across the previous bank boundary.
+        while self.phase != 0 && idx < len {
+            if self.phase == 7 && out_pos >= out_len {
+                return out_pos;
+            }
+            if let Some(s) = self.push_raw_word(words[idx], invert_q) {
+                out[out_pos] = s;
+                out_pos += 1;
+            }
+            idx += 1;
+        }
+
+        // Fast unrolled 8-word block loop in IRAM (bias-XOR avoids per-sample sign-extension shifts;
+        // packed u32 store writes [oi, oq] in one instruction).
+        // `w ^ 0x0008_0200` maps signed 10-bit I/Q [-512, 511] to unsigned [0, 1023].
+        // Summing 8 biased values in [0, 8184] and subtracting 4096 is exact; for negated Q,
+        // only all-(-512) yields +512 after rounding, capped by a single `.min(511)`.
+        const IQ10_BIAS: u32 = 0x0008_0200;
+        let blocks = ((len - idx) >> 3).min(out_len - out_pos);
+        if blocks != 0 {
+            let mut src_p = unsafe { words.as_ptr().add(idx) };
+            let mut dst_p = unsafe { (out.as_mut_ptr() as *mut u32).add(out_pos) };
+            if invert_q {
+                for _ in 0..blocks {
+                    let b0 = unsafe { *src_p.add(0) } ^ IQ10_BIAS;
+                    let b1 = unsafe { *src_p.add(1) } ^ IQ10_BIAS;
+                    let b2 = unsafe { *src_p.add(2) } ^ IQ10_BIAS;
+                    let b3 = unsafe { *src_p.add(3) } ^ IQ10_BIAS;
+                    let b4 = unsafe { *src_p.add(4) } ^ IQ10_BIAS;
+                    let b5 = unsafe { *src_p.add(5) } ^ IQ10_BIAS;
+                    let b6 = unsafe { *src_p.add(6) } ^ IQ10_BIAS;
+                    let b7 = unsafe { *src_p.add(7) } ^ IQ10_BIAS;
+                    src_p = unsafe { src_p.add(8) };
+
+                    let acc_i = (b0 & 0x3ff)
+                        + (b1 & 0x3ff)
+                        + (b2 & 0x3ff)
+                        + (b3 & 0x3ff)
+                        + (b4 & 0x3ff)
+                        + (b5 & 0x3ff)
+                        + (b6 & 0x3ff)
+                        + (b7 & 0x3ff);
+                    let acc_q = (b0 & 0x000f_fc00)
+                        + (b1 & 0x000f_fc00)
+                        + (b2 & 0x000f_fc00)
+                        + (b3 & 0x000f_fc00)
+                        + (b4 & 0x000f_fc00)
+                        + (b5 & 0x000f_fc00)
+                        + (b6 & 0x000f_fc00)
+                        + (b7 & 0x000f_fc00);
+                    let si = (acc_i as i32) - 4096;
+                    let sq = ((acc_q >> 10) as i32) - 4096;
+                    let oi = ((si + 4) >> 3) as i16;
+                    let oq = ((-sq + 4) >> 3).min(511) as i16;
+                    let packed = (oi as u16 as u32) | ((oq as u16 as u32) << 16);
+                    unsafe {
+                        *dst_p = packed;
+                        dst_p = dst_p.add(1);
+                    }
+                }
+            } else {
+                for _ in 0..blocks {
+                    let b0 = unsafe { *src_p.add(0) } ^ IQ10_BIAS;
+                    let b1 = unsafe { *src_p.add(1) } ^ IQ10_BIAS;
+                    let b2 = unsafe { *src_p.add(2) } ^ IQ10_BIAS;
+                    let b3 = unsafe { *src_p.add(3) } ^ IQ10_BIAS;
+                    let b4 = unsafe { *src_p.add(4) } ^ IQ10_BIAS;
+                    let b5 = unsafe { *src_p.add(5) } ^ IQ10_BIAS;
+                    let b6 = unsafe { *src_p.add(6) } ^ IQ10_BIAS;
+                    let b7 = unsafe { *src_p.add(7) } ^ IQ10_BIAS;
+                    src_p = unsafe { src_p.add(8) };
+
+                    let acc_i = (b0 & 0x3ff)
+                        + (b1 & 0x3ff)
+                        + (b2 & 0x3ff)
+                        + (b3 & 0x3ff)
+                        + (b4 & 0x3ff)
+                        + (b5 & 0x3ff)
+                        + (b6 & 0x3ff)
+                        + (b7 & 0x3ff);
+                    let acc_q = (b0 & 0x000f_fc00)
+                        + (b1 & 0x000f_fc00)
+                        + (b2 & 0x000f_fc00)
+                        + (b3 & 0x000f_fc00)
+                        + (b4 & 0x000f_fc00)
+                        + (b5 & 0x000f_fc00)
+                        + (b6 & 0x000f_fc00)
+                        + (b7 & 0x000f_fc00);
+                    let si = (acc_i as i32) - 4096;
+                    let sq = ((acc_q >> 10) as i32) - 4096;
+                    let oi = ((si + 4) >> 3) as i16;
+                    let oq = ((sq + 4) >> 3) as i16;
+                    let packed = (oi as u16 as u32) | ((oq as u16 as u32) << 16);
+                    unsafe {
+                        *dst_p = packed;
+                        dst_p = dst_p.add(1);
+                    }
+                }
+            }
+            idx += blocks << 3;
+            out_pos += blocks;
+            self.input_count += (blocks as u64) << 3;
+            self.output_count += blocks as u64;
+        }
+
+        // Save trailing 0..7 words for seamless continuation across the next bank boundary.
+        while idx < len {
+            if self.phase == 7 && out_pos >= out_len {
+                break;
+            }
+            if let Some(s) = self.push_raw_word(words[idx], invert_q) {
+                out[out_pos] = s;
+                out_pos += 1;
+            }
+            idx += 1;
+        }
+        out_pos
+    }
+
+    /// Stream `count` contiguous words starting at circular index `first` out of `bank` into `out`.
+    pub fn push_bank_wrap(
+        &mut self,
+        bank: &[u32; DUMP_BANK_WORDS],
+        first: u32,
+        count: usize,
+        invert_q: bool,
+        out: &mut [[i16; 2]],
+    ) -> usize {
+        let start = (first & DUMP_RING_MASK) as usize;
+        let first_chunk = count.min(DUMP_BANK_WORDS - start);
+        let mut written = self.push_raw_slice(&bank[start..start + first_chunk], invert_q, out);
+        let rem = count - first_chunk;
+        if rem != 0 && written < out.len() {
+            written += self.push_raw_slice(&bank[..rem], invert_q, &mut out[written..]);
+        }
+        written
+    }
+}
+
+/// Resample a contiguous `2.0 MS/s` `[i, q]` stream to `1.92 MS/s` (`24:25`) using
+/// exact integer 4-point Catmull-Rom cubic interpolation (`D = 2 * 24^3 = 27_648`).
+///
+/// Zero heap allocation and zero floating-point operations. Returns the number of
+/// output samples written into `out`.
+pub fn resample_2m_to_1p92m_cubic(src: &[[i16; 2]], out: &mut [[i16; 2]]) -> usize {
+    const DEN: i32 = 27_648;
+    const HALF: i32 = DEN / 2;
+
+    if src.len() < 4 || out.is_empty() {
+        return 0;
+    }
+    let max_by_src = (((src.len() - 2) * 24) + 24) / 25;
+    let max_out = max_by_src.min(out.len());
+    for (m, dst) in out.iter_mut().take(max_out).enumerate() {
+        let num = m * 25;
+        let idx = num / 24;
+        let f = (num % 24) as i32;
+
+        if f == 0 {
+            let s = src[idx];
+            *dst = [s[0].clamp(-512, 511), s[1].clamp(-512, 511)];
+            continue;
+        }
+
+        let i0 = idx.saturating_sub(1);
+        let s0 = src[i0];
+        let s1 = src[idx];
+        let s2 = src[idx + 1];
+        let s3 = src[idx + 2];
+
+        let f2 = f * f;
+        let w0 = f * (48 * f - f2 - 576);
+        let w1 = DEN + f2 * (3 * f - 120);
+        let w2 = f * (576 + f * (96 - 3 * f));
+        let w3 = f2 * (f - 24);
+
+        let acc_i = s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3;
+        let acc_q = s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3;
+        let oi = if acc_i >= 0 {
+            (acc_i + HALF) / DEN
+        } else {
+            (acc_i - HALF) / DEN
+        };
+        let oq = if acc_q >= 0 {
+            (acc_q + HALF) / DEN
+        } else {
+            (acc_q - HALF) / DEN
+        };
+        *dst = [oi.clamp(-512, 511) as i16, oq.clamp(-512, 511) as i16];
+    }
+    max_out
 }
