@@ -10,15 +10,15 @@
    <h1>esp32-open-mac</h1>
 
 .. meta::
-   :description: Blob-free open-source Rust 802.11 MAC, open PHY and Wi-Fi stack for ESP32-S3 and ESP32.
+   :description: Pure-Rust, zero-blob Wi-Fi MAC/PHY, BLE 5.0 GATT, dual-bank SDR, LTE, and multi-protocol radio stack for ESP32-S3 and ESP32.
 
-Open-source Wi-Fi MAC and PHY firmware for ESP32-S3 and ESP32 with zero proprietary binary blobs (``CONFIG_APP_NO_BLOBS=y``). It forks `esp32-open-mac/esp32-open-mac <https://github.com/esp32-open-mac/esp32-open-mac>`_ and replaces the vendored ``esp_phy`` and ``esp_wifi`` static archives with a complete IEEE 802.11 MAC layer in Rust, clean-room ``esp_wifi`` IDF APIs, and open C PHY code patched onto silicon mask ROM.
+Pure-Rust radio firmware for ESP32-S3 and ESP32 with zero proprietary binary blobs (``CONFIG_APP_NO_BLOBS=y``) and zero C source files in ``main/`` or ``components/``. It forks `esp32-open-mac/esp32-open-mac <https://github.com/esp32-open-mac/esp32-open-mac>`_ and replaces the vendored ``esp_phy``, ``esp_wifi``, ``btbb``, and ``btdm`` archives with Rust crates patched onto silicon mask ROM.
 
-The Rust MAC implements STA (Open, WPA2-PSK, WPA3-SAE), SoftAP (Open, WPA2-PSK), and AP+STA concurrency. It also handles encrypted IEEE 802.11s mesh with SAE Group 19, AMPE AES-SIV, PMF BIP-CMAC-128, HWMP with RANN, PERR recovery, proxy updates, and channel switching. Plus it supports 802.11n HT20/HT40, dynamic MCS0 to MCS7 rate control, A-MPDU / Block Ack, and hardware CCMP-128 offload for STA and SoftAP data frames (mesh data frames use software CCMP).
+The Wi-Fi stack implements STA (Open, WPA2-PSK, WPA3-SAE), SoftAP (Open, WPA2-PSK), AP+STA concurrency, and encrypted IEEE 802.11s mesh (SAE Group 19, AMPE AES-SIV, PMF BIP-CMAC-128, HWMP with RANN, PERR recovery, proxy updates, and channel switching). On ESP32-S3 it adds 802.11n HT20/HT40, dynamic MCS0 to MCS7 rate control, and A-MPDU / Block Ack. Hardware CCMP-128 offload handles STA and SoftAP data frames (mesh uses software CCMP). Raw CSI streaming feeds Aquila, and a BLE 5.0 GATT peripheral runs alongside Wi-Fi.
 
-ESP32-S3 is verified on hardware against an OpenWrt ``mac80211`` router and in host tests. On ESP32-S3, it also captures unsmoothed CSI with fixed-gain RX lock, hardware CFO readout, 80 MHz stepped-band sweeps, and Aquila ``AQCI`` v1.1 UDP streaming. Legacy ESP32 is verified by blob-free compilation, linker-map checks, and host MMIO unit tests because no physical ESP32 board is on the test bench.
+The SDR stack adds dual-bank ping-pong I/Q capture into 8 MB Octal PSRAM and passive LTE cell locking with crystal-disciplined timing (CTDO). It includes live LTE ``PBCH/MIB`` decoding and a clean-room SoftSIM and UE stack. Six extra ``no_std`` crates cover ELRS, proprietary RC, Nordic ESB and ANT+, DECT, MSS/3GPP NTN, and COFDM/DVB-T. All transmit paths stay gated behind ``tx-lab`` (off by default, ``TX_LAB_HW_SYMS=0``). ESP32-S3 is verified on hardware; legacy ESP32 is verified by blob-free compilation, linker-map checks, and host tests because no ESP32 board sits on the bench.
 
-`Build and flash`_ · `CSI sensing`_ · `ESPHome`_ · `Configuration`_ · `Test`_ · `Layout`_ · `Licence`_
+`Build and flash`_ · `Radio protocols`_ · `SDR, LTE and BLE`_ · `CSI sensing`_ · `ESPHome`_ · `Configuration`_ · `Test`_ · `Layout`_ · `Licence`_
 
 .. raw:: html
 
@@ -44,36 +44,39 @@ Change ``CONFIG_OPENMAC_MESH_PASSPHRASE`` from ``openmac-test-mesh`` before you 
 Build and flash
 ---------------
 
-You need ESP-IDF v5.5.2 and the ``+esp`` Xtensa Rust toolchain from ``espup`` (with ``xtensa-esp-elf-clang`` and ``LIBCLANG_PATH``). Build either ``esp32s3`` or ``esp32`` with zero blobs:
+You need ESP-IDF v5.5.2 and the ``+esp`` Xtensa Rust toolchain from ``espup`` (with ``xtensa-esp-elf-clang`` and ``LIBCLANG_PATH``). Build either target with zero blobs:
 
 .. code-block:: sh
 
    source "$IDF_PATH/export.sh"
    source "$HOME/export-esp.sh"
 
-   # ESP32-S3
+   # ESP32-S3 (240 MHz, optional 8 MB Octal PSRAM, 2-bank ping-pong SDR)
    idf.py -B build_s3 -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s3" build
    idf.py -B build_s3 -p /dev/ttyACM0 flash monitor
 
    # Legacy ESP32
    idf.py -B build_esp32 -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32" build
 
-After one USB flash installs the dual-slot ``partitions.csv`` table, push future updates and remote CLI commands over Wi-Fi or 802.11s mesh (with automatic rollback on failed boot):
+The current ESP32-S3 binary is ``0x109540`` bytes (47% free in the ``0x1f0000`` app slot of ``partitions.csv``). When 8 MB Octal PSRAM is present, ``MacRuntime`` moves off ``.dram0.bss`` into PSRAM (falling back to internal DRAM if absent). That leaves ``59975`` bytes of internal DRAM free (``31744`` bytes largest block) and all three 64 KiB dump banks clear (``safe=[b0:1 b1:1 b2:1]``).
+
+After one USB flash installs ``partitions.csv``, push updates and remote CLI commands over Wi-Fi or 802.11s mesh (with automatic rollback on failed boot):
 
 .. code-block:: sh
 
    python3 tools/ota_flash.py 192.168.10.100 build_s3/esp32-open-mac.bin
-   python3 tools/ota_flash.py 192.168.10.100 --cmd "csi status"
+   python3 tools/ota_flash.py 192.168.10.100 --cmd "sdr status"
 
-Check the linker map and ``components/`` tree to confirm zero proprietary Espressif archives are present or linked:
+Check the linker map, source tree, and ELF to confirm zero C sources, zero proprietary archives, and zero active ``tx-lab`` symbols:
 
 .. code-block:: sh
 
+   find main components -name '*.c'
    grep -E 'lib(phy|rtc|pp|net80211|core|coexist|mesh|smartconfig|espnow|btbb|btdm_app)\.a' build_s3/esp32-open-mac.map
-   grep -E 'lib(phy|rtc|pp|net80211|core|coexist|mesh|smartconfig|espnow|btbb|btdm_app)\.a' build_esp32/esp32-open-mac.map
    find components -type f \( -name '*.a' -o -name '*.bin' \)
+   xtensa-esp32s3-elf-nm -C build_s3/esp32-open-mac.elf | grep -iE '(tx_lab|TxPermit|enable_tx_hw|openmac_sdr_tx|modulate_)' | grep -v demodulate_
 
-All three commands produce no output on a clean tree.
+All four commands produce no output on a clean build.
 
 |
 
@@ -83,8 +86,8 @@ All three commands produce no output on a clean tree.
 
 |
 
-CSI sensing
------------
+Radio protocols
+---------------
 
 .. |signal-l| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/signal-light.svg#gh-light-mode-only
    :width: 20
@@ -106,8 +109,144 @@ CSI sensing
    :width: 20
 .. |topology-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/topology-dark.svg#gh-dark-mode-only
    :width: 20
+.. |globe-l| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/globe-light.svg#gh-light-mode-only
+   :width: 20
+.. |globe-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/globe-dark.svg#gh-dark-mode-only
+   :width: 20
+.. |phone-l| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/phone-light.svg#gh-light-mode-only
+   :width: 20
+.. |phone-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/phone-dark.svg#gh-dark-mode-only
+   :width: 20
+.. |bolt-l| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/bolt-light.svg#gh-light-mode-only
+   :width: 20
+.. |bolt-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/bolt-dark.svg#gh-dark-mode-only
+   :width: 20
+.. |cpu-l| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/cpu-light.svg#gh-light-mode-only
+   :width: 20
+.. |cpu-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/cpu-dark.svg#gh-dark-mode-only
+   :width: 20
+.. |monitor-l| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/monitor-light.svg#gh-light-mode-only
+   :width: 20
+.. |monitor-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/monitor-dark.svg#gh-dark-mode-only
+   :width: 20
 
-On ESP32-S3, ``main/csi.c`` and ``main/aquila_stream.c`` extract raw LLTF and HT-LTF subcarriers inline from RX DMA buffers with zero blobs. They latch per-frame RX AGC gain, read hardware CFO and 1 us timestamps, lock baseband RX gain, and stream ``AQCI`` v1.1 UDP datagrams to Aquila (see `docs/guides/csi-sensing.md <docs/guides/csi-sensing.md>`_).
+The ESP32-S3 RFPLL tunes across roughly 2.0 to 2.8 GHz (via the normal and 5/6 divider) with a 16 MS/s baseband dump engine. Protocols outside that range keep full DSP and framing in ``no_std`` Rust crates verified on synthetic host I/Q, and their CLI ``scan`` commands reject unsupported native RF tuning.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 18 22 38
+
+   * - Crate
+     - RF range
+     - ESP32-S3 native RF
+     - Scope
+   * - |wifi-l| |wifi-d| ``rust_crate`` / ``openmac-wifi``
+     - 2.4 GHz ISM
+     - Supported (TX+RX)
+     - STA, SoftAP, AP+STA, encrypted 802.11s mesh, HT20/HT40, A-MPDU/BA.
+   * - |bolt-l| |bolt-d| ``openmac-ble``
+     - 2.4 GHz ISM
+     - Supported (TX+RX)
+     - RW-BLE 5.0 controller, connectable peripheral, GATT server, Coex PTI.
+   * - |signal-l| |signal-d| ``openmac-lte``
+     - B1/B7/B40/B41 (B3 host)
+     - B40/B41/B7 DL+UL; B1 DL
+     - PSS/SSS, 1/2/4-port ``PBCH/MIB``, ``PCFICH``/``PDCCH``/``PDSCH``, SoftSIM Milenage/EEA2/EIA2, L2/L3 UPER/NAS/IP, UL PHY (``PRACH``, ``SC-FDMA``, ``PUCCH``, ``PUSCH``, 4 ms ``HARQ``).
+   * - |pulse-l| |pulse-d| ``openmac-elrs``
+     - 2.4 GHz; 433/868/915 MHz
+     - 2.4 GHz only
+     - LoRa CSS (SF5 to SF10), FLRC (0.65/1.3 Mbps), FHSS, CRC-14/8/16, OTA codecs.
+   * - |sliders-l| |sliders-d| ``openmac-rc``
+     - 2.4 GHz ISM
+     - Supported
+     - Zero-float DSMX (PN64), FASST (7ch/Multi), Flysky AFHDS-2A, FrSky ACCST D16, and ``RcAutoScanner``.
+   * - |cpu-l| |cpu-d| ``openmac-ism24``
+     - 2.4 GHz ISM
+     - Supported
+     - Nordic ESB (1/2 Mbps, DPL, CRC-8/16, ACK payload) and ANT+ (Broadcast/Ack/Burst, HR, Bike Power, Speed/Cadence).
+   * - |globe-l| |globe-d| ``openmac-ntn``
+     - n256 S-band; L-band MSS
+     - n256 DL (2170 to 2200 MHz)
+     - WGS-84 Kepler Doppler/drift/TA engine, Rel-17 ``SIB19`` UPER, ``BCH(31,21)`` MSS DQPSK burst modem.
+   * - |phone-l| |phone-d| ``openmac-dect``
+     - 1880 to 1930 MHz
+     - Host I/Q only
+     - 1.152 Mbit/s GFSK, 24-slot 10 ms TDMA, ``R-CRC-16``/``X-CRC-4``, Q/N/P/M/C mux, RFPI.
+   * - |monitor-l| |monitor-d| ``openmac-dvbt``
+     - 174 to 862 MHz
+     - Host I/Q (or downconverter)
+     - ETSI EN 300 744 2K/8K COFDM, TPS ``BCH(67,53)``, punctured Viterbi (1/2 to 7/8), Forney, ``RS(204,188)``, MPEG-TS sync. Baseband rates (6.857, 8.000, 9.143 MS/s) fit the 16 MS/s dump engine.
+
+|
+
+.. raw:: html
+
+   <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-dark.svg"><img alt="" src="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-light.svg" width="50%"></picture></p>
+
+|
+
+SDR, LTE and BLE
+----------------
+
+On ESP32-S3, ``openmac-sdr`` reserves Bank 1 and Bank 2 (``0x3fcc0000..0x3fce0000``, 128 KiB) for gapless dual-bank ping-pong capture at 16 MS/s. IRAM SWAR ``Boxcar8`` decimation writes into 8 MB Octal PSRAM, followed by Catmull-Rom 24:25 resampling to 1.92 MS/s. ``DUMP_CONFIG_IQ`` delivers spectrally inverted baseband (``I - jQ``), so the capture path negates ``q`` once.
+
+BLE advertising retunes the shared RFPLL every ~50 ms. Run ``ble gatt off`` before off-channel SDR or LTE captures, then restore ``sdr freq 2412`` and ``ble gatt on OpenMAC-BLE``.
+
+.. code-block:: text
+
+   ble gatt off
+   sdr status
+   lte mib 2160 30
+   lte loopback
+   rc scan 2440 20
+   sdr freq 2412
+   ble gatt on OpenMAC-BLE
+
+On the Brisbane bench (ESP32-S3R8 rev v0.2, zero modem, zero blobs), ``lte mib 2160 30`` decodes live 4-port Band 1 FDD ``PCI 151`` on attempt 1 (``bw=100PRB``, ``ports=4``, ``phich=norm/1/6``, ``snr=7.6dB``, ``overruns=0``). ``lte loopback`` finishes real-crypto Milenage, ``AUTS`` resync, ``EEA2``/``EIA2``, UDP, and TCP loopback in 34 ms. ``rc scan 2440 20`` completes in 221 ms.
+
+``PCI 151`` and ``PCI 246`` are 20 MHz (``100 PRB``) cells, so their ``PDCCH`` spans beyond the 16 MS/s dump engine and ``lte sib`` reports that limit instead of faking a decode. Weaker ``2120 MHz PCI 246`` (``-37.4 dBFS``) currently reports positive SNR after timing-slope derotation but misses ``PBCH`` at the bench antenna position. ``lte0`` stays ``down`` / ``0.0.0.0`` with raw IPv4 packets buffered in 4-slot PSRAM rings until a bearer attaches and a raw L3 netstack replaces the Wi-Fi Ethernet netstack (``CONFIG_LWIP_PPP_SUPPORT`` is off).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 38 62
+
+   * - Command
+     - Purpose
+   * - |sliders-l| |sliders-d| ``sdr status`` / ``freq <mhz>`` / ``ring [ms]``
+     - Inspect RAM/banks/CTDO state, tune the RFPLL with ``FastLockCache``, or probe Bank 2 ownership.
+   * - |signal-l| |signal-d| ``sdr lte <mhz> [bursts]`` / ``sdr ctdo apply``
+     - Passive PSS/SSS scan into PSRAM and apply crystal-offset corrections to 85 hardware frequency-memory slots.
+   * - |signal-l| |signal-d| ``lte mib <mhz> [ms]`` / ``lte sib <mhz> [ms]``
+     - Dual-bank ping-pong ``PBCH/MIB`` decode and ``SIB1/SIB2`` decode (when ``dl_bw_prb <= 50``).
+   * - |cpu-l| |cpu-d| ``lte bands`` / ``lte status`` / ``lte loopback``
+     - List B1/B3/B7/B40/B41 support, inspect bearer state, or run on-device Milenage/EEA2/EIA2/UDP/TCP loopback.
+   * - |cpu-l| |cpu-d| ``lte sim status|load|save|clear`` / ``lte netif status|init``
+     - Manage RAM/NVS SoftSIM profiles (``k`` and ``opc`` redacted) and initialise the ``lte0`` ``esp_netif`` bridge.
+   * - |pulse-l| |pulse-d| ``elrs status|bands|scan <mhz> [ms]``
+     - 2.4 GHz LoRa/FLRC scan; rejects 433, 868, and 915 MHz native tuning.
+   * - |sliders-l| |sliders-d| ``rc status|scan <mhz> [ms]``
+     - 2.4 GHz auto-scan across DSMX, FASST, AFHDS-2A, and FrSky ACCST D16.
+   * - |cpu-l| |cpu-d| ``ism status|esb <mhz> [1|2] [ms]|ant [ch] [ms]``
+     - 2.4 GHz Nordic ESB (1/2 Mbps) and ANT+ capture.
+   * - |globe-l| |globe-d| ``ntn status|bands|orbit <preset> <mhz>|scan <mhz> [ms]``
+     - Orbit Doppler/RTT calculator (LEO/MEO/GEO) and n256 S-band scan; rejects L-band.
+   * - |phone-l| |phone-d| ``dect bands|scan`` / ``dvbt bands|scan``
+     - Print band/baseband metadata and reject native RF tuning outside 2.0 to 2.8 GHz.
+   * - |bolt-l| |bolt-d| ``ble gatt on [name]|off`` / ``ble status``
+     - Start or stop the pure-Rust BLE 5.0 GATT peripheral and inspect IRQ counters.
+
+|
+
+.. raw:: html
+
+   <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-dark.svg"><img alt="" src="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-light.svg" width="50%"></picture></p>
+
+|
+
+CSI sensing
+-----------
+
+On ESP32-S3, ``rust/openmac-csi`` extracts raw LLTF and HT-LTF subcarriers inline from RX DMA buffers with zero blobs. It latches per-frame RX AGC gain, reads hardware CFO and 1 us timestamps, locks baseband RX gain, and streams ``AQCI`` v1.1 UDP datagrams to Aquila (see `docs/guides/csi-sensing.md <docs/guides/csi-sensing.md>`_).
 
 .. code-block:: text
 
@@ -146,7 +285,7 @@ On ESP32-S3, ``main/csi.c`` and ``main/aquila_stream.c`` extract raw LLTF and HT
 ESPHome
 -------
 
-The ``openmac_wifi`` external component lives in `belikh/esphome-components <https://github.com/belikh/esphome-components>`_ and wires ``esp_wifi``, ``esp_phy``, ``80211_mac_rust``, and the HAL into ESPHome ``esp-idf`` builds with ``CONFIG_APP_NO_BLOBS=y``. Ready-to-compile device configurations sit in `esphome/esp32s3-openmac.yaml <esphome/esp32s3-openmac.yaml>`_ and `esphome/esp32-openmac.yaml <esphome/esp32-openmac.yaml>`_.
+The ``openmac_wifi`` external component lives in `belikh/esphome-components <https://github.com/belikh/esphome-components>`_ and wires ``esp_wifi``, ``esp_phy``, ``80211_mac_rust``, and the HAL into ESPHome ``esp-idf`` builds with ``CONFIG_APP_NO_BLOBS=y``. Ready-to-compile configurations sit in `esphome/esp32s3-openmac.yaml <esphome/esp32s3-openmac.yaml>`_ and `esphome/esp32-openmac.yaml <esphome/esp32-openmac.yaml>`_.
 
 .. code-block:: yaml
 
@@ -159,7 +298,7 @@ The ``openmac_wifi`` external component lives in `belikh/esphome-components <htt
      ampdu: true
      hw_crypto: true
 
-Run ``esphome compile esphome/esp32s3-openmac.yaml`` with ESP-IDF v5.5.2 and the ``+esp`` Rust toolchain sourced. Root `esp32-wifi.yaml <esp32-wifi.yaml>`_ is the ``svdtools`` SVD register patch for ``esp32.svd`` and stays separate from ESPHome.
+Run ``esphome compile esphome/esp32s3-openmac.yaml`` with ESP-IDF v5.5.2 and the ``+esp`` Rust toolchain sourced. Root `esp32-wifi.yaml <esp32-wifi.yaml>`_ is the ``svdtools`` SVD register patch for ``esp32.svd``. The CI ``esphome-check`` job currently fails on ``undefined reference to '__wrap_esp_log_format'`` inside the external ``belikh/esphome-components`` repository.
 
 |
 
@@ -197,7 +336,7 @@ Configuration
 .. |esp-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/esphome-dark.svg#gh-dark-mode-only
    :width: 20
 
-Set startup defaults with ``idf.py menuconfig`` under *OpenMAC Network & Mesh Configuration*, or switch modes at runtime over the serial console CLI (``mode``, ``sta``, ``connect``, ``ap``, ``scan``, ``chan``, ``mesh``, ``ping``, ``csi``) and ``esp_wifi`` APIs.
+Set startup defaults with ``idf.py menuconfig`` under *OpenMAC Network & Mesh Configuration*, or switch at runtime over the serial console CLI (``mode``, ``sta``, ``connect``, ``ap``, ``scan``, ``chan``, ``mesh``, ``ping``, ``csi``, ``ble``, ``sdr``, ``lte``, ``elrs``, ``rc``, ``ism``, ``ntn``, ``dect``, ``dvbt``).
 
 .. list-table::
    :header-rows: 1
@@ -259,17 +398,14 @@ Set startup defaults with ``idf.py menuconfig`` under *OpenMAC Network & Mesh Co
 Test
 ----
 
-Run both the Rust MAC simulation suite and the C host suite (ASan and UBSan enabled):
+Run the workspace host suite across default features (279 tests) and ``--all-features`` (305 tests, including ``tx-lab`` synthetic I/Q loopbacks):
 
 .. code-block:: sh
 
-   # Rust MAC unit and simulation tests
-   IDF_PATH=/path/to/esp-idf cargo test --manifest-path components/80211_mac_rust/rust_crate/Cargo.toml
+   IDF_PATH=/path/to/esp-idf cargo test --workspace
+   IDF_PATH=/path/to/esp-idf cargo test --workspace --all-features
 
-   # C host unit tests (test_coex_pti, test_phy_s3, test_phy_esp32, test_hardware_mmio, test_esp_wifi_shim, test_csi_aqci, test_ota_server)
-   cmake -S tests/host -B build_host -DIDF_PATH="$IDF_PATH"
-   cmake --build build_host -j
-   ctest --test-dir build_host --output-on-failure
+All 18 Rust workspace crates compile without ``std`` on Xtensa (``xtensa-esp32s3-none-elf``).
 
 .. raw:: html
 
@@ -336,10 +472,6 @@ Layout
    :width: 20
 .. |router-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/router-dark.svg#gh-dark-mode-only
    :width: 20
-.. |check-l| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/check-light.svg#gh-light-mode-only
-   :width: 20
-.. |check-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/check-dark.svg#gh-dark-mode-only
-   :width: 20
 .. |file-l| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/file-light.svg#gh-light-mode-only
    :width: 20
 .. |file-d| image:: https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/icon/file-dark.svg#gh-dark-mode-only
@@ -352,19 +484,25 @@ Layout
    * - Path
      - Contents
    * - |rust-l| |rust-d| ``components/80211_mac_rust/``
-     - Complete Rust 802.11 MAC (STA, AP, AP+STA, 802.11s mesh, SAE/AMPE/RSNA, rate control, A-MPDU/BA), C–Rust FFI, and MbedTLS crypto FFI.
-   * - |signal-l| |signal-d| ``components/esp_phy/``
-     - Open-source PHY implementations for ``esp32s3`` (including ``phy_s3_rx_gain.c``) and ``esp32`` with mask ROM bindings.
-   * - |wifi-l| |wifi-d| ``components/esp_wifi/``
-     - Clean-room ``esp_wifi`` and ``esp_netif`` compatibility layer for standalone apps and ESPHome.
-   * - |router-l| |router-d| ``main/``
-     - MAC/WDEV bring-up (``hwinit.c``), DMA/TX/RX/crypto driver (``hardware.c``), PTI coex (``coex*.c``), CSI capture (``csi.c``), ``AQCI`` v1.1 streamer (``aquila_stream.c``), A/B HTTP OTA (``ota_server.c``), netif glue, and serial CLI.
+     - Complete Rust 802.11 MAC (STA, AP, AP+STA, 802.11s mesh, SAE/AMPE/RSNA, rate control, A-MPDU/BA), C-Rust FFI, and MbedTLS crypto FFI.
+   * - |signal-l| |signal-d| ``rust/openmac-phy/``, ``openmac-hal/``
+     - Pure-Rust ESP32-S3 and ESP32 PHYs, DMA/TX/RX/crypto driver, and mask ROM bindings.
+   * - |wifi-l| |wifi-d| ``rust/openmac-wifi/``, ``openmac-coex/``, ``openmac-csi/``
+     - Clean-room ``esp_wifi`` shims, hardware Coex PTI, inline CSI extraction, and ``AQCI`` v1.1 streamer.
+   * - |bolt-l| |bolt-d| ``rust/openmac-ble/``
+     - Pure-Rust RW-BLE 5.0 controller, ``btbb`` init, and connectable GATT server.
+   * - |cpu-l| |cpu-d| ``rust/openmac-sdr/``, ``openmac-lte/``
+     - Dual-bank ping-pong SDR HAL, CTDO, ``tx-lab`` gate, LTE DL/UL PHY, SoftSIM Milenage/EEA2/EIA2, and UE L2/L3 stack.
+   * - |globe-l| |globe-d| ``rust/openmac-{elrs,rc,ism24,dect,ntn,dvbt}/``
+     - Six zero-dependency ``no_std`` multi-protocol PHY/MAC crates.
+   * - |router-l| |router-d| ``rust/openmac-app/``, ``openmac-firmware/``
+     - Serial CLI (``lte_cli.rs``, ``radio_cli.rs``), ``lte0`` netif bridge, A/B HTTP OTA server, and firmware crate root.
+   * - |file-l| |file-d| ``main/``, ``components/esp_phy/``, ``components/esp_wifi/``
+     - Public headers, Kconfig, and CMake shims only (zero ``.c`` source files).
    * - |sliders-l| |sliders-d| ``tools/ota_flash.py``
-     - Host CLI for SHA-256 verified A/B OTA updates, status queries, and remote commands (direct or via SSH jump host).
+     - Host CLI for SHA-256 verified A/B OTA updates, status queries, and remote commands.
    * - |esp-l| |esp-d| ``esphome/``
      - ESPHome ``esp-idf`` configs referencing ``openmac_wifi`` in ``belikh/esphome-components``.
-   * - |check-l| |check-d| ``tests/host/``
-     - Host CMake test suite running PHY, coex, hardware MMIO, and ``esp_wifi`` shim tests under ASan and UBSan.
    * - |topology-l| |topology-d| ``docs-src/``, ``docs/``
      - Project documentation built with ``jupiter-docs`` and published to ``docs.jupiter.au``.
    * - |file-l| |file-d| ``license/BLOB_AUDIT.md``
