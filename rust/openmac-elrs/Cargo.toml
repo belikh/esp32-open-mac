@@ -1,0 +1,12 @@
+[package]
+name = "openmac-elrs"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+# Off by default: gates TX framing/modulation helpers for lab/loopback use only.
+# Hardware RF emission remains separately gated by `openmac-sdr/tx-lab` and `TxPermit`.
+tx-lab = []
+
+[dependencies]

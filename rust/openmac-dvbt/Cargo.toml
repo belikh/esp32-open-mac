@@ -1,0 +1,11 @@
+[package]
+name = "openmac-dvbt"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+# Off by default: gates TX framing/modulation helpers for lab/loopback use only.
+tx-lab = []
+
+[dependencies]

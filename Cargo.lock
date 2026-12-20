@@ -239,6 +239,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "openmac-dect"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-dvbt"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-elrs"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-firmware"
 version = "0.1.0"
 dependencies = [
@@ -274,7 +286,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "openmac-ism24"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-lte"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-ntn"
 version = "0.1.0"
 
 [[package]]
@@ -283,6 +303,10 @@ version = "0.1.0"
 dependencies = [
  "openmac-idf-sys",
 ]
+
+[[package]]
+name = "openmac-rc"
+version = "0.1.0"
 
 [[package]]
 name = "openmac-sdr"
