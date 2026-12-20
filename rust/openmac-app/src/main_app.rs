@@ -649,7 +649,13 @@ pub mod device {
   sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0\n\
   sdr cap [n] [0|1|6] | spec [n] [0|1|6] | lte <mhz> | ctdo [apply] | vco\n\
   sdr probe regs | lanes | ctrl | coex | deep\n\
-  lte status | sim status|load <kv>|clear | mib <mhz> [ms] | loopback\n\
+  lte status | bands | netif status|init | sim status|save|load [kv]|clear | mib <mhz> [ms] | sib <mhz> [ms] | loopback\n\
+  elrs status | bands | scan <mhz> [ms]\n\
+  rc status | scan <mhz> [ms]\n\
+  ism status | esb <mhz> [1|2] [ms] | ant [ch] [ms]\n\
+  dect status | bands | scan\n\
+  ntn status | bands | orbit <leo600|leo1200|meo8000|geo> <freq_mhz> | scan <mhz> [ms]\n\
+  dvbt status | bands | scan\n\
   reboot\n"
                 .as_ptr(),
         );
@@ -1323,6 +1329,18 @@ pub mod device {
             cli_handle_sdr(argc, &argv);
         } else if strcmp(argv[0], c"lte".as_ptr()) == 0 {
             crate::lte_cli::device::cli_handle_lte(argc, &argv);
+        } else if strcmp(argv[0], c"elrs".as_ptr()) == 0 {
+            crate::radio_cli::device::cli_handle_elrs(argc, &argv);
+        } else if strcmp(argv[0], c"rc".as_ptr()) == 0 {
+            crate::radio_cli::device::cli_handle_rc(argc, &argv);
+        } else if strcmp(argv[0], c"ism".as_ptr()) == 0 {
+            crate::radio_cli::device::cli_handle_ism(argc, &argv);
+        } else if strcmp(argv[0], c"dect".as_ptr()) == 0 {
+            crate::radio_cli::device::cli_handle_dect(argc, &argv);
+        } else if strcmp(argv[0], c"ntn".as_ptr()) == 0 {
+            crate::radio_cli::device::cli_handle_ntn(argc, &argv);
+        } else if strcmp(argv[0], c"dvbt".as_ptr()) == 0 {
+            crate::radio_cli::device::cli_handle_dvbt(argc, &argv);
         } else if strcmp(argv[0], c"reboot".as_ptr()) == 0 {
             printf(c"rebooting...\n".as_ptr());
             bindings::vTaskDelay(pd_ms_to_ticks(100));

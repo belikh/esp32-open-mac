@@ -344,8 +344,10 @@ pub fn decode_pcfich(
                     prev_h1 = h1;
                     have_prev = true;
                 } else {
+                    // TS 36.211 §6.3.4.3 2-port SFBC:
+                    //   r0 = (h0*x0 - h1*x1*) / sqrt(2),  r1 = (h0*x1 + h1*x0*) / sqrt(2)
                     let x0 = prev_h0.conj() * prev_r + h1 * r.conj();
-                    let x1 = prev_h1.conj() * prev_r - h0 * r.conj();
+                    let x1 = h0.conj() * r - prev_h1 * prev_r.conj();
                     llrs[bit_idx - 2] = x0.re;
                     llrs[bit_idx - 1] = x0.im;
                     llrs[bit_idx] = x1.re;
@@ -850,8 +852,10 @@ pub fn blind_decode_pdcch_with_regs(
                             prev_h1 = h1;
                             have_prev = true;
                         } else {
+                            // TS 36.211 §6.3.4.3 2-port SFBC:
+                            //   r0 = (h0*x0 - h1*x1*) / sqrt(2),  r1 = (h0*x1 + h1*x0*) / sqrt(2)
                             let x0 = prev_h0.conj() * prev_r + h1 * r.conj();
-                            let x1 = prev_h1.conj() * prev_r - h0 * r.conj();
+                            let x1 = h0.conj() * r - prev_h1 * prev_r.conj();
                             re_llrs[r_idx - 2] = x0.re;
                             re_llrs[r_idx - 1] = x0.im;
                             re_llrs[r_idx] = x1.re;
@@ -1053,14 +1057,15 @@ pub fn demap_pdsch_llrs(
                     if written + 2 * bps > out_llrs.len() {
                         return Err(LteError::BufferTooSmall);
                     }
-                    // Equalised Alamouti symbols (factor sqrt(2) folded into effective channel).
+                    // TS 36.211 §6.3.4.3 2-port SFBC equalised symbols
+                    // (factor sqrt(2) folded into effective channel).
                     let g_eff = max_f32(
                         0.5 * (prev_h0.norm_sq() + h1.norm_sq() + prev_h1.norm_sq() + h0.norm_sq()),
                         1.0e-8,
                     );
                     let h_eq = Complex32::new(sqrt_f32(g_eff), 0.0);
                     let x0 = (prev_h0.conj() * prev_r + h1 * r.conj()).scale(INV_SQRT2 / g_eff);
-                    let x1 = (prev_h1.conj() * prev_r - h0 * r.conj()).scale(INV_SQRT2 / g_eff);
+                    let x1 = (h0.conj() * r - prev_h1 * prev_r.conj()).scale(INV_SQRT2 / g_eff);
                     // Wait: `x0` is already divided by `g_eff` (unit gain when tx power was 1/sqrt(2));
                     // multiply back by `h_eq` so `demap_*_soft` scales correctly by SNR!
                     let y0 = x0.scale(sqrt_f32(g_eff) * 2.0);

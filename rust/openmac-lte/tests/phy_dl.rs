@@ -646,10 +646,13 @@ fn pcfich_all_cfi_and_dci_50prb_roundtrip_and_sfbc_pdsch_demap() {
                     let x0 = mod_syms[m_idx];
                     let x1 = mod_syms[m_idx + 1];
                     m_idx += 2;
+                    // TS 36.211 §6.3.4.3 2-port SFBC:
+                    //   y^(0)(2i) = x0,   y^(1)(2i)   = -x1*
+                    //   y^(0)(2i+1) = x1, y^(1)(2i+1) =  x0*
                     rx_grid[base + k0] =
-                        h0 * x0.scale(INV_SQRT2) + h1 * x1.scale(INV_SQRT2);
+                        h0 * x0.scale(INV_SQRT2) + h1 * (-x1.conj()).scale(INV_SQRT2);
                     rx_grid[base + k] =
-                        h0 * (-x1.conj()).scale(INV_SQRT2) + h1 * x0.conj().scale(INV_SQRT2);
+                        h0 * x1.scale(INV_SQRT2) + h1 * x0.conj().scale(INV_SQRT2);
                     have = false;
                 }
             }
