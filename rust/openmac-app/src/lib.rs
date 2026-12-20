@@ -131,7 +131,12 @@ pub mod ota_server;
 pub mod radio_cli;
 
 #[cfg(openmac_has_app_bindings)]
-pub use mac::*;
+pub use mac::device::*;
 #[cfg(openmac_has_app_bindings)]
-pub use main_app::*;
-pub use ota_server::*;
+pub use main_app::device::*;
+pub use ota_server::{
+    openmac_ota_consttime_eq, openmac_ota_find_header, openmac_ota_parse_hex_sha256,
+    openmac_ota_parse_request_line,
+};
+#[cfg(openmac_has_app_bindings)]
+pub use ota_server::device::*;

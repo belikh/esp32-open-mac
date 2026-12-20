@@ -640,4 +640,33 @@ mod loopback {
         assert_eq!(hit_db.protocol, RcProtocol::Dsmx);
         assert_eq!(hit_db.tx_id, u32::from_be_bytes(mfg));
     }
+
+    #[test]
+    fn find_and_read_skips_silence_and_decodes_weak_signal() {
+        let fs = 4_000_000u32;
+        let freq = 2450u16;
+        let permit = lab_permit(freq);
+        let tx_id = 0x55AA_1234;
+        let pkt = Afhds2aPacket::Sticks {
+            tx_id,
+            rx_id: 0x2233_4455,
+            channels_us: [1500; 14],
+            failsafe: false,
+            seq: 9,
+        };
+        let wire = afhds2a::encode_wire(&pkt, &permit).unwrap();
+        let mut iq = vec![IqSample::zero(); 3500];
+        // Amplitude = 10 (power = 100, ~ -34 dBFS on 10-bit IQ, -70 dBFS on 16-bit IQ).
+        let n = afhds2a::modulate_wire_iq(&wire, fs, 10, false, &permit, &mut iq).unwrap();
+        let mut padded = vec![IqSample::zero(); 2000];
+        padded.extend_from_slice(&iq[..n]);
+        padded.extend_from_slice(&[IqSample::zero(); 2000]);
+
+        let mut rx = Afhds2aReceiver::new();
+        let rep = rx.process_iq(&padded, fs, false).expect("weak AFHDS-2A");
+        assert_eq!(rep.packet, pkt);
+
+        let quiet = vec![IqSample::new(1, -1); 8000];
+        assert!(rx.process_iq(&quiet, fs, false).is_err());
+    }
 }

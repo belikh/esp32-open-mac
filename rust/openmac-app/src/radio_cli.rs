@@ -1243,11 +1243,12 @@ pub mod device {
             }
             for bw in [DvbtBandwidth::Bw6M, DvbtBandwidth::Bw7M, DvbtBandwidth::Bw8M] {
                 let fs = bw.sample_rate_hz();
+                let fs_ksps = fs.saturating_add(500) / 1_000;
                 printf(
                     c"  BW=%luMHz fs=%lu.%03lu MS/s fits_16msps=%d\n".as_ptr(),
                     (bw.bandwidth_hz() / 1_000_000) as c_ulong,
-                    (fs / 1_000_000) as c_ulong,
-                    ((fs % 1_000_000) / 1_000) as c_ulong,
+                    (fs_ksps / 1_000) as c_ulong,
+                    (fs_ksps % 1_000) as c_ulong,
                     if bw.baseband_fits_esp32s3_dump_engine() { 1 } else { 0 } as c_int,
                 );
             }

@@ -36,8 +36,41 @@ pub const N_CS_RESTRICTED_839: [u16; 15] = [
 /// 3GPP TS 36.211 Table 5.7.2-3 `N_CS` values for Format `4` (`0..=6`).
 pub const N_CS_FORMAT4_139: [u16; 7] = [2, 4, 6, 8, 10, 12, 15];
 
-/// Verified leading physical roots from 3GPP TS 36.211 Table 5.7.2-4 (`N_ZC = 839`).
-const TABLE_5_7_2_4_PREFIX: [u16; 6] = [129, 710, 140, 699, 120, 719];
+/// Even-indexed physical roots from 3GPP TS 36.211 Table 5.7.2-4 (`N_ZC = 839`, all `838`
+/// logical indices `0..=837`). Every consecutive pair satisfies `u_{2i+1} = 839 - u_{2i}`
+/// (verified against ETSI TS 136 211 V8.9.0 Table 5.7.2-4), halving `.rodata` to `838` bytes.
+const TABLE_5_7_2_4_EVEN: [u16; 419] = [
+    129, 140, 120, 210, 168,  84, 105,  93,  70,  60,   2,   1,  56, 112,
+    148,  80,  42,  40,  35,  73, 146,  31,  28,  30,  27,  29,  24,  48,
+     68,  74, 178, 136,  86,  78,  43,  39,  20,  21,  95, 202, 190, 181,
+    137, 125, 151, 217, 128, 142, 122, 203, 118, 110,  89, 103,  61,  55,
+     15,  14,  12,  23,  34,  37,  46, 207, 179, 145, 130, 223, 228, 227,
+    132, 133, 143, 135, 161, 201, 173, 106,  83,  91,  66,  53,  10,   9,
+      7,   8,  16,  47,  64,  57, 104, 101, 108, 208, 184, 197, 191, 121,
+    141, 149, 216, 218, 152, 144, 134, 138, 199, 162, 176, 119, 158, 164,
+    174, 171, 170,  87, 169,  88, 107,  81,  82, 100,  98,  71,  59,  65,
+     50,  49,  26,  17,  13,   6,   5,  33,  51,  75,  99,  96,  97, 166,
+    172, 175, 187, 163, 185, 200, 114, 189, 115, 194, 195, 192, 182, 157,
+    156, 211, 154, 123, 139, 212, 153, 213, 215, 150, 225, 224, 221, 220,
+    127, 147, 124, 193, 205, 206, 116, 160, 186, 167,  79,  85,  77,  92,
+     58,  62,  69,  54,  36,  32,  25,  18,  11,   4,   3,  19,  22,  41,
+     38,  44,  52,  45,  63,  67,  72,  76,  94, 102,  90, 109, 165, 111,
+    209, 204, 117, 188, 159, 198, 113, 183, 180, 177, 196, 155, 214, 126,
+    131, 219, 222, 226, 230, 232, 262, 252, 418, 416, 413, 411, 376, 395,
+    283, 285, 379, 390, 363, 384, 388, 386, 361, 387, 360, 310, 354, 328,
+    315, 337, 349, 335, 324, 323, 320, 334, 359, 295, 385, 292, 291, 381,
+    399, 380, 397, 369, 377, 410, 407, 281, 414, 247, 277, 271, 272, 264,
+    259, 237, 239, 244, 243, 275, 278, 250, 246, 417, 248, 394, 393, 370,
+    365, 300, 299, 364, 362, 298, 312, 313, 314, 353, 352, 343, 327, 350,
+    326, 319, 332, 333, 348, 347, 322, 330, 338, 341, 340, 342, 301, 366,
+    401, 371, 408, 375, 249, 269, 238, 234, 257, 273, 255, 254, 245, 251,
+    412, 372, 282, 403, 396, 392, 391, 382, 389, 294, 297, 311, 344, 345,
+    318, 331, 325, 321, 346, 339, 351, 306, 289, 400, 378, 374, 415, 270,
+    241, 231, 260, 268, 276, 409, 398, 290, 304, 308, 358, 316, 293, 288,
+    284, 368, 253, 256, 263, 242, 274, 402, 383, 357, 329, 317, 307, 286,
+    287, 266, 261, 236, 303, 356, 355, 405, 404, 406, 235, 267, 302, 309,
+    265, 233, 367, 296, 336, 305, 373, 280, 279, 419, 240, 258, 229,
+];
 
 /// LTE PRACH preamble format (TS 36.211 Table 5.7.1-1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,17 +311,22 @@ pub const fn logical_to_physical_root_format4(logical_idx: u16) -> Option<u16> {
 
 /// Maps a logical root sequence index to physical root `u` (`1..N_ZC`).
 ///
-/// Format `4` covers the full `0..138` table; Formats `0..=3` map the verified leading entries
-/// (`0..=5`) of TS 36.211 Table 5.7.2-4 and return `Err(LteError::Unsupported)` beyond that
-/// (use [`PrachRootSpec::Physical`] to address arbitrary physical roots directly).
+/// Format `4` covers the full `0..138` range (TS 36.211 Table 5.7.2-5); Formats `0..=3` cover
+/// the full `0..838` range (TS 36.211 Table 5.7.2-4 via conjugate-pair compression).
 pub fn logical_to_physical_root(format: PrachFormat, logical_idx: u16) -> LteResult<u16> {
     if format == PrachFormat::Format4 {
         return logical_to_physical_root_format4(logical_idx).ok_or(LteError::InvalidArg);
     }
-    TABLE_5_7_2_4_PREFIX
-        .get(logical_idx as usize)
+    let idx = logical_idx as usize;
+    let even = TABLE_5_7_2_4_EVEN
+        .get(idx / 2)
         .copied()
-        .ok_or(LteError::Unsupported)
+        .ok_or(LteError::InvalidArg)?;
+    if idx & 1 == 0 {
+        Ok(even)
+    } else {
+        Ok((PRACH_N_ZC_LONG as u16) - even)
+    }
 }
 
 /// Modular inverse `a^-1 mod m` for odd prime `m` (extended Euclidean algorithm).

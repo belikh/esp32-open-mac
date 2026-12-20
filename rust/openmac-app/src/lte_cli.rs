@@ -1188,6 +1188,7 @@ pub mod device {
 
             let mut decoded = None;
             let mut tries = 0u32;
+            let mut last_err = LteError::NotFound;
             if obs.duplex == LteDuplex::Fdd {
                 // FDD normal-CP PSS useful symbol starts at sample 832 in subframe 0 and subframe 5.
                 // Step by 9,600 (5 ms) so both phases are checked even if sf0/sf5 swapped.
@@ -1208,14 +1209,19 @@ pub mod device {
                         if tries % 5 == 0 {
                             bindings::vTaskDelay(1);
                         }
-                        if let Ok(mut res) = decode_mib_from_stream(
+                        match decode_mib_from_stream(
                             &lte[off..off + SUBFRAME_SAMPLES_1P92M],
                             obs.pci,
                             obs.cfo_hz as f32,
                         ) {
-                            res.subframe0_offset = off;
-                            decoded = Some(res);
-                            break 'search;
+                            Ok(mut res) => {
+                                res.subframe0_offset = off;
+                                decoded = Some(res);
+                                break 'search;
+                            }
+                            Err(e) => {
+                                last_err = e;
+                            }
                         }
                     }
                     sf_base += 9_600;
@@ -1227,14 +1233,19 @@ pub mod device {
                 {
                     bindings::vTaskDelay(1);
                     tries += 1;
-                    if let Ok(mut res) = decode_mib_from_stream(
+                    match decode_mib_from_stream(
                         &lte[chunk..chunk + 2 * SUBFRAME_SAMPLES_1P92M],
                         obs.pci,
                         obs.cfo_hz as f32,
                     ) {
-                        res.subframe0_offset += chunk;
-                        decoded = Some(res);
-                        break;
+                        Ok(mut res) => {
+                            res.subframe0_offset += chunk;
+                            decoded = Some(res);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e;
+                        }
                     }
                     chunk += SUBFRAME_SAMPLES_1P92M;
                 }
@@ -1276,13 +1287,19 @@ pub mod device {
                     return;
                 }
                 None => {
+                    // `openmac_sdr::runtime` does not expose an active CTDO getter yet, so
+                    // report the cell's measured residual correction (`obs.xtal_ppb`).
                     printf(
-                        c"lte mib [%lu/3]: FAIL (PBCH/MIB not decoded after %lu tries; pci=%u cfo=%ldHz overruns=%lu dt=%lu ms cli_hwm=%lu)\n"
+                        c"lte mib [%lu/3]: FAIL (PBCH/MIB err=%s after %lu tries; pci=%u cfo_hz=%ld pwr_db=%d.%d corr_ppb=%ld overruns=%lu dt=%lu ms cli_hwm=%lu)\n"
                             .as_ptr(),
                         attempt as c_ulong,
+                        lte_err_name(last_err),
                         tries as c_ulong,
                         obs.pci as c_uint,
                         obs.cfo_hz as c_int,
+                        (obs.power_db_x10 / 10) as c_int,
+                        (obs.power_db_x10.unsigned_abs() % 10) as c_int,
+                        obs.xtal_ppb as c_int,
                         overruns as c_ulong,
                         dt_ms as c_ulong,
                         stack_hwm_bytes() as c_ulong,

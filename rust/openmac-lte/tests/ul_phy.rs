@@ -222,6 +222,30 @@ fn half_sc_shift_and_dmrs_sequences_are_unit_modulus_and_invertible() {
             assert!(abs_f32(s.norm() - 1.0) < 1.0e-4);
         }
     }
+    // Verify all 30 sequence groups for N_RB = 1, 2 plus ETSI TS 136 211 Table 5.5.1.2-2 spot checks.
+    for n_rb in [1usize, 2] {
+        let mut seq = vec![Complex32::ZERO; n_rb * N_SC_RB];
+        for u in 0..30u8 {
+            ul_dmrs_base_seq(n_rb, u, 0, &mut seq).unwrap();
+            for &s in &seq {
+                assert!(abs_f32(s.norm() - 1.0) < 1.0e-4, "n_rb={n_rb} u={u}");
+            }
+        }
+    }
+    let check_phi24 = |u: u8, expected: &[i8; 24]| {
+        let mut seq = [Complex32::ZERO; 24];
+        ul_dmrs_base_seq(2, u, 0, &mut seq).unwrap();
+        for (n, &phi) in expected.iter().enumerate() {
+            let ph = (phi as f32) * (core::f32::consts::PI * 0.25);
+            let want = Complex32::from_polar(1.0, ph);
+            assert!((seq[n] - want).norm() < 1.0e-4, "PHI_24 mismatch u={u} n={n}");
+        }
+    };
+    check_phi24(2, &[3, -1, 3, 3, 1, 1, -3, 3, 3, 3, 3, 1, -1, 3, -1, 1, 1, -1, -3, -1, -1, 1, 3, 3]);
+    check_phi24(10, &[-1, 1, -3, -3, 3, -1, 3, -1, -1, -3, -3, -3, -1, -3, -3, 1, -1, 1, 3, 3, -1, 1, -1, 3]);
+    check_phi24(11, &[1, 3, 3, -3, -3, 1, 3, 1, -1, -3, -3, -3, 3, 3, -3, 3, 3, -1, -3, 3, -1, 1, -3, 1]);
+    check_phi24(12, &[1, 3, 3, 1, 1, 1, -1, -1, 1, -3, 3, -1, 1, 1, -3, 3, 3, -1, -3, 3, -3, -1, -3, -1]);
+    check_phi24(29, &[1, 1, -1, -1, -3, -1, 3, -1, 3, -1, 1, 3, 1, -1, 3, 1, 3, -3, -3, 1, -1, -1, 1, 3]);
     let (u0, _) = ul_dmrs_group_u_v(42, 0, 0, false, false, 6);
     let (u1, _) = ul_dmrs_group_u_v(42, 1, 0, false, false, 6);
     assert_eq!(u0, u1);
@@ -252,6 +276,27 @@ fn prach_zc_closed_form_dft_and_tables_match_spec() {
     assert_eq!(prach_n_cs(PrachFormat::Format4, 6, false).unwrap(), 15);
     assert_eq!(logical_to_physical_root(PrachFormat::Format0, 0).unwrap(), 129);
     assert_eq!(logical_to_physical_root(PrachFormat::Format0, 1).unwrap(), 710);
+    assert_eq!(logical_to_physical_root(PrachFormat::Format0, 5).unwrap(), 719);
+    assert_eq!(logical_to_physical_root(PrachFormat::Format0, 6).unwrap(), 210);
+    assert_eq!(logical_to_physical_root(PrachFormat::Format0, 23).unwrap(), 838);
+    assert_eq!(logical_to_physical_root(PrachFormat::Format0, 24).unwrap(), 56);
+    assert_eq!(logical_to_physical_root(PrachFormat::Format0, 136).unwrap(), 228);
+    assert_eq!(logical_to_physical_root(PrachFormat::Format0, 456).unwrap(), 230);
+    assert_eq!(logical_to_physical_root(PrachFormat::Format0, 836).unwrap(), 229);
+    assert_eq!(logical_to_physical_root(PrachFormat::Format0, 837).unwrap(), 610);
+    assert!(logical_to_physical_root(PrachFormat::Format0, 838).is_err());
+
+    // Confirm Table 5.7.2-4 is a full bijection over 1..=838 with conjugate pairs summing to 839.
+    let mut seen = [false; 839];
+    for i in 0..838u16 {
+        let u = logical_to_physical_root(PrachFormat::Format0, i).unwrap();
+        assert!((1..=838).contains(&u) && !seen[u as usize], "duplicate or invalid root at {i}: {u}");
+        seen[u as usize] = true;
+        if i % 2 == 1 {
+            let prev = logical_to_physical_root(PrachFormat::Format0, i - 1).unwrap();
+            assert_eq!(prev + u, 839, "pair sum mismatch at {i}");
+        }
+    }
     assert_eq!(logical_to_physical_root_format4(0), Some(1));
     assert_eq!(logical_to_physical_root_format4(1), Some(138));
     assert_eq!(logical_to_physical_root_format4(137), Some(70));

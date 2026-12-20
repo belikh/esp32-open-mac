@@ -892,3 +892,374 @@ fn pcfich_pdcch_dci_1a_1c_and_pdsch_sib_full_iq_roundtrip() {
         }
     }
 }
+
+#[test]
+fn pcfich_pdcch_dci_1a_1c_and_pdsch_sib_4port_sfbc_fstd_full_iq_roundtrip() {
+    use openmac_lte::phy::pdcch_pdsch::{decode_pcfich_4port, encode_dl_sib_subframe_ports};
+
+    let mut rng = Rng(0x4f07_5fbc);
+    let cp = CyclicPrefix::Normal;
+    let n_rb_dl = 6usize;
+    let n_fft = 128usize;
+    let n_sc = n_rb_dl * N_SC_RB;
+    let n_sym_sf = cp.symbols_per_subframe();
+    let sf_samples = cp.subframe_samples(n_fft);
+
+    // 1. Direct 4-port PCFICH decode for CFI = 1, 2, 3 with 4 independent channels + AWGN.
+    let pci_pcfich = 246u16;
+    for cfi in 1..=3u8 {
+        let mut syms = [Complex32::ZERO; 16];
+        encode_pcfich_symbols(cfi, pci_pcfich, 0, &mut syms).unwrap();
+        let h = [
+            Complex32::from_polar(1.0, 0.25),
+            Complex32::from_polar(0.85, -0.7),
+            Complex32::from_polar(0.92, 1.1),
+            Complex32::from_polar(0.78, -1.4),
+        ];
+        let mut rx_sym0 = vec![Complex32::ZERO; n_sc];
+        let mut rx_sym1 = vec![Complex32::ZERO; n_sc];
+        let h0_sym0 = vec![h[0]; n_sc];
+        let h1_sym0 = vec![h[1]; n_sc];
+
+        // Populate ports 2 and 3 CRS on symbol 1 so `decode_pcfich_4port` estimates them.
+        let mut crs_buf = [Complex32::ZERO; 12];
+        for port in [2u8, 3u8] {
+            let v = crs_v_offset(port, 0, 1, cp).unwrap();
+            generate_crs_symbols(pci_pcfich, 0, 1, cp, n_rb_dl, &mut crs_buf).unwrap();
+            let k_off = (v + (pci_pcfich as usize % 6)) % 6;
+            for m in 0..12 {
+                rx_sym1[6 * m + k_off] = crs_buf[m] * h[port as usize]
+                    + Complex32::new(rng.next_gauss() * 0.08, rng.next_gauss() * 0.08);
+            }
+        }
+
+        let mut idx = 0usize;
+        for &k0 in &pcfich_reg_starts(pci_pcfich, n_rb_dl) {
+            let mut prev_k = 0usize;
+            let mut prev_s = Complex32::ZERO;
+            let mut have_prev = false;
+            let mut pair_idx = 0usize;
+            for off in 0..6 {
+                let k = (k0 + off) % n_sc;
+                if is_crs_re(pci_pcfich, 0, 0, k, 4, cp) {
+                    continue;
+                }
+                let s = syms[idx];
+                idx += 1;
+                if !have_prev {
+                    prev_k = k;
+                    prev_s = s;
+                    have_prev = true;
+                } else {
+                    let (pa, pb) = if (pair_idx & 1) == 0 { (0, 2) } else { (1, 3) };
+                    rx_sym0[prev_k] = (h[pa] * prev_s - h[pb] * s.conj()).scale(INV_SQRT2)
+                        + Complex32::new(rng.next_gauss() * 0.18, rng.next_gauss() * 0.18);
+                    rx_sym0[k] = (h[pa] * s + h[pb] * prev_s.conj()).scale(INV_SQRT2)
+                        + Complex32::new(rng.next_gauss() * 0.18, rng.next_gauss() * 0.18);
+                    have_prev = false;
+                    pair_idx += 1;
+                }
+            }
+        }
+        assert_eq!(
+            decode_pcfich_4port(&rx_sym0, &rx_sym1, &h0_sym0, &h1_sym0, None, pci_pcfich, 0, n_rb_dl, cp)
+                .unwrap(),
+            cfi
+        );
+    }
+
+    // 2. Full IQ 4-port SFBC-FSTD: 4 distinct 2-tap multipath channels + CFO + AWGN.
+    let mib4 = Mib {
+        dl_bw_prb: 6,
+        phich_duration_extended: false,
+        phich_resource_raw: 0,
+        sfn_msb8: 21,
+        sfn_mod4: 3,
+        num_ant_ports: 4,
+        spare: 0,
+    };
+    let cases = [
+        (
+            151u16,
+            DciGrant {
+                format: DciFormat::Format1C,
+                rnti: SI_RNTI,
+                aggregation: 2, // 6 PRB, CFI=2, 4-port gives 3 CCEs
+                cce_start: 0,
+                prb_start: 0,
+                prb_len: 6,
+                distributed: true,
+                mcs: 7, // 208 bits (26 bytes)
+                harq_pid: 0,
+                ndi: false,
+                rv_idx: 0,
+                tpc: 0,
+                gap_value: 0,
+            },
+            Modulation::Qpsk,
+            5u8,
+            2u8,
+            140.0f32,
+        ),
+        (
+            246u16,
+            DciGrant {
+                format: DciFormat::Format1A,
+                rnti: 0x4567,
+                aggregation: 2,
+                cce_start: 0,
+                prb_start: 0,
+                prb_len: 6,
+                distributed: false,
+                mcs: 6, // 440 bits (55 bytes)
+                harq_pid: 1,
+                ndi: true,
+                rv_idx: 0,
+                tpc: 0,
+                gap_value: 0,
+            },
+            Modulation::Qam16,
+            1u8,
+            2u8,
+            -110.0f32,
+        ),
+        (
+            33u16,
+            DciGrant {
+                format: DciFormat::Format1C,
+                rnti: SI_RNTI,
+                aggregation: 1, // 6 PRB, CFI=1, 4-port gives 17 REGs = 1 CCE (tests sym 1 CRS skip)
+                cce_start: 0,
+                prb_start: 0,
+                prb_len: 6,
+                distributed: true,
+                mcs: 7, // 208 bits (26 bytes)
+                harq_pid: 0,
+                ndi: false,
+                rv_idx: 0,
+                tpc: 0,
+                gap_value: 0,
+            },
+            Modulation::Qpsk,
+            2u8,
+            1u8,
+            90.0f32,
+        ),
+    ];
+
+    let taps = [
+        (Complex32::from_polar(1.00, 0.30), Complex32::from_polar(0.20, -1.05)),
+        (Complex32::from_polar(0.88, -0.65), Complex32::from_polar(0.16, 0.85)),
+        (Complex32::from_polar(0.94, 1.15), Complex32::from_polar(0.18, -0.55)),
+        (Complex32::from_polar(0.82, -1.35), Complex32::from_polar(0.14, 1.40)),
+    ];
+
+    let mut grid4 = vec![Complex32::ZERO; 4 * n_sym_sf * n_sc];
+    let mut fft_work = vec![Complex32::ZERO; n_fft];
+    let mut regs = vec![PdcchRegCoord { sym: 0, k_start: 0 }; 180];
+    let mut wa = vec![0u8; 6144];
+    let mut wb = vec![0u8; 6148];
+    let mut wc = vec![0u8; 6148];
+    let mut wd = vec![0u8; 6148];
+    let mut e_buf = vec![0u8; 4096];
+    let mut rx_grid = vec![Complex32::ZERO; n_sym_sf * n_sc];
+    let mut h0_grid = vec![Complex32::ZERO; n_sym_sf * n_sc];
+    let mut h1_grid = vec![Complex32::ZERO; n_sym_sf * n_sc];
+    let mut llrs = vec![0.0f32; 4096];
+    let mut s0 = vec![0.0f32; 6148];
+    let mut s1 = vec![0.0f32; 6148];
+    let mut s2 = vec![0.0f32; 6148];
+    let mut ext = vec![0.0f32; 6144];
+    let mut ext_tmp = vec![0.0f32; 6144];
+    let mut alpha_cp = vec![[0.0f32; 8]; (6144 + TURBO_WIN - 1) / TURBO_WIN];
+    let mut bits_buf = vec![0u8; 6144];
+
+    for (pci, grant, modulation, sf_idx, cfi, cfo_hz) in cases {
+        let tbs_bits = grant.tbs_bits().unwrap();
+        let n_bytes = (tbs_bits + 7) / 8;
+        let mut sib_bytes = vec![0u8; n_bytes];
+        for (i, b) in sib_bytes.iter_mut().enumerate() {
+            *b = (0x5au8.wrapping_add((i as u8).wrapping_mul(29))) ^ (rng.next_bit() * 0x33);
+        }
+
+        let mut p0 = vec![Complex32::ZERO; sf_samples];
+        let mut p1 = vec![Complex32::ZERO; sf_samples];
+        let mut p2 = vec![Complex32::ZERO; sf_samples];
+        let mut p3 = vec![Complex32::ZERO; sf_samples];
+        {
+            let mut port_slices: [&mut [Complex32]; 4] = [&mut p0, &mut p1, &mut p2, &mut p3];
+            encode_dl_sib_subframe_ports(
+                &sib_bytes,
+                tbs_bits,
+                pci,
+                sf_idx,
+                cfi,
+                &mib4,
+                &grant,
+                modulation,
+                n_rb_dl,
+                n_fft,
+                cp,
+                sf_idx == 5,
+                &mut port_slices,
+                &mut grid4,
+                &mut fft_work,
+                &mut regs,
+                &mut wa,
+                &mut wb,
+                &mut wc,
+                &mut wd,
+                &mut e_buf,
+            )
+            .unwrap();
+        }
+
+        let ports = [&p0, &p1, &p2, &p3];
+        let mut combined = vec![Complex32::ZERO; sf_samples];
+        for n in 0..sf_samples {
+            let mut y = Complex32::ZERO;
+            for (p, &(h0, h1)) in taps.iter().enumerate() {
+                y += ports[p][n] * h0;
+                if n >= 1 {
+                    y += ports[p][n - 1] * h1;
+                }
+            }
+            combined[n] = y;
+        }
+        let mut iq = vec![Iq16::default(); sf_samples];
+        apply_cfo_and_quantise(&combined, cfo_hz, SAMPLE_RATE_1P92M_HZ, 5500.0, &mut iq);
+        add_awgn_iq16(&mut iq, 240.0, &mut rng);
+
+        let mut t_scratch = TurboScratch {
+            ext: &mut ext,
+            ext_tmp: &mut ext_tmp,
+            alpha_cp: &mut alpha_cp,
+        };
+        let mut out_tb = vec![0u8; n_bytes];
+        let (got_grant, meta, metrics) = decode_dl_subframe_tb(
+            &iq,
+            pci,
+            sf_idx,
+            cfo_hz,
+            SAMPLE_RATE_1P92M_HZ,
+            n_rb_dl,
+            n_fft,
+            cp,
+            &mib4,
+            &[SI_RNTI, 0x0010, 0x4567],
+            modulation,
+            sf_idx == 5,
+            &mut fft_work,
+            &mut rx_grid,
+            &mut h0_grid,
+            Some(&mut h1_grid),
+            &mut regs,
+            &mut llrs,
+            &mut s0,
+            &mut s1,
+            &mut s2,
+            &mut t_scratch,
+            &mut bits_buf,
+            &mut out_tb,
+        )
+        .unwrap();
+
+        assert_eq!(got_grant.format, grant.format);
+        assert_eq!(got_grant.rnti, grant.rnti);
+        assert_eq!(got_grant.prb_start, grant.prb_start);
+        assert_eq!(got_grant.prb_len, grant.prb_len);
+        assert_eq!(got_grant.mcs, grant.mcs);
+        assert_eq!(meta.bit_len, tbs_bits);
+        assert_eq!(meta.byte_len, n_bytes);
+        assert_eq!(out_tb, sib_bytes, "4-port SIB mismatch pci={pci} cfi={cfi} mod={modulation:?}");
+        assert!(metrics.snr_db > 10.0, "expected solid 4-port SNR, got {}", metrics.snr_db);
+    }
+
+    // 3. Verify `encode_dl_sib_subframe` flat-channel helper for 2-port and 4-port.
+    for num_ports in [2u8, 4u8] {
+        let mib = Mib {
+            num_ant_ports: num_ports,
+            ..mib4
+        };
+        let grant = DciGrant {
+            format: DciFormat::Format1C,
+            rnti: SI_RNTI,
+            aggregation: 2,
+            cce_start: 0,
+            prb_start: 0,
+            prb_len: 6,
+            distributed: true,
+            mcs: 7,
+            harq_pid: 0,
+            ndi: false,
+            rv_idx: 0,
+            tpc: 0,
+            gap_value: 0,
+        };
+        let tb: Vec<u8> = (0..26u8).map(|i| 0xc3u8.wrapping_add(i.wrapping_mul(11))).collect();
+        let mut iq = vec![Iq16::default(); sf_samples];
+        encode_dl_sib_subframe(
+            &tb,
+            208,
+            151,
+            1,
+            2,
+            &mib,
+            &grant,
+            Modulation::Qpsk,
+            n_rb_dl,
+            n_fft,
+            cp,
+            false,
+            5500.0,
+            &mut iq,
+            &mut grid4[..n_sym_sf * n_sc],
+            &mut fft_work,
+            &mut regs,
+            &mut wa,
+            &mut wb,
+            &mut wc,
+            &mut wd,
+            &mut e_buf,
+        )
+        .unwrap();
+        add_awgn_iq16(&mut iq, 200.0, &mut rng);
+
+        let mut t_scratch = TurboScratch {
+            ext: &mut ext,
+            ext_tmp: &mut ext_tmp,
+            alpha_cp: &mut alpha_cp,
+        };
+        let mut out_tb = vec![0u8; 26];
+        let (got_grant, meta, _) = decode_dl_subframe_tb(
+            &iq,
+            151,
+            1,
+            0.0,
+            SAMPLE_RATE_1P92M_HZ,
+            n_rb_dl,
+            n_fft,
+            cp,
+            &mib,
+            &[SI_RNTI],
+            Modulation::Qpsk,
+            false,
+            &mut fft_work,
+            &mut rx_grid,
+            &mut h0_grid,
+            Some(&mut h1_grid),
+            &mut regs,
+            &mut llrs,
+            &mut s0,
+            &mut s1,
+            &mut s2,
+            &mut t_scratch,
+            &mut bits_buf,
+            &mut out_tb,
+        )
+        .unwrap();
+        assert_eq!(got_grant.rnti, SI_RNTI);
+        assert_eq!(meta.bit_len, 208);
+        assert_eq!(out_tb, tb, "flat helper mismatch num_ports={num_ports}");
+    }
+}

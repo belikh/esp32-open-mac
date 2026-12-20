@@ -845,13 +845,75 @@ impl GfskDemod {
         let max_start_q8 = ((view.len().saturating_sub(2) as u32) << 8)
             .saturating_sub((total_bits.saturating_sub(1)) as u32 * sps_q8);
         let pre_len_bits = 8usize;
+        // Skip dead-air / very quiet regions (< 4 counts RMS: ~ -42 dBFS on 10-bit IQ,
+        // ~ -78 dBFS on 16-bit IQ) via integer I^2 + Q^2 before computing atan2_q15.
+        const MIN_SYNC_SAMPLE_POWER: u64 = 16;
+        let est_bits = sync_bits as usize;
+        let min_win_pow = MIN_SYNC_SAMPLE_POWER * (est_bits as u64);
+        let tail_offset_q8 = (est_bits as u32 - 1) * sps_q8;
 
         for phase in 0..phase_count {
             let phase_offset_q8 = phase * phase_step_q8 + (1u32 << 8);
-            // Rolling CFO estimate over the sync/preamble window keeps track even with large CFO.
+            // Rolling power and discriminator rings avoid recomputing I^2 + Q^2 and
+            // atan2_q15 across overlapping sync candidates (256 B stack, zero heap).
+            let mut p_ring = [0u32; 32];
+            let mut d_ring = [0i32; 32];
+            let mut p_head: usize = 0;
+            let mut p_filled: bool = false;
+            let mut win_pow_sum: u64 = 0;
+            let mut d_head: usize = 0;
+            let mut d_filled: bool = false;
             let mut pos_q8 = phase_offset_q8;
             while pos_q8 <= max_start_q8 {
-                // Step 1: fast local DC estimate over the candidate sync + preceding bits.
+                if !p_filled {
+                    win_pow_sum = 0;
+                    for (k, slot) in p_ring.iter_mut().take(est_bits).enumerate() {
+                        let si = ((pos_q8 + k as u32 * sps_q8) >> 8) as usize;
+                        let p = view.get(si).power_u64().min(u32::MAX as u64) as u32;
+                        *slot = p;
+                        win_pow_sum += p as u64;
+                    }
+                    p_head = 0;
+                    p_filled = true;
+                } else {
+                    let old_p = p_ring[p_head] as u64;
+                    let si = ((pos_q8 + tail_offset_q8) >> 8) as usize;
+                    let new_p = view.get(si).power_u64().min(u32::MAX as u64) as u32;
+                    p_ring[p_head] = new_p;
+                    win_pow_sum = win_pow_sum - old_p + new_p as u64;
+                    p_head += 1;
+                    if p_head == est_bits {
+                        p_head = 0;
+                    }
+                }
+
+                if win_pow_sum < min_win_pow {
+                    d_filled = false;
+                    let next = pos_q8.saturating_add(sps_q8);
+                    if next == pos_q8 {
+                        break;
+                    }
+                    pos_q8 = next;
+                    continue;
+                }
+
+                if !d_filled {
+                    for (k, slot) in d_ring.iter_mut().take(est_bits).enumerate() {
+                        *slot =
+                            discrim_filtered_q8(view, pos_q8 + k as u32 * sps_q8, self.half_win);
+                    }
+                    d_head = 0;
+                    d_filled = true;
+                } else {
+                    d_ring[d_head] =
+                        discrim_filtered_q8(view, pos_q8 + tail_offset_q8, self.half_win);
+                    d_head += 1;
+                    if d_head == est_bits {
+                        d_head = 0;
+                    }
+                }
+
+                // Step 1: fast local DC estimate over the cached candidate sync window.
                 let mut sum_pos: i64 = 0;
                 let mut cnt_pos: i64 = 0;
                 let mut sum_neg: i64 = 0;
@@ -859,9 +921,13 @@ impl GfskDemod {
                 let mut sum_all: i64 = 0;
                 let mut min_v: i32 = i32::MAX;
                 let mut max_v: i32 = i32::MIN;
-                let est_bits = sync_bits as usize;
-                for k in 0..est_bits {
-                    let v = discrim_filtered_q8(view, pos_q8 + k as u32 * sps_q8, self.half_win);
+                let mut idx = d_head;
+                for _ in 0..est_bits {
+                    let v = d_ring[idx];
+                    idx += 1;
+                    if idx == est_bits {
+                        idx = 0;
+                    }
                     sum_all += v as i64;
                     if v < min_v {
                         min_v = v;
@@ -879,21 +945,28 @@ impl GfskDemod {
                     (sum_all / est_bits as i64) as i32
                 };
 
-                // Quick sync correlation under rough_dc.
+                // Quick sync correlation under rough_dc using the cached values.
                 let mut rx_sync: u32 = 0;
-                for k in 0..est_bits {
-                    let v =
-                        discrim_filtered_q8(view, pos_q8 + k as u32 * sps_q8, self.half_win)
-                            - rough_dc;
+                let mut idx = d_head;
+                for _ in 0..est_bits {
+                    let v = d_ring[idx] - rough_dc;
+                    idx += 1;
+                    if idx == est_bits {
+                        idx = 0;
+                    }
                     rx_sync = (rx_sync << 1) | ((v >= 0) as u32);
                 }
                 let sync_err = (rx_sync ^ target_sync).count_ones() as u8;
                 if sync_err <= max_sync_errors {
                     // Refine DC offset using known sync-word bit polarities (immune to skew!).
+                    let mut idx = d_head;
                     for k in 0..est_bits {
                         let expected_bit = (target_sync >> (est_bits - 1 - k)) & 1;
-                        let v =
-                            discrim_filtered_q8(view, pos_q8 + k as u32 * sps_q8, self.half_win);
+                        let v = d_ring[idx];
+                        idx += 1;
+                        if idx == est_bits {
+                            idx = 0;
+                        }
                         if expected_bit != 0 {
                             sum_pos += v as i64;
                             cnt_pos += 1;

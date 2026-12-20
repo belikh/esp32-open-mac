@@ -2,16 +2,19 @@
 //! - `PCFICH` (`CFI = 1..=3`) encoder & decoder
 //! - `PHICH` REG reservation helper
 //! - `PDCCH` REG/CCE interleaver & blind decoder (`DCI 1A` and `DCI 1C`)
-//! - `PDSCH` QPSK / 16QAM soft LLR demapper (1-port MRC & 2-port SFBC), PRB extractor,
-//!   Turbo decoder, and CRC-24A verifier
-//! - Test/loopback helper [`encode_dl_sib_subframe`] for bit-exact full-IQ subframe roundtrips.
+//! - `PDSCH` QPSK / 16QAM soft LLR demapper (1-port MRC, 2-port SFBC & 4-port SFBC-FSTD),
+//!   PRB extractor, Turbo decoder, and CRC-24A verifier
+//! - Test/loopback helpers [`encode_dl_sib_subframe`] and [`encode_dl_sib_subframe_ports`] for
+//!   bit-exact full-IQ subframe roundtrips.
 
 use crate::phy::crs::{
-    crs_v_offset, estimate_subframe_channel, generate_crs_symbols, is_crs_re, ChannelMetrics,
-    GoldSeq,
+    atan2_f32, crs_c_init, crs_v_offset, estimate_subframe_channel, generate_crs_symbols,
+    is_crs_re, ChannelMetrics, GoldSeq, N_RB_MAX_DL,
 };
 use crate::phy::fft::{ofdm_demod_symbol_iq16, ofdm_mod_symbol, CyclicPrefix, N_SC_RB};
-use crate::phy::math::{abs_f32, clamp_f32, max_f32, sqrt_f32, Complex32, INV_SQRT2};
+use crate::phy::math::{
+    abs_f32, clamp_f32, log10_f32, max_f32, sqrt_f32, Complex32, INV_SQRT2,
+};
 use crate::phy::pbch::Mib;
 use crate::phy::turbo::{
     crc24a_bits, rate_dematch_turbo, rate_match_turbo, select_code_block_size, turbo_decode,
@@ -301,6 +304,291 @@ pub fn encode_pcfich_symbols(
     Ok(())
 }
 
+/// Coherence threshold matching `crs.rs` for timing-offset phase-slope compensation.
+const TIMING_SLOPE_COHERENCE_MIN: f32 = 0.35;
+
+/// FFT bin coordinate relative to DC (`bin 0`), skipping the null DC subcarrier.
+#[inline]
+const fn rel_fft_bin(k: usize, half_sc: usize) -> i32 {
+    if k < half_sc {
+        (k as i32) - (half_sc as i32)
+    } else {
+        (k as i32) - (half_sc as i32) + 1
+    }
+}
+
+/// Estimates residual time-direction phase delta across `last_crs` symbols from `h0_sym0`
+/// and `h0_last` (matches `pbch.rs::estimate_time_phase_delta` for arbitrary bandwidths).
+fn estimate_time_phase_delta_slice(h_sym0: &[Complex32], h_last: &[Complex32]) -> f32 {
+    let n_sc = h_sym0.len().min(h_last.len());
+    if n_sc <= 6 {
+        return 0.0;
+    }
+    let mut d_time = Complex32::ZERO;
+    let mut p_time = 0.0f32;
+    for k in 3..(n_sc - 3) {
+        d_time += h_last[k] * h_sym0[k].conj();
+        p_time += 0.5 * (h_sym0[k].norm_sq() + h_last[k].norm_sq());
+    }
+    let mag = d_time.norm();
+    if p_time > 1.0e-12 && mag > TIMING_SLOPE_COHERENCE_MIN * p_time {
+        atan2_f32(d_time.im, d_time.re)
+    } else {
+        0.0
+    }
+}
+
+/// Combines per-port CRS [`ChannelMetrics`] using `weights` (e.g. `[2.0, 2.0, 1.0, 1.0]` for
+/// 4-port LTE subframes where ports `0/1` carry twice as many CRS symbols as ports `2/3`).
+fn combine_channel_metrics(metrics: &[ChannelMetrics], weights: &[f32]) -> ChannelMetrics {
+    let mut r_acc = 0.0f32;
+    let mut n_acc = 0.0f32;
+    let mut w_sum = 0.0f32;
+    for (m, &w) in metrics.iter().zip(weights.iter()) {
+        r_acc += m.rsrp_lin * w;
+        n_acc += m.noise_var * w;
+        w_sum += w;
+    }
+    let inv_w = 1.0 / max_f32(w_sum, 1.0e-6);
+    let rsrp_lin = max_f32(r_acc * inv_w, 1.0e-9);
+    let noise_var = max_f32(n_acc * inv_w, 1.0e-7);
+    ChannelMetrics {
+        rsrp_lin,
+        rsrp_db: 10.0 * log10_f32(rsrp_lin),
+        noise_var,
+        snr_db: 10.0 * log10_f32(rsrp_lin / noise_var),
+    }
+}
+
+/// Streaming `O(1)`-stack least-squares CRS channel estimator for a single `(slot_idx, sym_in_slot, port)`.
+///
+/// Mirrors `crs.rs::estimate_symbol_channel_freq` and `estimate_crs_metrics_sym` (including
+/// timing-offset phase-slope removal, DC-gap-aware linear interpolation, and flat edge hold)
+/// without allocating an `N_SC`-element buffer on the stack.
+#[derive(Clone, Copy)]
+struct CrsSymEstimator {
+    pci: u16,
+    slot_idx: u8,
+    sym_in_slot: u8,
+    cp: CyclicPrefix,
+    n_rb_dl: usize,
+    k_off: usize,
+    half_sc: usize,
+    n_crs: usize,
+    theta_bin: f32,
+    use_slope: bool,
+    metrics: ChannelMetrics,
+    cur_m: usize,
+    cur_h_derot: Complex32,
+    next_h_derot: Complex32,
+    gold: GoldSeq,
+}
+
+impl CrsSymEstimator {
+    #[inline(never)]
+    fn new(
+        rx_sym: &[Complex32],
+        pci: u16,
+        slot_idx: u8,
+        sym_in_slot: u8,
+        port: u8,
+        cp: CyclicPrefix,
+        n_rb_dl: usize,
+    ) -> LteResult<Self> {
+        let v = crs_v_offset(port, slot_idx, sym_in_slot, cp).ok_or(LteError::InvalidArg)?;
+        if n_rb_dl == 0 || n_rb_dl > N_RB_MAX_DL {
+            return Err(LteError::InvalidArg);
+        }
+        let n_sc = n_rb_dl * N_SC_RB;
+        if rx_sym.len() < n_sc {
+            return Err(LteError::BufferTooShort);
+        }
+        let n_crs = 2 * n_rb_dl;
+        let k_off = (v + (pci as usize % 6)) % 6;
+        let half_sc = n_rb_dl * (N_SC_RB / 2);
+        let c_init = crs_c_init(pci, slot_idx, sym_in_slot, cp);
+        let skip_len = 2 * (N_RB_MAX_DL - n_rb_dl);
+
+        // Pass 1: estimate raw power and common linear timing-offset phase slope.
+        let mut gold = GoldSeq::new(c_init);
+        gold.skip(skip_len);
+        let mut rsrp_acc = 0.0f32;
+        let mut d_sum = Complex32::ZERO;
+        let mut pair_pwr = 0.0f32;
+        let mut pair_cnt = 0usize;
+        let mut prev_k = 0usize;
+        let mut prev_h = Complex32::ZERO;
+        for m in 0..n_crs {
+            let c0 = gold.next_bit() as f32;
+            let c1 = gold.next_bit() as f32;
+            let r = Complex32::new(INV_SQRT2 * (1.0 - 2.0 * c0), INV_SQRT2 * (1.0 - 2.0 * c1));
+            let k = 6 * m + k_off;
+            let h_m = rx_sym[k] * r.conj();
+            let p = h_m.norm_sq();
+            rsrp_acc += p;
+            if m > 0 && !(prev_k < half_sc && k >= half_sc) {
+                d_sum += h_m * prev_h.conj();
+                pair_pwr += 0.5 * (prev_h.norm_sq() + p);
+                pair_cnt += 1;
+            }
+            prev_k = k;
+            prev_h = h_m;
+        }
+        let raw_power = rsrp_acc / (n_crs as f32);
+        let d_mag = d_sum.norm();
+        let coherent = pair_pwr > 1.0e-12 && d_mag > TIMING_SLOPE_COHERENCE_MIN * pair_pwr;
+        let r_step = if coherent {
+            d_sum.scale(1.0 / d_mag)
+        } else {
+            Complex32::ONE
+        };
+        let theta_bin = if coherent {
+            atan2_f32(d_sum.im, d_sum.re) / 6.0
+        } else {
+            0.0
+        };
+        let use_slope = abs_f32(theta_bin) >= 1.0e-3;
+
+        // Pass 2: phase-slope-compensated adjacent CRS difference noise variance.
+        let mut gold2 = GoldSeq::new(c_init);
+        gold2.skip(skip_len);
+        let mut diff_acc = 0.0f32;
+        prev_k = 0;
+        prev_h = Complex32::ZERO;
+        for m in 0..n_crs {
+            let c0 = gold2.next_bit() as f32;
+            let c1 = gold2.next_bit() as f32;
+            let r = Complex32::new(INV_SQRT2 * (1.0 - 2.0 * c0), INV_SQRT2 * (1.0 - 2.0 * c1));
+            let k = 6 * m + k_off;
+            let h_m = rx_sym[k] * r.conj();
+            if m > 0 && !(prev_k < half_sc && k >= half_sc) {
+                diff_acc += (h_m - prev_h * r_step).norm_sq();
+            }
+            prev_k = k;
+            prev_h = h_m;
+        }
+        let noise_var = if pair_cnt > 0 {
+            max_f32(0.5 * diff_acc / (pair_cnt as f32), 1.0e-7)
+        } else {
+            1.0e-7
+        };
+        let rsrp_lin = max_f32(raw_power - noise_var, max_f32(raw_power * 0.01, 1.0e-9));
+        let metrics = ChannelMetrics {
+            rsrp_lin,
+            rsrp_db: 10.0 * log10_f32(rsrp_lin),
+            noise_var,
+            snr_db: 10.0 * log10_f32(rsrp_lin / noise_var),
+        };
+
+        let mut est = Self {
+            pci,
+            slot_idx,
+            sym_in_slot,
+            cp,
+            n_rb_dl,
+            k_off,
+            half_sc,
+            n_crs,
+            theta_bin,
+            use_slope,
+            metrics,
+            cur_m: 0,
+            cur_h_derot: Complex32::ZERO,
+            next_h_derot: Complex32::ZERO,
+            gold: GoldSeq::new(c_init),
+        };
+        est.reset_cursor(rx_sym);
+        Ok(est)
+    }
+
+    #[inline]
+    fn pull_tone_derot(&mut self, rx_sym: &[Complex32], m: usize) -> Complex32 {
+        let c0 = self.gold.next_bit() as f32;
+        let c1 = self.gold.next_bit() as f32;
+        let r = Complex32::new(INV_SQRT2 * (1.0 - 2.0 * c0), INV_SQRT2 * (1.0 - 2.0 * c1));
+        let k = 6 * m + self.k_off;
+        let h_raw = rx_sym[k] * r.conj();
+        if self.use_slope {
+            let bin = rel_fft_bin(k, self.half_sc);
+            h_raw * Complex32::from_polar(1.0, -self.theta_bin * (bin as f32))
+        } else {
+            h_raw
+        }
+    }
+
+    #[inline]
+    fn reset_cursor(&mut self, rx_sym: &[Complex32]) {
+        self.gold = GoldSeq::new(crs_c_init(self.pci, self.slot_idx, self.sym_in_slot, self.cp));
+        self.gold.skip(2 * (N_RB_MAX_DL - self.n_rb_dl));
+        self.cur_m = 0;
+        self.cur_h_derot = self.pull_tone_derot(rx_sym, 0);
+        self.next_h_derot = if self.n_crs > 1 {
+            self.pull_tone_derot(rx_sym, 1)
+        } else {
+            self.cur_h_derot
+        };
+    }
+
+    fn estimate_at(&mut self, rx_sym: &[Complex32], k: usize) -> Complex32 {
+        if k < 6 * self.cur_m + self.k_off {
+            self.reset_cursor(rx_sym);
+        }
+        let h_derot = if k <= self.k_off {
+            self.cur_h_derot
+        } else {
+            while self.cur_m + 1 < self.n_crs && k >= 6 * (self.cur_m + 1) + self.k_off {
+                self.cur_m += 1;
+                self.cur_h_derot = self.next_h_derot;
+                if self.cur_m + 1 < self.n_crs {
+                    self.next_h_derot = self.pull_tone_derot(rx_sym, self.cur_m + 1);
+                }
+            }
+            if self.cur_m + 1 >= self.n_crs {
+                self.cur_h_derot
+            } else {
+                let k_lo = 6 * self.cur_m + self.k_off;
+                let k_hi = k_lo + 6;
+                let bin_lo = rel_fft_bin(k_lo, self.half_sc);
+                let bin_hi = rel_fft_bin(k_hi, self.half_sc);
+                let bin_k = rel_fft_bin(k, self.half_sc);
+                let alpha = ((bin_k - bin_lo) as f32) / ((bin_hi - bin_lo) as f32);
+                self.cur_h_derot + (self.next_h_derot - self.cur_h_derot).scale(alpha)
+            }
+        };
+        if self.use_slope {
+            let bin = rel_fft_bin(k, self.half_sc);
+            h_derot * Complex32::from_polar(1.0, self.theta_bin * (bin as f32))
+        } else {
+            h_derot
+        }
+    }
+}
+
+/// Decodes `CFI` (`1..=3`) from `32` soft LLRs via PCFICH descrambling and correlation.
+fn finish_pcfich_decode(mut llrs: [f32; 32], pci: u16, subframe_idx: u8) -> u8 {
+    let mut gold = GoldSeq::new(pcfich_c_init(pci, subframe_idx));
+    for x in llrs.iter_mut() {
+        if gold.next_bit() == 1 {
+            *x = -*x;
+        }
+    }
+
+    let mut best_cfi = 1u8;
+    let mut best_score = -1.0e30f32;
+    for (idx, &cw) in CFI_CODEWORDS.iter().enumerate() {
+        let mut score = 0.0f32;
+        for (b, &llr) in llrs.iter().enumerate() {
+            let bit = (cw >> (31 - b)) & 1;
+            score += if bit == 0 { llr } else { -llr };
+        }
+        if score > best_score {
+            best_score = score;
+            best_cfi = (idx + 1) as u8;
+        }
+    }
+    best_cfi
+}
+
 /// Decodes `CFI` (`1..=3`) from symbol `0` of a demodulated subframe using CRS channel estimates
 /// (supports `1`-port MRC and `2`-port SFBC).
 pub fn decode_pcfich(
@@ -363,27 +651,91 @@ pub fn decode_pcfich(
         }
     }
 
-    let mut gold = GoldSeq::new(pcfich_c_init(pci, subframe_idx));
-    for x in llrs.iter_mut() {
-        if gold.next_bit() == 1 {
-            *x = -*x;
+    Ok(finish_pcfich_decode(llrs, pci, subframe_idx))
+}
+
+/// Decodes `CFI` (`1..=3`) from symbol `0` using 4-port SFBC-FSTD (`TS 36.211 §6.3.4.3 / §6.7.3`)
+/// with CRS estimates for ports `0, 1` on symbol `0` and ports `2, 3` estimated from `rx_sym1`
+/// using `O(1)` stack.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn decode_pcfich_4port(
+    rx_sym0: &[Complex32],
+    rx_sym1: &[Complex32],
+    h0_sym0: &[Complex32],
+    h1_sym0: &[Complex32],
+    h0_last: Option<&[Complex32]>,
+    pci: u16,
+    subframe_idx: u8,
+    n_rb_dl: usize,
+    cp: CyclicPrefix,
+) -> LteResult<u8> {
+    let n_sc = n_rb_dl * N_SC_RB;
+    if rx_sym0.len() < n_sc || rx_sym1.len() < n_sc || h0_sym0.len() < n_sc || h1_sym0.len() < n_sc
+    {
+        return Err(LteError::BufferTooShort);
+    }
+    let slot0 = subframe_idx * 2;
+    let mut h2_est = CrsSymEstimator::new(rx_sym1, pci, slot0, 1, 2, cp, n_rb_dl)?;
+    let mut h3_est = CrsSymEstimator::new(rx_sym1, pci, slot0, 1, 3, cp, n_rb_dl)?;
+
+    let last_crs = cp.symbols_per_slot() - 3;
+    let dphi = h0_last
+        .map(|last| estimate_time_phase_delta_slice(&h0_sym0[..n_sc], last))
+        .unwrap_or(0.0);
+    let rot_from_sym1 = if abs_f32(dphi) >= 0.02 {
+        Complex32::from_polar(1.0, -dphi / (last_crs as f32))
+    } else {
+        Complex32::ONE
+    };
+
+    let reg_starts = pcfich_reg_starts(pci, n_rb_dl);
+    let mut llrs = [0.0f32; 32];
+    let mut bit_idx = 0usize;
+
+    for &k0 in &reg_starts {
+        let mut prev_r = Complex32::ZERO;
+        let mut prev_ha = Complex32::ZERO;
+        let mut prev_hb = Complex32::ZERO;
+        let mut have_prev = false;
+        let mut pair_idx = 0usize;
+
+        for off in 0..6usize {
+            let k = (k0 + off) % n_sc;
+            if is_crs_re(pci, slot0, 0, k, 4, cp) {
+                continue;
+            }
+            if bit_idx >= 32 {
+                break;
+            }
+            let r = rx_sym0[k];
+            let (ha, hb) = if (pair_idx & 1) == 0 {
+                (h0_sym0[k], h2_est.estimate_at(rx_sym1, k) * rot_from_sym1)
+            } else {
+                (h1_sym0[k], h3_est.estimate_at(rx_sym1, k) * rot_from_sym1)
+            };
+            if !have_prev {
+                prev_r = r;
+                prev_ha = ha;
+                prev_hb = hb;
+                have_prev = true;
+            } else {
+                // TS 36.211 §6.3.4.3 4-port SFBC-FSTD:
+                //   r0 = (ha*x0 - hb*x1*) / sqrt(2),  r1 = (ha*x1 + hb*x0*) / sqrt(2)
+                let x0 = prev_ha.conj() * prev_r + hb * r.conj();
+                let x1 = ha.conj() * r - prev_hb * prev_r.conj();
+                llrs[bit_idx - 2] = x0.re;
+                llrs[bit_idx - 1] = x0.im;
+                llrs[bit_idx] = x1.re;
+                llrs[bit_idx + 1] = x1.im;
+                have_prev = false;
+                pair_idx += 1;
+            }
+            bit_idx += 2;
         }
     }
 
-    let mut best_cfi = 1u8;
-    let mut best_score = -1.0e30f32;
-    for (idx, &cw) in CFI_CODEWORDS.iter().enumerate() {
-        let mut score = 0.0f32;
-        for (b, &llr) in llrs.iter().enumerate() {
-            let bit = (cw >> (31 - b)) & 1;
-            score += if bit == 0 { llr } else { -llr };
-        }
-        if score > best_score {
-            best_score = score;
-            best_cfi = (idx + 1) as u8;
-        }
-    }
-    Ok(best_cfi)
+    Ok(finish_pcfich_decode(llrs, pci, subframe_idx))
 }
 
 /// Computes the number of PHICH groups `N_group_PHICH` (TS 36.211 §6.9).
@@ -758,7 +1110,8 @@ pub fn blind_decode_pdcch(
     })
 }
 
-/// Same as [`blind_decode_pdcch`] with caller-supplied REG workspace (supports up to `100 PRB`).
+/// Same as [`blind_decode_pdcch`] with caller-supplied REG workspace (supports up to `100 PRB`
+/// and `num_ports` in `{1, 2, 4}`).
 #[allow(clippy::too_many_arguments)]
 pub fn blind_decode_pdcch_with_regs(
     rx_grid: &[Complex32],
@@ -775,7 +1128,35 @@ pub fn blind_decode_pdcch_with_regs(
     target_rntis: &[u16],
     reg_scratch: &mut [RegCoord],
 ) -> LteResult<DciGrant> {
+    if !matches!(num_ports, 1 | 2 | 4) {
+        return Err(LteError::InvalidArg);
+    }
+    if num_ports >= 2 && h1_grid.is_none() {
+        return Err(LteError::InvalidArg);
+    }
     let n_sc = n_rb_dl * N_SC_RB;
+    let slot0 = subframe_idx * 2;
+    let last_crs = cp.symbols_per_slot() - 3;
+    let mut est_4p = if num_ports == 4 {
+        if rx_grid.len() < 2 * n_sc {
+            return Err(LteError::BufferTooShort);
+        }
+        let rx_sym1 = &rx_grid[n_sc..2 * n_sc];
+        let h2 = CrsSymEstimator::new(rx_sym1, pci, slot0, 1, 2, cp, n_rb_dl)?;
+        let h3 = CrsSymEstimator::new(rx_sym1, pci, slot0, 1, 3, cp, n_rb_dl)?;
+        let dphi = if h0_grid.len() >= (last_crs + 1) * n_sc {
+            estimate_time_phase_delta_slice(
+                &h0_grid[..n_sc],
+                &h0_grid[last_crs * n_sc..(last_crs + 1) * n_sc],
+            )
+        } else {
+            0.0
+        };
+        Some((h2, h3, dphi))
+    } else {
+        None
+    };
+
     let (m_quad, m_cce) = collect_pdcch_regs(
         pci,
         n_rb_dl,
@@ -802,6 +1183,8 @@ pub fn blind_decode_pdcch_with_regs(
     let mut s1 = [0.0f32; 64];
     let mut s2 = [0.0f32; 64];
     let mut decoded = [0u8; 64];
+    let denom = last_crs as f32;
+    let crs_excl = if num_ports == 4 { 4 } else { 2 };
 
     for &agg in &[1u8, 2, 4, 8] {
         let agg_us = agg as usize;
@@ -829,33 +1212,64 @@ pub fn blind_decode_pdcch_with_regs(
                 let mut re_llrs = [0.0f32; 8];
                 let mut r_idx = 0usize;
                 let mut prev_r = Complex32::ZERO;
-                let mut prev_h0 = Complex32::ZERO;
-                let mut prev_h1 = Complex32::ZERO;
+                let mut prev_ha = Complex32::ZERO;
+                let mut prev_hb = Complex32::ZERO;
                 let mut have_prev = false;
+                let mut pair_idx = 0usize;
 
-                let crs_excl = if num_ports >= 4 { 4 } else { 2 };
                 for off in 0..step {
                     let k = (rc.k_start as usize) + off;
-                    if is_crs_re(pci, subframe_idx * 2, sym as u8, k, crs_excl, cp) {
+                    if is_crs_re(pci, slot0, sym as u8, k, crs_excl, cp) {
                         continue;
                     }
                     if r_idx >= 8 {
                         break;
                     }
                     let r = rx_grid[base_idx + k];
-                    let h0 = h0_grid[base_idx + k];
-                    if let Some(h1_arr) = h1_grid {
+                    if let Some((ref mut h2_est, ref mut h3_est, dphi)) = est_4p {
+                        let h1_arr = h1_grid.ok_or(LteError::InvalidArg)?;
+                        let rx_sym1 = &rx_grid[n_sc..2 * n_sc];
+                        let rot_from_sym1 = if abs_f32(dphi) >= 0.02 {
+                            Complex32::from_polar(1.0, dphi * (((sym as f32) - 1.0) / denom))
+                        } else {
+                            Complex32::ONE
+                        };
+                        let (ha, hb) = if (pair_idx & 1) == 0 {
+                            (h0_grid[base_idx + k], h2_est.estimate_at(rx_sym1, k) * rot_from_sym1)
+                        } else {
+                            (h1_arr[base_idx + k], h3_est.estimate_at(rx_sym1, k) * rot_from_sym1)
+                        };
+                        if !have_prev {
+                            prev_r = r;
+                            prev_ha = ha;
+                            prev_hb = hb;
+                            have_prev = true;
+                        } else {
+                            // TS 36.211 §6.3.4.3 4-port SFBC-FSTD:
+                            //   r0 = (ha*x0 - hb*x1*) / sqrt(2),  r1 = (ha*x1 + hb*x0*) / sqrt(2)
+                            let x0 = prev_ha.conj() * prev_r + hb * r.conj();
+                            let x1 = ha.conj() * r - prev_hb * prev_r.conj();
+                            re_llrs[r_idx - 2] = x0.re;
+                            re_llrs[r_idx - 1] = x0.im;
+                            re_llrs[r_idx] = x1.re;
+                            re_llrs[r_idx + 1] = x1.im;
+                            have_prev = false;
+                            pair_idx += 1;
+                        }
+                    } else if num_ports == 2 {
+                        let h1_arr = h1_grid.ok_or(LteError::InvalidArg)?;
+                        let h0 = h0_grid[base_idx + k];
                         let h1 = h1_arr[base_idx + k];
                         if !have_prev {
                             prev_r = r;
-                            prev_h0 = h0;
-                            prev_h1 = h1;
+                            prev_ha = h0;
+                            prev_hb = h1;
                             have_prev = true;
                         } else {
                             // TS 36.211 §6.3.4.3 2-port SFBC:
                             //   r0 = (h0*x0 - h1*x1*) / sqrt(2),  r1 = (h0*x1 + h1*x0*) / sqrt(2)
-                            let x0 = prev_h0.conj() * prev_r + h1 * r.conj();
-                            let x1 = h0.conj() * r - prev_h1 * prev_r.conj();
+                            let x0 = prev_ha.conj() * prev_r + h1 * r.conj();
+                            let x1 = h0.conj() * r - prev_hb * prev_r.conj();
                             re_llrs[r_idx - 2] = x0.re;
                             re_llrs[r_idx - 1] = x0.im;
                             re_llrs[r_idx] = x1.re;
@@ -863,7 +1277,7 @@ pub fn blind_decode_pdcch_with_regs(
                             have_prev = false;
                         }
                     } else {
-                        let eq = r * h0.conj();
+                        let eq = r * h0_grid[base_idx + k].conj();
                         re_llrs[r_idx] = eq.re;
                         re_llrs[r_idx + 1] = eq.im;
                     }
@@ -989,8 +1403,71 @@ fn is_pdsch_excluded_re(
     false
 }
 
+/// Descramble `out_llrs[..written]` in place for PDSCH codeword `q = 0` (TS 36.211 §6.3.1).
+#[inline]
+fn descramble_pdsch_llrs(out_llrs: &mut [f32], rnti: u16, subframe_idx: u8, pci: u16) {
+    let c_init = (rnti as u32) * 16_384 + (subframe_idx as u32) * 512 + (pci as u32);
+    let mut gold = GoldSeq::new(c_init);
+    for x in out_llrs.iter_mut() {
+        if gold.next_bit() == 1 {
+            *x = -*x;
+        }
+    }
+}
+
+/// Soft-demaps one SFBC pair `(prev_r, r)` with effective channels `(prev_ha, prev_hb)` and
+/// `(ha, hb)` into `out_llrs[written..written + 2 * bps]`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn demap_sfbc_pair(
+    prev_r: Complex32,
+    r: Complex32,
+    prev_ha: Complex32,
+    prev_hb: Complex32,
+    ha: Complex32,
+    hb: Complex32,
+    noise_var: f32,
+    modulation: Modulation,
+    out_llrs: &mut [f32],
+    written: usize,
+) -> LteResult<usize> {
+    let bps = modulation.bits_per_symbol();
+    if written + 2 * bps > out_llrs.len() {
+        return Err(LteError::BufferTooSmall);
+    }
+    // TS 36.211 §6.3.4.3 SFBC equalised symbols:
+    //   r0 = (ha*x0 - hb*x1*) / sqrt(2),  r1 = (ha*x1 + hb*x0*) / sqrt(2)
+    // Scale by sqrt(2 / g_eff) so `y_i = sqrt(g_eff) * x_i + w_i` with `Var(w_i) = 2 * noise_var`.
+    let g_eff = max_f32(
+        0.5 * (prev_ha.norm_sq() + hb.norm_sq() + prev_hb.norm_sq() + ha.norm_sq()),
+        1.0e-8,
+    );
+    let sqrt_g = sqrt_f32(g_eff);
+    let h_eq = Complex32::new(sqrt_g, 0.0);
+    let y_scale = (2.0 * INV_SQRT2) / sqrt_g;
+    let y0 = (prev_ha.conj() * prev_r + hb * r.conj()).scale(y_scale);
+    let y1 = (ha.conj() * r - prev_hb * prev_r.conj()).scale(y_scale);
+    let nv = noise_var * 2.0;
+
+    match modulation {
+        Modulation::Qpsk => {
+            let l0 = demap_qpsk_soft(y0, h_eq, nv);
+            let l1 = demap_qpsk_soft(y1, h_eq, nv);
+            out_llrs[written..written + 2].copy_from_slice(&l0);
+            out_llrs[written + 2..written + 4].copy_from_slice(&l1);
+        }
+        Modulation::Qam16 => {
+            let l0 = demap_16qam_soft(y0, h_eq, nv);
+            let l1 = demap_16qam_soft(y1, h_eq, nv);
+            out_llrs[written..written + 4].copy_from_slice(&l0);
+            out_llrs[written + 4..written + 8].copy_from_slice(&l1);
+        }
+    }
+    Ok(written + 2 * bps)
+}
+
 /// Extracts and soft-demaps PDSCH LLRs (descrambled with `c_init` for `rnti`), returning
-/// the number of LLRs written into `out_llrs`.
+/// the number of LLRs written into `out_llrs` (`1`-port MRC and `2`-port SFBC).
 #[allow(clippy::too_many_arguments)]
 pub fn demap_pdsch_llrs(
     rx_grid: &[Complex32],
@@ -1054,39 +1531,10 @@ pub fn demap_pdsch_llrs(
                     prev_h1 = h1;
                     have_prev = true;
                 } else {
-                    if written + 2 * bps > out_llrs.len() {
-                        return Err(LteError::BufferTooSmall);
-                    }
-                    // TS 36.211 §6.3.4.3 2-port SFBC equalised symbols
-                    // (factor sqrt(2) folded into effective channel).
-                    let g_eff = max_f32(
-                        0.5 * (prev_h0.norm_sq() + h1.norm_sq() + prev_h1.norm_sq() + h0.norm_sq()),
-                        1.0e-8,
-                    );
-                    let h_eq = Complex32::new(sqrt_f32(g_eff), 0.0);
-                    let x0 = (prev_h0.conj() * prev_r + h1 * r.conj()).scale(INV_SQRT2 / g_eff);
-                    let x1 = (h0.conj() * r - prev_h1 * prev_r.conj()).scale(INV_SQRT2 / g_eff);
-                    // Wait: `x0` is already divided by `g_eff` (unit gain when tx power was 1/sqrt(2));
-                    // multiply back by `h_eq` so `demap_*_soft` scales correctly by SNR!
-                    let y0 = x0.scale(sqrt_f32(g_eff) * 2.0);
-                    let y1 = x1.scale(sqrt_f32(g_eff) * 2.0);
-                    let nv = noise_var * 2.0;
-
-                    match modulation {
-                        Modulation::Qpsk => {
-                            let l0 = demap_qpsk_soft(y0, h_eq, nv);
-                            let l1 = demap_qpsk_soft(y1, h_eq, nv);
-                            out_llrs[written..written + 2].copy_from_slice(&l0);
-                            out_llrs[written + 2..written + 4].copy_from_slice(&l1);
-                        }
-                        Modulation::Qam16 => {
-                            let l0 = demap_16qam_soft(y0, h_eq, nv);
-                            let l1 = demap_16qam_soft(y1, h_eq, nv);
-                            out_llrs[written..written + 4].copy_from_slice(&l0);
-                            out_llrs[written + 4..written + 8].copy_from_slice(&l1);
-                        }
-                    }
-                    written += 2 * bps;
+                    written = demap_sfbc_pair(
+                        prev_r, r, prev_h0, prev_h1, h0, h1, noise_var, modulation, out_llrs,
+                        written,
+                    )?;
                     have_prev = false;
                 }
             } else {
@@ -1108,14 +1556,130 @@ pub fn demap_pdsch_llrs(
         }
     }
 
-    // Descramble PDSCH bits (TS 36.211 §6.3.1, codeword q = 0).
-    let c_init = (rnti as u32) * 16_384 + (subframe_idx as u32) * 512 + (pci as u32);
-    let mut gold = GoldSeq::new(c_init);
-    for x in out_llrs[..written].iter_mut() {
-        if gold.next_bit() == 1 {
-            *x = -*x;
+    descramble_pdsch_llrs(&mut out_llrs[..written], rnti, subframe_idx, pci);
+    Ok(written)
+}
+
+/// Extracts and soft-demaps 4-port SFBC-FSTD PDSCH LLRs (`TS 36.211 §6.3.4.3`, ports
+/// `(0, 2)` on even pairs and `(1, 3)` on odd pairs), skipping all 4-port CRS REs on symbols
+/// `0, 1, 4, 7, 8, 11` (normal CP) and estimating ports `2, 3` with `O(1)` stack.
+///
+/// `noise_var` should be the `(2, 2, 1, 1)`-weighted per-RE noise variance across ports `0..=3`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn demap_pdsch_llrs_4port(
+    rx_grid: &[Complex32],
+    h0_grid: &[Complex32],
+    h1_grid: &[Complex32],
+    noise_var: f32,
+    pci: u16,
+    subframe_idx: u8,
+    rnti: u16,
+    n_rb_dl: usize,
+    num_ctrl_syms: usize,
+    prb_start: usize,
+    prb_len: usize,
+    modulation: Modulation,
+    cp: CyclicPrefix,
+    skip_sync_pbch: bool,
+    out_llrs: &mut [f32],
+) -> LteResult<usize> {
+    if prb_start + prb_len > n_rb_dl {
+        return Err(LteError::InvalidArg);
+    }
+    let n_sc = n_rb_dl * N_SC_RB;
+    let n_sym_slot = cp.symbols_per_slot();
+    let n_sym_sf = n_sym_slot * 2;
+    if rx_grid.len() < n_sym_sf * n_sc
+        || h0_grid.len() < n_sym_sf * n_sc
+        || h1_grid.len() < n_sym_sf * n_sc
+    {
+        return Err(LteError::BufferTooShort);
+    }
+
+    let slot0 = subframe_idx * 2;
+    let slot1 = slot0 + 1;
+    let rx_s0_sym1 = &rx_grid[n_sc..2 * n_sc];
+    let rx_s1_sym1 = &rx_grid[(n_sym_slot + 1) * n_sc..(n_sym_slot + 2) * n_sc];
+    let mut h2_s0 = CrsSymEstimator::new(rx_s0_sym1, pci, slot0, 1, 2, cp, n_rb_dl)?;
+    let mut h3_s0 = CrsSymEstimator::new(rx_s0_sym1, pci, slot0, 1, 3, cp, n_rb_dl)?;
+    let mut h2_s1 = CrsSymEstimator::new(rx_s1_sym1, pci, slot1, 1, 2, cp, n_rb_dl)?;
+    let mut h3_s1 = CrsSymEstimator::new(rx_s1_sym1, pci, slot1, 1, 3, cp, n_rb_dl)?;
+
+    let last_crs = n_sym_slot - 3;
+    let denom = last_crs as f32;
+    let dphi_s0 = estimate_time_phase_delta_slice(
+        &h0_grid[..n_sc],
+        &h0_grid[last_crs * n_sc..(last_crs + 1) * n_sc],
+    );
+    let s1_base = n_sym_slot * n_sc;
+    let dphi_s1 = estimate_time_phase_delta_slice(
+        &h0_grid[s1_base..s1_base + n_sc],
+        &h0_grid[s1_base + last_crs * n_sc..s1_base + (last_crs + 1) * n_sc],
+    );
+
+    let k_start = prb_start * N_SC_RB;
+    let k_end = (prb_start + prb_len) * N_SC_RB;
+    let mut written = 0usize;
+
+    for sym in num_ctrl_syms..n_sym_sf {
+        let in_slot1 = sym >= n_sym_slot;
+        let slot_idx = if in_slot1 { slot1 } else { slot0 };
+        let sym_in_slot = sym % n_sym_slot;
+        let base = sym * n_sc;
+        let dphi = if in_slot1 { dphi_s1 } else { dphi_s0 };
+        let rot_from_sym1 = if abs_f32(dphi) >= 0.02 {
+            Complex32::from_polar(1.0, dphi * (((sym_in_slot as f32) - 1.0) / denom))
+        } else {
+            Complex32::ONE
+        };
+        let (h2_est, h3_est, rx_sym1) = if in_slot1 {
+            (&mut h2_s1, &mut h3_s1, rx_s1_sym1)
+        } else {
+            (&mut h2_s0, &mut h3_s0, rx_s0_sym1)
+        };
+
+        let mut prev_r = Complex32::ZERO;
+        let mut prev_ha = Complex32::ZERO;
+        let mut prev_hb = Complex32::ZERO;
+        let mut have_prev = false;
+        let mut pair_idx = 0usize;
+
+        for k in k_start..k_end {
+            if is_pdsch_excluded_re(
+                pci,
+                slot_idx,
+                sym_in_slot,
+                k,
+                n_rb_dl,
+                4,
+                cp,
+                skip_sync_pbch,
+            ) {
+                continue;
+            }
+            let r = rx_grid[base + k];
+            let (ha, hb) = if (pair_idx & 1) == 0 {
+                (h0_grid[base + k], h2_est.estimate_at(rx_sym1, k) * rot_from_sym1)
+            } else {
+                (h1_grid[base + k], h3_est.estimate_at(rx_sym1, k) * rot_from_sym1)
+            };
+            if !have_prev {
+                prev_r = r;
+                prev_ha = ha;
+                prev_hb = hb;
+                have_prev = true;
+            } else {
+                written = demap_sfbc_pair(
+                    prev_r, r, prev_ha, prev_hb, ha, hb, noise_var, modulation, out_llrs, written,
+                )?;
+                have_prev = false;
+                pair_idx += 1;
+            }
         }
     }
+
+    descramble_pdsch_llrs(&mut out_llrs[..written], rnti, subframe_idx, pci);
     Ok(written)
 }
 
@@ -1239,8 +1803,15 @@ pub fn decode_dl_subframe_tb(
         )?;
     }
 
-    // 2. CRS channel estimation.
-    let metrics = estimate_subframe_channel(
+    // 2. CRS channel estimation (honouring mib.num_ant_ports == 1 | 2 | 4).
+    let num_ports = mib.num_ant_ports;
+    if !matches!(num_ports, 1 | 2 | 4) {
+        return Err(LteError::InvalidArg);
+    }
+    if num_ports >= 2 && h1_grid.is_none() {
+        return Err(LteError::InvalidArg);
+    }
+    let m0 = estimate_subframe_channel(
         &rx_grid[..n_sym_sf * n_sc],
         pci,
         subframe_idx * 2,
@@ -1249,8 +1820,9 @@ pub fn decode_dl_subframe_tb(
         n_rb_dl,
         &mut h0_grid[..n_sym_sf * n_sc],
     )?;
-    if let Some(ref mut h1) = h1_grid {
-        let _ = estimate_subframe_channel(
+    let metrics = if num_ports >= 2 {
+        let h1 = h1_grid.as_mut().ok_or(LteError::InvalidArg)?;
+        let m1 = estimate_subframe_channel(
             &rx_grid[..n_sym_sf * n_sc],
             pci,
             subframe_idx * 2,
@@ -1259,28 +1831,64 @@ pub fn decode_dl_subframe_tb(
             n_rb_dl,
             &mut h1[..n_sym_sf * n_sc],
         )?;
-    }
+        if num_ports == 4 {
+            let slot0 = subframe_idx * 2;
+            let slot1 = slot0 + 1;
+            let rx_s0_sym1 = &rx_grid[n_sc..2 * n_sc];
+            let rx_s1_sym1 = &rx_grid[(n_sym_slot + 1) * n_sc..(n_sym_slot + 2) * n_sc];
+            let m2_s0 = CrsSymEstimator::new(rx_s0_sym1, pci, slot0, 1, 2, cp, n_rb_dl)?.metrics;
+            let m3_s0 = CrsSymEstimator::new(rx_s0_sym1, pci, slot0, 1, 3, cp, n_rb_dl)?.metrics;
+            let m2_s1 = CrsSymEstimator::new(rx_s1_sym1, pci, slot1, 1, 2, cp, n_rb_dl)?.metrics;
+            let m3_s1 = CrsSymEstimator::new(rx_s1_sym1, pci, slot1, 1, 3, cp, n_rb_dl)?.metrics;
+            let m2 = combine_channel_metrics(&[m2_s0, m2_s1], &[1.0, 1.0]);
+            let m3 = combine_channel_metrics(&[m3_s0, m3_s1], &[1.0, 1.0]);
+            combine_channel_metrics(&[m0, m1, m2, m3], &[2.0, 2.0, 1.0, 1.0])
+        } else {
+            combine_channel_metrics(&[m0, m1], &[1.0, 1.0])
+        }
+    } else {
+        m0
+    };
 
     // 3. Decode PCFICH -> control region size.
-    let h1_sym0 = h1_grid.as_deref().map(|g| &g[..n_sc]);
-    let cfi = decode_pcfich(
-        &rx_grid[..n_sc],
-        &h0_grid[..n_sc],
-        h1_sym0,
-        pci,
-        subframe_idx,
-        n_rb_dl,
-        cp,
-    )?;
+    let h1_opt = if num_ports >= 2 {
+        h1_grid.as_deref().map(|g| &g[..n_sym_sf * n_sc])
+    } else {
+        None
+    };
+    let cfi = if num_ports == 4 {
+        let last_crs = n_sym_slot - 3;
+        let h1_sym0 = h1_opt.ok_or(LteError::InvalidArg)?;
+        decode_pcfich_4port(
+            &rx_grid[..n_sc],
+            &rx_grid[n_sc..2 * n_sc],
+            &h0_grid[..n_sc],
+            &h1_sym0[..n_sc],
+            Some(&h0_grid[last_crs * n_sc..(last_crs + 1) * n_sc]),
+            pci,
+            subframe_idx,
+            n_rb_dl,
+            cp,
+        )?
+    } else {
+        decode_pcfich(
+            &rx_grid[..n_sc],
+            &h0_grid[..n_sc],
+            h1_opt.map(|g| &g[..n_sc]),
+            pci,
+            subframe_idx,
+            n_rb_dl,
+            cp,
+        )?
+    };
     let num_ctrl_syms = cfi_to_ctrl_symbols(cfi, n_rb_dl);
-    let num_ports: u8 = if h1_grid.is_some() { 2 } else { 1 };
     let phich_groups = num_phich_groups(mib, n_rb_dl, cp);
 
     // 4. Blind-decode PDCCH for DCI 1A / 1C.
     let grant = blind_decode_pdcch_with_regs(
         &rx_grid[..n_sym_sf * n_sc],
         &h0_grid[..n_sym_sf * n_sc],
-        h1_grid.as_deref().map(|g| &g[..n_sym_sf * n_sc]),
+        h1_opt,
         pci,
         subframe_idx,
         n_rb_dl,
@@ -1296,23 +1904,44 @@ pub fn decode_dl_subframe_tb(
     let tbs_bits = grant.tbs_bits().ok_or(LteError::Unsupported)?;
 
     // 5. Demap PDSCH soft LLRs.
-    let n_llrs = demap_pdsch_llrs(
-        &rx_grid[..n_sym_sf * n_sc],
-        &h0_grid[..n_sym_sf * n_sc],
-        h1_grid.as_deref().map(|g| &g[..n_sym_sf * n_sc]),
-        metrics.noise_var,
-        pci,
-        subframe_idx,
-        grant.rnti,
-        n_rb_dl,
-        num_ctrl_syms,
-        grant.prb_start as usize,
-        grant.prb_len as usize,
-        modulation,
-        cp,
-        skip_sync_pbch,
-        llrs_buf,
-    )?;
+    let n_llrs = if num_ports == 4 {
+        let h1_ref = h1_opt.ok_or(LteError::InvalidArg)?;
+        demap_pdsch_llrs_4port(
+            &rx_grid[..n_sym_sf * n_sc],
+            &h0_grid[..n_sym_sf * n_sc],
+            h1_ref,
+            metrics.noise_var,
+            pci,
+            subframe_idx,
+            grant.rnti,
+            n_rb_dl,
+            num_ctrl_syms,
+            grant.prb_start as usize,
+            grant.prb_len as usize,
+            modulation,
+            cp,
+            skip_sync_pbch,
+            llrs_buf,
+        )?
+    } else {
+        demap_pdsch_llrs(
+            &rx_grid[..n_sym_sf * n_sc],
+            &h0_grid[..n_sym_sf * n_sc],
+            h1_opt,
+            metrics.noise_var,
+            pci,
+            subframe_idx,
+            grant.rnti,
+            n_rb_dl,
+            num_ctrl_syms,
+            grant.prb_start as usize,
+            grant.prb_len as usize,
+            modulation,
+            cp,
+            skip_sync_pbch,
+            llrs_buf,
+        )?
+    };
 
     // 6. Turbo decode + CRC-24A check.
     let byte_len = decode_pdsch_from_llrs(
@@ -1342,10 +1971,34 @@ pub fn decode_dl_subframe_tb(
     ))
 }
 
-/// Public helper for tests/loopback: synthesises a complete `1.0 ms` downlink subframe containing
-/// CRS (port 0), PCFICH, PDCCH (`DCI 1A` or `DCI 1C`), and Turbo-coded PDSCH (SIB transport block).
+/// Writes a transmit-diversity symbol pair `(x0, x1)` across REs `(idx0, idx1)` on ports
+/// `(pa, pb)` into `grids` (either per-port planes when `separate_ports` is `true`, or summed
+/// directly into plane `0` when `false`).
+#[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn encode_dl_sib_subframe(
+fn put_sfbc_pair(
+    grids: &mut [Complex32],
+    stride: usize,
+    separate_ports: bool,
+    pa: usize,
+    pb: usize,
+    idx0: usize,
+    idx1: usize,
+    x0: Complex32,
+    x1: Complex32,
+) {
+    let base_a = if separate_ports { pa * stride } else { 0 };
+    let base_b = if separate_ports { pb * stride } else { 0 };
+    grids[base_a + idx0] += x0.scale(INV_SQRT2);
+    grids[base_b + idx0] += (-x1.conj()).scale(INV_SQRT2);
+    grids[base_a + idx1] += x1.scale(INV_SQRT2);
+    grids[base_b + idx1] += x0.conj().scale(INV_SQRT2);
+}
+
+/// Shared subframe grid builder supporting `num_ant_ports` in `{1, 2, 4}` (1-port, 2-port SFBC,
+/// and 4-port SFBC-FSTD per TS 36.211 §6.3.4.3 / §6.7.3 / §6.8.4 / §6.10.1.2).
+#[allow(clippy::too_many_arguments)]
+fn fill_dl_sib_subframe_grids(
     tb_bytes: &[u8],
     tbs_bits: usize,
     pci: u16,
@@ -1355,13 +2008,10 @@ pub fn encode_dl_sib_subframe(
     grant: &DciGrant,
     modulation: Modulation,
     n_rb_dl: usize,
-    n_fft: usize,
     cp: CyclicPrefix,
     skip_sync_pbch: bool,
-    scale: f32,
-    out_iq: &mut [Iq16],
+    separate_ports: bool,
     grid_buf: &mut [Complex32],
-    fft_work: &mut [Complex32],
     reg_scratch: &mut [RegCoord],
     bit_work_a: &mut [u8],
     bit_work_b: &mut [u8],
@@ -1369,47 +2019,94 @@ pub fn encode_dl_sib_subframe(
     bit_work_d: &mut [u8],
     e_buf: &mut [u8],
 ) -> LteResult<()> {
+    let num_ports = mib.num_ant_ports;
+    if !matches!(num_ports, 1 | 2 | 4) {
+        return Err(LteError::InvalidArg);
+    }
     let n_sc = n_rb_dl * N_SC_RB;
     let n_sym_slot = cp.symbols_per_slot();
     let n_sym_sf = n_sym_slot * 2;
-    let sf_samples = cp.subframe_samples(n_fft);
-    if out_iq.len() < sf_samples || grid_buf.len() < n_sym_sf * n_sc {
+    let stride = n_sym_sf * n_sc;
+    let planes = if separate_ports {
+        num_ports as usize
+    } else {
+        1
+    };
+    if grid_buf.len() < planes * stride {
         return Err(LteError::BufferTooSmall);
     }
-
-    for x in grid_buf[..n_sym_sf * n_sc].iter_mut() {
+    for x in grid_buf[..planes * stride].iter_mut() {
         *x = Complex32::ZERO;
     }
 
-    // 1. Insert port-0 CRS.
+    // 1. Insert CRS for all active antenna ports (`0..num_ports`).
     let mut crs_buf = [Complex32::ZERO; 2 * 110];
     for sym in 0..n_sym_sf {
         let slot = subframe_idx * 2 + (sym / n_sym_slot) as u8;
         let sym_in_slot = (sym % n_sym_slot) as u8;
-        if let Some(v) = crs_v_offset(0, slot, sym_in_slot, cp) {
-            generate_crs_symbols(pci, slot, sym_in_slot, cp, n_rb_dl, &mut crs_buf[..2 * n_rb_dl])?;
-            let k_off = (v + (pci as usize % 6)) % 6;
-            let base = sym * n_sc;
-            for m in 0..(2 * n_rb_dl) {
-                grid_buf[base + 6 * m + k_off] = crs_buf[m];
+        for port in 0..num_ports {
+            if let Some(v) = crs_v_offset(port, slot, sym_in_slot, cp) {
+                generate_crs_symbols(
+                    pci,
+                    slot,
+                    sym_in_slot,
+                    cp,
+                    n_rb_dl,
+                    &mut crs_buf[..2 * n_rb_dl],
+                )?;
+                let k_off = (v + (pci as usize % 6)) % 6;
+                let plane_off = if separate_ports {
+                    (port as usize) * stride
+                } else {
+                    0
+                };
+                let base = plane_off + sym * n_sc;
+                for m in 0..(2 * n_rb_dl) {
+                    grid_buf[base + 6 * m + k_off] = crs_buf[m];
+                }
             }
         }
     }
 
-    // 2. Insert PCFICH.
+    // 2. Insert PCFICH into slot 0 symbol 0 (REGs skip ports 0/1 CRS, same as 4-port on symbol 0).
     let mut pcfich_syms = [Complex32::ZERO; 16];
     encode_pcfich_symbols(cfi, pci, subframe_idx, &mut pcfich_syms)?;
     let reg_starts = pcfich_reg_starts(pci, n_rb_dl);
+    let slot0 = subframe_idx * 2;
+    let crs_excl = if num_ports == 4 { 4 } else { 2 };
     let mut p_idx = 0usize;
     for &k0 in &reg_starts {
+        let mut prev_k = 0usize;
+        let mut prev_sym = Complex32::ZERO;
+        let mut have_prev = false;
+        let mut pair_idx = 0usize;
         for off in 0..6usize {
             let k = (k0 + off) % n_sc;
-            if is_crs_re(pci, subframe_idx * 2, 0, k, 2, cp) {
+            if is_crs_re(pci, slot0, 0, k, crs_excl, cp) {
                 continue;
             }
-            if p_idx < 16 {
-                grid_buf[k] = pcfich_syms[p_idx];
-                p_idx += 1;
+            if p_idx >= 16 {
+                break;
+            }
+            let s = pcfich_syms[p_idx];
+            p_idx += 1;
+            if num_ports == 1 {
+                grid_buf[k] = s;
+            } else if !have_prev {
+                prev_k = k;
+                prev_sym = s;
+                have_prev = true;
+            } else {
+                let (pa, pb) = if num_ports == 4 && (pair_idx & 1) == 1 {
+                    (1, 3)
+                } else if num_ports == 4 {
+                    (0, 2)
+                } else {
+                    (0, 1)
+                };
+                put_sfbc_pair(grid_buf, stride, separate_ports, pa, pb, prev_k, k, prev_sym, s);
+                have_prev = false;
+                pair_idx += 1;
             }
         }
     }
@@ -1421,7 +2118,7 @@ pub fn encode_dl_sib_subframe(
         pci,
         n_rb_dl,
         num_ctrl_syms,
-        1,
+        num_ports,
         phich_groups,
         mib.phich_duration_extended,
         reg_scratch,
@@ -1461,22 +2158,59 @@ pub fn encode_dl_sib_subframe(
         let phys_idx = pdcch_quad_to_phys_reg(q, m_quad, pci);
         let rc = reg_scratch[phys_idx];
         let sym = rc.sym as usize;
-        let step = if sym == 0 { 6 } else { 4 };
+        let step = if sym == 0 || (sym == 1 && num_ports == 4) {
+            6
+        } else {
+            4
+        };
         let base = sym * n_sc;
         let mut s_idx = 0usize;
+        let mut prev_idx = 0usize;
+        let mut prev_sym = Complex32::ZERO;
+        let mut have_prev = false;
+        let mut pair_idx = 0usize;
         for off in 0..step {
             let k = (rc.k_start as usize) + off;
-            if is_crs_re(pci, subframe_idx * 2, sym as u8, k, 2, cp) {
+            if is_crs_re(pci, slot0, sym as u8, k, crs_excl, cp) {
                 continue;
             }
-            if s_idx < 4 {
-                let b0 = e_pdcch[q_rel * 8 + s_idx * 2] as f32;
-                let b1 = e_pdcch[q_rel * 8 + s_idx * 2 + 1] as f32;
-                grid_buf[base + k] = Complex32::new(
-                    INV_SQRT2 * (1.0 - 2.0 * b0),
-                    INV_SQRT2 * (1.0 - 2.0 * b1),
+            if s_idx >= 4 {
+                break;
+            }
+            let b0 = e_pdcch[q_rel * 8 + s_idx * 2] as f32;
+            let b1 = e_pdcch[q_rel * 8 + s_idx * 2 + 1] as f32;
+            let s = Complex32::new(
+                INV_SQRT2 * (1.0 - 2.0 * b0),
+                INV_SQRT2 * (1.0 - 2.0 * b1),
+            );
+            s_idx += 1;
+            if num_ports == 1 {
+                grid_buf[base + k] = s;
+            } else if !have_prev {
+                prev_idx = base + k;
+                prev_sym = s;
+                have_prev = true;
+            } else {
+                let (pa, pb) = if num_ports == 4 && (pair_idx & 1) == 1 {
+                    (1, 3)
+                } else if num_ports == 4 {
+                    (0, 2)
+                } else {
+                    (0, 1)
+                };
+                put_sfbc_pair(
+                    grid_buf,
+                    stride,
+                    separate_ports,
+                    pa,
+                    pb,
+                    prev_idx,
+                    base + k,
+                    prev_sym,
+                    s,
                 );
-                s_idx += 1;
+                have_prev = false;
+                pair_idx += 1;
             }
         }
     }
@@ -1490,7 +2224,16 @@ pub fn encode_dl_sib_subframe(
         let slot_idx = subframe_idx * 2 + (sym / n_sym_slot) as u8;
         let sym_in_slot = sym % n_sym_slot;
         for k in k_start..k_end {
-            if !is_pdsch_excluded_re(pci, slot_idx, sym_in_slot, k, n_rb_dl, 1, cp, skip_sync_pbch) {
+            if !is_pdsch_excluded_re(
+                pci,
+                slot_idx,
+                sym_in_slot,
+                k,
+                n_rb_dl,
+                num_ports,
+                cp,
+                skip_sync_pbch,
+            ) {
                 n_pdsch_res += 1;
             }
         }
@@ -1551,8 +2294,21 @@ pub fn encode_dl_sib_subframe(
         let slot_idx = subframe_idx * 2 + (sym / n_sym_slot) as u8;
         let sym_in_slot = sym % n_sym_slot;
         let base = sym * n_sc;
+        let mut prev_idx = 0usize;
+        let mut prev_sym = Complex32::ZERO;
+        let mut have_prev = false;
+        let mut pair_idx = 0usize;
         for k in k_start..k_end {
-            if is_pdsch_excluded_re(pci, slot_idx, sym_in_slot, k, n_rb_dl, 1, cp, skip_sync_pbch) {
+            if is_pdsch_excluded_re(
+                pci,
+                slot_idx,
+                sym_in_slot,
+                k,
+                n_rb_dl,
+                num_ports,
+                cp,
+                skip_sync_pbch,
+            ) {
                 continue;
             }
             let s = match modulation {
@@ -1572,12 +2328,100 @@ pub fn encode_dl_sib_subframe(
                     )
                 }
             };
-            grid_buf[base + k] = s;
             b_idx += bps;
+            if num_ports == 1 {
+                grid_buf[base + k] = s;
+            } else if !have_prev {
+                prev_idx = base + k;
+                prev_sym = s;
+                have_prev = true;
+            } else {
+                let (pa, pb) = if num_ports == 4 && (pair_idx & 1) == 1 {
+                    (1, 3)
+                } else if num_ports == 4 {
+                    (0, 2)
+                } else {
+                    (0, 1)
+                };
+                put_sfbc_pair(
+                    grid_buf,
+                    stride,
+                    separate_ports,
+                    pa,
+                    pb,
+                    prev_idx,
+                    base + k,
+                    prev_sym,
+                    s,
+                );
+                have_prev = false;
+                pair_idx += 1;
+            }
         }
     }
 
-    // 6. OFDM modulate into `Iq16`.
+    Ok(())
+}
+
+/// Public helper for tests/loopback: synthesises a complete `1.0 ms` downlink subframe containing
+/// CRS (`1`, `2`, or `4` ports per `mib.num_ant_ports`), PCFICH, PDCCH (`DCI 1A` or `DCI 1C`),
+/// and Turbo-coded PDSCH (SIB transport block), summed into `out_iq` over a flat unity channel.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_dl_sib_subframe(
+    tb_bytes: &[u8],
+    tbs_bits: usize,
+    pci: u16,
+    subframe_idx: u8,
+    cfi: u8,
+    mib: &Mib,
+    grant: &DciGrant,
+    modulation: Modulation,
+    n_rb_dl: usize,
+    n_fft: usize,
+    cp: CyclicPrefix,
+    skip_sync_pbch: bool,
+    scale: f32,
+    out_iq: &mut [Iq16],
+    grid_buf: &mut [Complex32],
+    fft_work: &mut [Complex32],
+    reg_scratch: &mut [RegCoord],
+    bit_work_a: &mut [u8],
+    bit_work_b: &mut [u8],
+    bit_work_c: &mut [u8],
+    bit_work_d: &mut [u8],
+    e_buf: &mut [u8],
+) -> LteResult<()> {
+    let n_sc = n_rb_dl * N_SC_RB;
+    let n_sym_slot = cp.symbols_per_slot();
+    let n_sym_sf = n_sym_slot * 2;
+    let sf_samples = cp.subframe_samples(n_fft);
+    if out_iq.len() < sf_samples || grid_buf.len() < n_sym_sf * n_sc {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    fill_dl_sib_subframe_grids(
+        tb_bytes,
+        tbs_bits,
+        pci,
+        subframe_idx,
+        cfi,
+        mib,
+        grant,
+        modulation,
+        n_rb_dl,
+        cp,
+        skip_sync_pbch,
+        false,
+        grid_buf,
+        reg_scratch,
+        bit_work_a,
+        bit_work_b,
+        bit_work_c,
+        bit_work_d,
+        e_buf,
+    )?;
+
+    // OFDM modulate the superposed port grid into `Iq16`.
     let slot_samples = cp.slot_samples(n_fft);
     let mut td_sym = [Complex32::ZERO; 2208]; // max 2048 + 160 normal CP
     for sym in 0..n_sym_sf {
@@ -1597,6 +2441,93 @@ pub fn encode_dl_sib_subframe(
             let re = clamp_f32(td_sym[i].re * scale, -32767.0, 32767.0);
             let im = clamp_f32(td_sym[i].im * scale, -32767.0, 32767.0);
             out_iq[out_off + i] = Iq16::new(re as i16, im as i16);
+        }
+    }
+
+    Ok(())
+}
+
+/// Public helper for multi-antenna multipath tests: synthesises separate time-domain `Complex32`
+/// subframe waveforms per antenna port (`1`, `2`, or `4` ports per `mib.num_ant_ports`).
+///
+/// `out_ports` must contain `mib.num_ant_ports` slices of length `>= cp.subframe_samples(n_fft)`,
+/// and `grid_buf` must contain at least `mib.num_ant_ports * n_sym_sf * n_sc` entries.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_dl_sib_subframe_ports(
+    tb_bytes: &[u8],
+    tbs_bits: usize,
+    pci: u16,
+    subframe_idx: u8,
+    cfi: u8,
+    mib: &Mib,
+    grant: &DciGrant,
+    modulation: Modulation,
+    n_rb_dl: usize,
+    n_fft: usize,
+    cp: CyclicPrefix,
+    skip_sync_pbch: bool,
+    out_ports: &mut [&mut [Complex32]],
+    grid_buf: &mut [Complex32],
+    fft_work: &mut [Complex32],
+    reg_scratch: &mut [RegCoord],
+    bit_work_a: &mut [u8],
+    bit_work_b: &mut [u8],
+    bit_work_c: &mut [u8],
+    bit_work_d: &mut [u8],
+    e_buf: &mut [u8],
+) -> LteResult<()> {
+    let num_ports = mib.num_ant_ports as usize;
+    let n_sc = n_rb_dl * N_SC_RB;
+    let n_sym_slot = cp.symbols_per_slot();
+    let n_sym_sf = n_sym_slot * 2;
+    let stride = n_sym_sf * n_sc;
+    let sf_samples = cp.subframe_samples(n_fft);
+    if !matches!(num_ports, 1 | 2 | 4) || out_ports.len() != num_ports {
+        return Err(LteError::InvalidArg);
+    }
+    for p in out_ports.iter() {
+        if p.len() < sf_samples {
+            return Err(LteError::BufferTooSmall);
+        }
+    }
+
+    fill_dl_sib_subframe_grids(
+        tb_bytes,
+        tbs_bits,
+        pci,
+        subframe_idx,
+        cfi,
+        mib,
+        grant,
+        modulation,
+        n_rb_dl,
+        cp,
+        skip_sync_pbch,
+        true,
+        grid_buf,
+        reg_scratch,
+        bit_work_a,
+        bit_work_b,
+        bit_work_c,
+        bit_work_d,
+        e_buf,
+    )?;
+
+    let slot_samples = cp.slot_samples(n_fft);
+    for (p, out_td) in out_ports.iter_mut().enumerate() {
+        let p_off = p * stride;
+        for sym in 0..n_sym_sf {
+            let slot = sym / n_sym_slot;
+            let sym_in_slot = sym % n_sym_slot;
+            let cp_len = cp.cp_len(n_fft, sym_in_slot);
+            let out_off = slot * slot_samples + cp.symbol_offset_in_slot(n_fft, sym_in_slot);
+            ofdm_mod_symbol(
+                &grid_buf[p_off + sym * n_sc..p_off + (sym + 1) * n_sc],
+                cp_len,
+                n_rb_dl,
+                fft_work,
+                &mut out_td[out_off..out_off + cp_len + n_fft],
+            )?;
         }
     }
 
