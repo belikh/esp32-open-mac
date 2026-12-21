@@ -1,9 +1,11 @@
-//! ESP32-S3 live runtime bridge for `openmac-sdr` (100% pure Rust, receive-only).
+//! ESP32-S3 live runtime bridge for `openmac-sdr` (pure Rust; RX by default, TX
+//! behind the `tx-lab` feature).
 //!
 //! Reserves dump-engine SRAM bank(s) through ESP-IDF's `.reserved_memory_address`
 //! linker section without C files, provides heap-backed burst/FFT/classifier/probe
-//! operations safe for an 8 KiB FreeRTOS CLI stack, and keeps the default build
-//! completely free of transmit code (`tx-lab` is never enabled here).
+//! operations safe for an 8 KiB FreeRTOS CLI stack, and optional 3-bank arbitrary
+//! I/Q DAC transmit via `openmac_sdr_tx_cw` / `openmac_sdr_tx_twotone` when the
+//! `tx-lab` feature is enabled.
 
 #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
 #[repr(C)]
