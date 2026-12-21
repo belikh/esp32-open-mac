@@ -67,7 +67,7 @@ pub const fn reserved_bank_range() -> (u32, u32) {
 #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
 mod device {
     use core::cell::UnsafeCell;
-    use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
     use core::slice;
 
     #[cfg(any(feature = "reserve-two-banks", feature = "reserve-all-banks"))]
@@ -1635,6 +1635,234 @@ mod device {
         );
         -2
     }
+
+    // ---------------------------------------------------------------------------
+    // Transmit (tx-lab feature): arbitrary I/Q DAC playback via the 3-bank engine.
+    // Compiled only when `feature = "tx-lab"` is enabled on ESP32-S3 Xtensa.
+    // ---------------------------------------------------------------------------
+    #[cfg(feature = "tx-lab")]
+    mod tx {
+        use super::*;
+        use crate::tx_lab::{
+            BankSelect, TxPermit, TxRate, generate_cw_tone, generate_two_tone,
+            dac_fire_three_bank, plan_three_bank_frame, validate_tx_permit,
+            resolve_power_step, TX_BANK0_ADDR, TX_BANK1_ADDR, TX_BANK2_ADDR,
+            TX_MAX_AMPLITUDE, TX_DEFAULT_SEAM_CYCLES, SENSITIVE_INTERNAL_SRAM_USAGE_3_REG,
+        };
+
+        const N_PER_BANK: usize = 4096;
+
+        static mut TX_PERMIT: TxPermit = TxPermit::denied();
+
+        pub unsafe fn tx_set_permit(
+            explicit: bool, shielded: bool, authorised: bool, ack: bool, allow_power: bool,
+        ) -> c_int {
+            TX_PERMIT = TxPermit {
+                explicit_tx_enabled: explicit,
+                shielded_lab_confirmed: shielded,
+                band_authorised: authorised,
+                operator_ack: ack,
+                allow_above_min_power: allow_power,
+            };
+            0
+        }
+
+        pub unsafe fn tx_permit_show() {
+            let p = TX_PERMIT;
+            printf(
+                c"sdr tx permit: explicit=%d shielded=%d authorised=%d ack=%d allow_power=%d\n"
+                    .as_ptr(),
+                p.explicit_tx_enabled as c_int,
+                p.shielded_lab_confirmed as c_int,
+                p.band_authorised as c_int,
+                p.operator_ack as c_int,
+                p.allow_above_min_power as c_int,
+            );
+        }
+
+        unsafe fn write_iq_to_bank(base: usize, samples: &[IqSample]) {
+            let ptr = base as *mut u32;
+            for (i, &s) in samples.iter().enumerate() {
+                ptr.add(i).write_volatile(s.to_raw());
+            }
+        }
+
+        pub unsafe fn tx_cw(
+            freq_mhz: u32, tone_hz: i32, amplitude: i16, gain: u8, rate_code: u8,
+        ) -> c_int {
+            let rate = match TxRate::from_code(rate_code) {
+                Some(r) => r,
+                None => {
+                    printf(
+                        c"sdr tx err: bad rate %u (use 0=80M, 1=40M)\n".as_ptr(),
+                        rate_code as c_uint,
+                    );
+                    return -1;
+                }
+            };
+
+            if let Err(e) = validate_tx_permit(freq_mhz, &TX_PERMIT) {
+                printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+
+            let amp = amplitude.clamp(0, TX_MAX_AMPLITUDE);
+            let _step = resolve_power_step(0, &TX_PERMIT);
+
+            let mut b0 = [IqSample::default(); N_PER_BANK];
+            let mut b1 = [IqSample::default(); N_PER_BANK];
+            let mut b2 = [IqSample::default(); N_PER_BANK];
+
+            if generate_cw_tone(&mut b0, tone_hz, rate, amp, gain).is_err()
+                || generate_cw_tone(&mut b1, tone_hz, rate, amp, gain).is_err()
+                || generate_cw_tone(&mut b2, tone_hz, rate, amp, gain).is_err()
+            {
+                printf(c"sdr tx err: waveform generation failed\n".as_ptr());
+                return -1;
+            }
+
+            write_iq_to_bank(TX_BANK0_ADDR, &b0);
+            write_iq_to_bank(TX_BANK1_ADDR, &b1);
+            write_iq_to_bank(TX_BANK2_ADDR, &b2);
+
+            let cpu_mhz = cpu_hz() / 1_000_000;
+            let now = read_ccount();
+            let target = now.wrapping_add(cpu_mhz * 5000);
+            let schedule = match plan_three_bank_frame(
+                [N_PER_BANK, N_PER_BANK, N_PER_BANK],
+                rate,
+                cpu_mhz,
+                target,
+                TX_DEFAULT_SEAM_CYCLES,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    printf(c"sdr tx err: schedule %s\n".as_ptr(), err_name(e));
+                    return -1;
+                }
+            };
+
+            let saved = read32(SENSITIVE_INTERNAL_SRAM_USAGE_3_REG);
+            match dac_fire_three_bank(freq_mhz, &TX_PERMIT, &schedule, saved) {
+                Ok(()) => {
+                    printf(
+                        c"sdr tx cw: %lu MHz tone=%ld Hz amp=%u gain=%u rate=%luM banks=3 ok\n"
+                            .as_ptr(),
+                        freq_mhz as c_ulong,
+                        tone_hz as c_long,
+                        amp as c_uint,
+                        gain as c_uint,
+                        rate.mhz() as c_ulong,
+                    );
+                    0
+                }
+                Err(e) => {
+                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                    -1
+                }
+            }
+        }
+
+        pub unsafe fn tx_twotone(
+            freq_mhz: u32, tone1_hz: i32, tone2_hz: i32, amplitude: i16, gain: u8,
+            rate_code: u8,
+        ) -> c_int {
+            let rate = match TxRate::from_code(rate_code) {
+                Some(r) => r,
+                None => {
+                    printf(
+                        c"sdr tx err: bad rate %u (use 0=80M, 1=40M)\n".as_ptr(),
+                        rate_code as c_uint,
+                    );
+                    return -1;
+                }
+            };
+
+            if let Err(e) = validate_tx_permit(freq_mhz, &TX_PERMIT) {
+                printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+
+            let amp = amplitude.clamp(0, TX_MAX_AMPLITUDE);
+
+            let mut b0 = [IqSample::default(); N_PER_BANK];
+            let mut b1 = [IqSample::default(); N_PER_BANK];
+            let mut b2 = [IqSample::default(); N_PER_BANK];
+
+            if generate_two_tone(&mut b0, tone1_hz, tone2_hz, rate, amp, gain).is_err()
+                || generate_two_tone(&mut b1, tone1_hz, tone2_hz, rate, amp, gain).is_err()
+                || generate_two_tone(&mut b2, tone1_hz, tone2_hz, rate, amp, gain).is_err()
+            {
+                printf(c"sdr tx err: waveform generation failed\n".as_ptr());
+                return -1;
+            }
+
+            write_iq_to_bank(TX_BANK0_ADDR, &b0);
+            write_iq_to_bank(TX_BANK1_ADDR, &b1);
+            write_iq_to_bank(TX_BANK2_ADDR, &b2);
+
+            let cpu_mhz = cpu_hz() / 1_000_000;
+            let now = read_ccount();
+            let target = now.wrapping_add(cpu_mhz * 5000);
+            let schedule = match plan_three_bank_frame(
+                [N_PER_BANK, N_PER_BANK, N_PER_BANK],
+                rate,
+                cpu_mhz,
+                target,
+                TX_DEFAULT_SEAM_CYCLES,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    printf(c"sdr tx err: schedule %s\n".as_ptr(), err_name(e));
+                    return -1;
+                }
+            };
+
+            let saved = read32(SENSITIVE_INTERNAL_SRAM_USAGE_3_REG);
+            match dac_fire_three_bank(freq_mhz, &TX_PERMIT, &schedule, saved) {
+                Ok(()) => {
+                    printf(
+                        c"sdr tx twotone: %lu MHz t1=%ld t2=%ld amp=%u gain=%u rate=%luM ok\n"
+                            .as_ptr(),
+                        freq_mhz as c_ulong,
+                        tone1_hz as c_long,
+                        tone2_hz as c_long,
+                        amp as c_uint,
+                        gain as c_uint,
+                        rate.mhz() as c_ulong,
+                    );
+                    0
+                }
+                Err(e) => {
+                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                    -1
+                }
+            }
+        }
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_tx_permit(
+        explicit: c_int, shielded: c_int, authorised: c_int, ack: c_int, allow_power: c_int,
+    ) -> c_int {
+        tx::tx_set_permit(
+            explicit != 0, shielded != 0, authorised != 0, ack != 0, allow_power != 0,
+        );
+        tx::tx_permit_show();
+        0
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_tx_cw(
+        freq_mhz: u32, tone_hz: i32, amplitude: i16, gain: u8, rate_code: u8,
+    ) -> c_int {
+        tx::tx_cw(freq_mhz, tone_hz, amplitude, gain, rate_code)
+    }
+
+    pub unsafe extern "C" fn openmac_sdr_tx_twotone(
+        freq_mhz: u32, tone1_hz: i32, tone2_hz: i32, amplitude: i16, gain: u8, rate_code: u8,
+    ) -> c_int {
+        tx::tx_twotone(freq_mhz, tone1_hz, tone2_hz, amplitude, gain, rate_code)
+    }
+
 }
 
 #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]

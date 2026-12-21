@@ -648,7 +648,7 @@ pub mod device {
   ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on|off|list\n\
   sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0\n\
   sdr cap [n] [0|1|6] | spec [n] [0|1|6] | lte <mhz> | ctdo [apply] | vco\n\
-  sdr probe regs | lanes | ctrl | coex | deep\n\
+  sdr probe regs | lanes | ctrl | coex | deep | tx permit <e>  <a> <k> <p> | tx cw <mhz> <tone> <amp> [gain] [rate] | tx twotone <mhz> <t1> <t2> <amp> [gain] [rate]\n\
   lte status | bands | netif status|init | sim status|save|load [kv]|clear | mib <mhz> [ms] | sib <mhz> [ms] | loopback\n\
   elrs status | bands | scan <mhz> [ms]\n\
   rc status | scan <mhz> [ms]\n\
@@ -879,6 +879,40 @@ pub mod device {
                 }
             } else if strcmp(argv[1], c"vco".as_ptr()) == 0 {
                 let _ = runtime::openmac_sdr_vco_sweep();
+            } else if strcmp(argv[1], c"tx".as_ptr()) == 0 && argc >= 3 {
+                #[cfg(feature = "tx-lab")]
+                {
+                    if strcmp(argv[2], c"permit".as_ptr()) == 0 && argc >= 7 {
+                        let e = atoi(argv[3]) != 0;
+                        let s = atoi(argv[4]) != 0;
+                        let a = atoi(argv[5]) != 0;
+                        let k = atoi(argv[6]) != 0;
+                        let p = if argc >= 8 { atoi(argv[7]) != 0 } else { false };
+                        let _ = runtime::openmac_sdr_tx_permit(e as c_int, s as c_int, a as c_int, k as c_int, p as c_int);
+                    } else if strcmp(argv[2], c"cw".as_ptr()) == 0 && argc >= 6 {
+                        let f = atoi(argv[3]).max(1) as u32;
+                        let t = atoi(argv[4]) as i32;
+                        let a = atoi(argv[5]).clamp(0, 511) as i16;
+                        let g = if argc >= 7 { atoi(argv[6]).clamp(0, 82) as u8 } else { 40 };
+                        let r = if argc >= 8 { atoi(argv[7]).max(0) as u8 } else { 0 };
+                        let _ = runtime::openmac_sdr_tx_cw(f, t, a, g, r);
+                    } else if strcmp(argv[2], c"twotone".as_ptr()) == 0 && argc >= 7 {
+                        let f = atoi(argv[3]).max(1) as u32;
+                        let t1 = atoi(argv[4]) as i32;
+                        let t2 = atoi(argv[5]) as i32;
+                        let a = atoi(argv[6]).clamp(0, 511) as i16;
+                        let g = if argc >= 8 { atoi(argv[7]).clamp(0, 82) as u8 } else { 40 };
+                        let r = if argc >= 9 { atoi(argv[8]).max(0) as u8 } else { 0 };
+                        let _ = runtime::openmac_sdr_tx_twotone(f, t1, t2, a, g, r);
+                    } else {
+                        printf(c"usage: sdr tx permit <explicit> <shielded> <authorised> <ack> <allow_power> | tx cw <mhz> <tone_hz> <amp> [gain] [rate] | tx twotone <mhz> <t1> <t2> <amp> [gain] [rate]\n".as_ptr());
+                    }
+                }
+                #[cfg(not(feature = "tx-lab"))]
+                {
+                    let _ = (argc, argv);
+                    printf(c"sdr tx: rebuild openmac-app with openmac-sdr/tx-lab feature\n".as_ptr());
+                }
             } else if strcmp(argv[1], c"probe".as_ptr()) == 0 && argc >= 3 {
                 if strcmp(argv[2], c"regs".as_ptr()) == 0 {
                     runtime::openmac_sdr_probe_regs();
@@ -894,7 +928,7 @@ pub mod device {
                     printf(c"usage: sdr probe regs | lanes | ctrl | coex | deep\n".as_ptr());
                 }
             } else {
-                printf(c"usage: sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0 | cap [n] [rate] | spec [n] [rate] | lte <mhz> | ctdo [apply] | vco | probe regs|lanes|ctrl|coex\n".as_ptr());
+                printf(c"usage: sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0 | cap [n] [rate] | spec [n] [rate] | lte <mhz> | ctdo [apply] | vco | probe regs|lanes|ctrl|coex | tx permit <e> <s> <a> <k> <p> | tx cw <mhz> <tone> <amp> [gain] [rate] | tx twotone <mhz> <t1> <t2> <amp> [gain] [rate]\n".as_ptr());
             }
         }
         #[cfg(not(all(target_arch = "xtensa", openmac_target_esp32s3)))]
