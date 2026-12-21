@@ -42,6 +42,8 @@ pub const ATT_ERR_INVALID_PDU: u8 = 0x04;
 pub const ATT_ERR_REQUEST_NOT_SUPPORTED: u8 = 0x06;
 pub const ATT_ERR_INVALID_OFFSET: u8 = 0x07;
 pub const ATT_ERR_ATTRIBUTE_NOT_FOUND: u8 = 0x0a;
+pub const ATT_ERR_INVALID_ATTR_VAL_LEN: u8 = 0x0d;
+pub const ATT_ERR_UNSUPPORTED_GROUP_TYPE: u8 = 0x10;
 
 // GATT Handles
 pub const HANDLE_GAP_SVC: u16 = 0x0001;
@@ -403,10 +405,30 @@ impl GattServer {
                         0,
                     );
                 }
-                if !(uuid_raw.len() == 2 && u16::from_le_bytes([uuid_raw[0], uuid_raw[1]]) == 0x2800)
-                {
+                if uuid_raw.len() != 2 && uuid_raw.len() != 16 {
                     return (
-                        Self::write_error(op, start, ATT_ERR_ATTRIBUTE_NOT_FOUND, out_l2cap),
+                        Self::write_error(op, start, ATT_ERR_INVALID_PDU, out_l2cap),
+                        0,
+                    );
+                }
+                if uuid_raw.len() == 2 {
+                    let group_uuid = u16::from_le_bytes([uuid_raw[0], uuid_raw[1]]);
+                    if group_uuid == 0x2801 {
+                        // Secondary Service is a valid grouping type; we expose none.
+                        return (
+                            Self::write_error(op, start, ATT_ERR_ATTRIBUTE_NOT_FOUND, out_l2cap),
+                            0,
+                        );
+                    }
+                    if group_uuid != 0x2800 {
+                        return (
+                            Self::write_error(op, start, ATT_ERR_UNSUPPORTED_GROUP_TYPE, out_l2cap),
+                            0,
+                        );
+                    }
+                } else {
+                    return (
+                        Self::write_error(op, start, ATT_ERR_UNSUPPORTED_GROUP_TYPE, out_l2cap),
                         0,
                     );
                 }
@@ -681,14 +703,62 @@ impl GattServer {
                 let data = &pdu[3..];
                 let mut ntf_len = 0usize;
 
+                if handle == 0 || handle > HANDLE_MAX {
+                    let rsp = if op == ATT_WRITE_REQ {
+                        Self::write_error(op, handle, ATT_ERR_INVALID_HANDLE, out_l2cap)
+                    } else {
+                        0
+                    };
+                    return (rsp, 0);
+                }
+
                 match handle {
                     HANDLE_TEL_CCCD => {
-                        if data.len() >= 2 {
-                            self.cccd_tel = u16::from_le_bytes([data[0], data[1]]);
+                        if data.len() != 2 {
+                            let rsp = if op == ATT_WRITE_REQ {
+                                Self::write_error(
+                                    op,
+                                    handle,
+                                    ATT_ERR_INVALID_ATTR_VAL_LEN,
+                                    out_l2cap,
+                                )
+                            } else {
+                                0
+                            };
+                            return (rsp, 0);
                         }
+                        let val = u16::from_le_bytes([data[0], data[1]]);
+                        // Telemetry supports Notify (0x0001) only; reject Indicate (0x0002) and reserved bits.
+                        if (val & !0x0001) != 0 {
+                            let rsp = if op == ATT_WRITE_REQ {
+                                Self::write_error(
+                                    op,
+                                    handle,
+                                    ATT_ERR_REQUEST_NOT_SUPPORTED,
+                                    out_l2cap,
+                                )
+                            } else {
+                                0
+                            };
+                            return (rsp, 0);
+                        }
+                        self.cccd_tel = val;
                     }
                     HANDLE_CTL_VAL => {
-                        let n = data.len().min(self.control.len());
+                        if data.len() > self.control.len() {
+                            let rsp = if op == ATT_WRITE_REQ {
+                                Self::write_error(
+                                    op,
+                                    handle,
+                                    ATT_ERR_INVALID_ATTR_VAL_LEN,
+                                    out_l2cap,
+                                )
+                            } else {
+                                0
+                            };
+                            return (rsp, 0);
+                        }
+                        let n = data.len();
                         self.control[..n].copy_from_slice(&data[..n]);
                         self.control_len = n;
                         if self.notify_enabled() {
@@ -696,7 +766,8 @@ impl GattServer {
                             ack[..4].copy_from_slice(b"ack:");
                             let an = n.min(16);
                             ack[4..4 + an].copy_from_slice(&data[..an]);
-                            ntf_len = self.build_notification(HANDLE_TEL_VAL, &ack[..4 + an], out_ntf);
+                            ntf_len =
+                                self.build_notification(HANDLE_TEL_VAL, &ack[..4 + an], out_ntf);
                         }
                     }
                     _ => {
@@ -758,17 +829,17 @@ pub(crate) fn gatt_handle_acl_rx(
     S_GATT_LOCK.enter();
     let res = unsafe { (*S_GATT.0.get()).handle_acl_pdu(llid, payload, out_l2cap, out_ntf) };
     S_GATT_LOCK.exit();
-    if res.0 > 0 {
-        S_GATT_TX.fetch_add(1, Ordering::Relaxed);
-    }
-    if res.1 > 0 {
-        S_GATT_TX.fetch_add(1, Ordering::Relaxed);
-    }
     res
 }
 
 /// Update the Telemetry characteristic value and, if a Central is connected and
 /// subscribed to notifications, queue an ATT Handle Value Notification (`0x1B`).
+///
+/// Returns:
+/// - `0` on success (notification enqueued and BLE scheduler woken)
+/// - `-1` if disconnected
+/// - `-2` if notifications are not enabled on CCCD
+/// - `-3` if the TX notification queue is full
 #[no_mangle]
 pub unsafe extern "C" fn openmac_ble_gatt_notify(text: *const c_char) -> i32 {
     let bytes: &[u8] = if text.is_null() {
@@ -785,13 +856,25 @@ pub unsafe extern "C" fn openmac_ble_gatt_notify(text: *const c_char) -> i32 {
     S_GATT_LOCK.enter();
     let srv = &mut *S_GATT.0.get();
     srv.set_telemetry(bytes);
-    let ntf_len = srv.build_notification(HANDLE_TEL_VAL, bytes, &mut ntf);
-    S_GATT_LOCK.exit();
-
-    if ntf_len > 0 && crate::conn::conn_enqueue_acl(&ntf[..ntf_len]) {
-        S_GATT_TX.fetch_add(1, Ordering::Relaxed);
-        0
+    let enabled = srv.notify_enabled();
+    let ntf_len = if enabled {
+        srv.build_notification(HANDLE_TEL_VAL, bytes, &mut ntf)
     } else {
         0
+    };
+    S_GATT_LOCK.exit();
+
+    if !crate::conn::is_connected() {
+        return -1;
+    }
+    if !enabled || ntf_len == 0 {
+        return -2;
+    }
+    if crate::conn::conn_enqueue_notify(&ntf[..ntf_len]) {
+        S_GATT_TX.fetch_add(1, Ordering::Relaxed);
+        crate::hw::ble_notify_sched_task();
+        0
+    } else {
+        -3
     }
 }

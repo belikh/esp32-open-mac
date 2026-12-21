@@ -289,6 +289,8 @@ pub struct PeerRateState {
     last_seen_us: i64,
     tx_counter: u32,
     probe_counter: u32,
+    probe_active: bool,
+    probe_rate: u32,
     current_ladder_idx: u8,
     consec_failures: u8,
     link_failed: bool,
@@ -311,6 +313,8 @@ impl PeerRateState {
             last_seen_us: 0,
             tx_counter: 0,
             probe_counter: 0,
+            probe_active: false,
+            probe_rate: 0,
             current_ladder_idx: 0,
             consec_failures: 0,
             link_failed: false,
@@ -367,6 +371,8 @@ impl PeerRateState {
         self.link_failed = false;
         self.tx_counter = 0;
         self.probe_counter = 0;
+        self.probe_active = false;
+        self.probe_rate = 0;
 
         let ladder = self.ladder();
         let initial_idx = if self.caps.ht_capable {
@@ -540,7 +546,12 @@ impl PeerRateState {
         };
 
         let slot = ladder[chosen_idx] as usize;
-        rate_decision_from_code(RATE_SLOT_CODES[slot], self.ht40_active)
+        let chosen_rate = RATE_SLOT_CODES[slot];
+        if chosen_idx != cur_idx {
+            self.probe_active = true;
+            self.probe_rate = chosen_rate;
+        }
+        rate_decision_from_code(chosen_rate, self.ht40_active)
     }
 
     /// Updates Minstrel EWMA statistics and performs step-down / link-failure detection.
@@ -560,10 +571,16 @@ impl PeerRateState {
         let cur_idx = (self.current_ladder_idx as usize).min(ladder.len() - 1);
         let cur_slot = ladder[cur_idx] as usize;
 
+        let is_probe_result = self.probe_active && self.probe_rate == phy_rate;
+        if is_probe_result {
+            self.probe_active = false;
+        }
+
         if acked {
             self.consec_failures = 0;
             self.link_failed = false;
-        } else {
+        } else if !is_probe_result {
+            // A failed probe explores an adjacent rate and must not count toward link failure.
             self.consec_failures = self.consec_failures.saturating_add(1);
             if self.consec_failures >= threshold {
                 self.link_failed = true;
@@ -607,7 +624,7 @@ impl PeerRateState {
 
             // Immediate step-down when the active rate suffers consecutive losses
             // or exhausts multiple hardware retries without an ACK.
-            if !acked && (slot == cur_slot || self.consec_failures >= 2) {
+            if !acked && !is_probe_result && (slot == cur_slot || self.consec_failures >= 2) {
                 let is_cur_loss = slot == cur_slot
                     && (st.consec_failures >= 2 || retry_count >= 2);
                 let multi_loss = self.consec_failures >= 2;
@@ -1064,5 +1081,30 @@ mod tests {
         assert!(!dec.ht40);
         assert_eq!(dec.mcs, None);
         assert_eq!(dec.phy_rate, PHY_RATE_6M);
+    }
+
+    #[test]
+    fn failed_probe_does_not_increment_consec_failures_or_step_down() {
+        let mut table = PeerRateTable::new();
+        table.set_link_fail_threshold(2);
+        assert!(table.upsert_peer(&PEER_A, ht_caps(false, false), -72, false, 0));
+        let base_rate = table.get_peer(&PEER_A).unwrap().current_rate().phy_rate;
+
+        // Send 9 normal frames (indices 0..8), then 10th frame (index 9) is a probe.
+        for i in 0..9 {
+            let dec = table.select_rate(&PEER_A, (i + 1) * 100);
+            assert_eq!(dec.phy_rate, base_rate);
+            let fb = table.record_tx_status(&PEER_A, dec.phy_rate, true, 0, (i + 1) * 100 + 50);
+            assert_eq!(fb.consec_failures, 0);
+        }
+
+        let probe_dec = table.select_rate(&PEER_A, 1_000);
+        assert_ne!(probe_dec.phy_rate, base_rate, "10th frame must probe an adjacent rate");
+
+        // Probe failure must NOT increment consec_failures, trigger link_failed, or step down base_rate.
+        let fb = table.record_tx_status(&PEER_A, probe_dec.phy_rate, false, 7, 1_100);
+        assert_eq!(fb.consec_failures, 0);
+        assert!(!fb.link_failed);
+        assert_eq!(fb.current_rate.phy_rate, base_rate);
     }
 }

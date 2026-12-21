@@ -2,31 +2,34 @@
 
 use openmac_lte::phy::fft::{CyclicPrefix, N_SC_RB};
 use openmac_lte::phy::math::{abs_f32, sin_cos_f32, Complex32, TAU};
+use openmac_lte::phy::turbo::{prev_code_block_size, qpp_params, select_code_block_size, QPP_TABLE};
 #[cfg(feature = "tx-lab")]
 use openmac_lte::phy::pdcch_pdsch::Modulation;
 #[cfg(feature = "tx-lab")]
 use openmac_lte::phy::turbo::{TurboConfig, TurboScratch, TURBO_WIN};
 use openmac_lte::ul::{
     apply_half_sc_shift, band_by_number, decode_rm20_soft, encode_rm20, logical_to_physical_root,
-    logical_to_physical_root_format4, mixed_radix_dft, prach_generate_fd, prach_n_cs,
-    prach_zc_root, pusch_c_init, pusch_code_block_count, remove_cp, remove_half_sc_shift,
+    logical_to_physical_root_format4, map_n_dmrs_2, mixed_radix_dft, prach_freq_offset_bins,
+    prach_generate_fd, prach_n_cs, prach_zc_root, pucch_slot_prb, pusch_c_init,
+    pusch_code_block_count, remove_cp, remove_half_sc_shift, scale_and_clip_to_dac10,
     scfdma_demod_slot, scfdma_demod_symbol, tdd_harq_process_count, tdd_k_phich, tdd_k_pusch,
     tdd_special_subframe_symbols, tdd_subframe_direction, tdd_switch_period_ms,
     tdd_ul_subframe_count, transform_deprecode, ul_dmrs_base_seq, ul_dmrs_group_u_v,
-    ul_dmrs_sequence, ul_sc_to_fft_bin, DuplexMode, PrachFormat, SubframeDirection, UlGrant,
-    UlHarqScheduler, BAND_1, BAND_3, BAND_40, BAND_41, BAND_7, FDD_HARQ_PROCESSES, FDD_K_PHICH,
-    FDD_K_PUSCH, FDD_K_RAR, N_TA_MAX, N_TA_OFFSET_FDD, N_TA_OFFSET_TDD, RV_SEQUENCE,
+    ul_dmrs_sequence, ul_dmrs_sequence_with_cp, ul_sc_to_fft_bin, DuplexMode, PrachConfig,
+    PrachFormat, PrachRootSpec, SubframeDirection, UlGrant, UlHarqScheduler, UlPowerControl,
+    BAND_1, BAND_3, BAND_40, BAND_41, BAND_7, FDD_HARQ_PROCESSES, FDD_K_PHICH, FDD_K_PUSCH,
+    FDD_K_RAR, N_DMRS_2_MAP, N_TA_MAX, N_TA_OFFSET_FDD, N_TA_OFFSET_TDD, RV_SEQUENCE,
     SUPPORTED_UL_N_RB, TA_CMD_NEUTRAL,
 };
 
 #[cfg(feature = "tx-lab")]
 use openmac_lte::ul::{
-    detect_prach_preamble, detect_pucch_format1, decode_pucch_format2, insert_cp,
-    modulate_pucch_format1_grid, modulate_pucch_format2_grid, modulate_pucch_subframe,
+    decode_pucch_format2, demodulate_pucch_subframe, detect_prach_preamble, detect_pucch_format1,
+    insert_cp, modulate_pucch_format1_grid, modulate_pucch_format2_grid, modulate_pucch_subframe,
     pusch_rx_llrs, pusch_rx_subframe, pusch_rx_subframe_soft, pusch_tx_subframe, scfdma_mod_slot,
-    scfdma_mod_symbol, synthesize_prach_tx, transform_precode, PrachConfig, PrachRootSpec,
-    PucchFormat, PucchFormat1Config, PucchFormat2Config, PucchPayload, PuschConfig, PuschEqualiser,
-    PuschScratch, PuschTxScratch, TxPermitToken,
+    scfdma_mod_symbol, synthesize_prach_tx, transform_precode, PucchFormat, PucchFormat1Config,
+    PucchFormat2Config, PucchPayload, PuschConfig, PuschEqualiser, PuschScratch, PuschTxScratch,
+    TxPermitToken,
 };
 #[cfg(feature = "tx-lab")]
 use openmac_lte::LteError;
@@ -358,6 +361,7 @@ fn harq_scheduler_fdd_and_tdd_ta_and_retune_plan() {
         rv_idx: None,
         is_rar: true,
         tpc: 1,
+        ul_index: 0,
     };
     let msg3 = sched.schedule_rar_grant(10, 2, 100, rar_grant).unwrap();
     assert_eq!(msg3.subframe, 2 + FDD_K_RAR);
@@ -382,6 +386,7 @@ fn harq_scheduler_fdd_and_tdd_ta_and_retune_plan() {
         rv_idx: None,
         is_rar: false,
         tpc: 1,
+        ul_index: 0,
     };
     let tx0 = sched.on_ul_grant(20, 0, grant).unwrap();
     assert_eq!(tx0.subframe, FDD_K_PUSCH);
@@ -625,24 +630,10 @@ fn pucch_format1_1a_1b_and_format2_loopback() {
     }
     add_awgn(&mut td, 0.08, &mut seed);
 
-    let slot_samples = cp.slot_samples(n_fft);
     let mut rx_prb = [Complex32::ZERO; 14 * N_SC_RB];
     let mut full_grid = vec![Complex32::ZERO; 7 * n_rb_ul * N_SC_RB];
-    for slot_rel in 0..2usize {
-        scfdma_demod_slot(
-            &td[slot_rel * slot_samples..(slot_rel + 1) * slot_samples],
-            cp,
-            n_rb_ul,
-            &mut fft_work,
-            &mut full_grid,
-        )
+    demodulate_pucch_subframe(&td, prb_idx, n_rb_ul, cp, &mut fft_work, &mut full_grid, &mut rx_prb)
         .unwrap();
-        for sym in 0..7usize {
-            let src = sym * n_rb_ul * N_SC_RB + prb_idx * N_SC_RB;
-            let dst = (slot_rel * 7 + sym) * N_SC_RB;
-            rx_prb[dst..dst + N_SC_RB].copy_from_slice(&full_grid[src..src + N_SC_RB]);
-        }
-    }
     let rx2 = decode_pucch_format2(&cfg2, &rx_prb).unwrap();
     assert_eq!(rx2.payload, PucchPayload::Format2 { bits: cqi, len: 10 });
 }
@@ -1071,4 +1062,226 @@ fn pusch_extended_cp_multi_cb_crc24b_and_crc_reject() {
     .unwrap();
     assert_eq!(meta_big.tb_byte_len, tb_big.len());
     assert_eq!(decoded_big, tb_big);
+}
+
+#[test]
+fn turbo_188_qpp_table_dmrs_map_and_prach_spec_checks() {
+    // 1. All 188 entries of 3GPP TS 36.212 Table 5.1.3-3 present and strictly ascending.
+    assert_eq!(QPP_TABLE.len(), 188);
+    assert_eq!(QPP_TABLE[0].0, 40);
+    assert_eq!(QPP_TABLE[187].0, 6144);
+    for w in QPP_TABLE.windows(2) {
+        assert!(w[0].0 < w[1].0);
+    }
+    assert!(qpp_params(512).is_some());
+    assert!(qpp_params(1216).is_some());
+    assert_eq!(select_code_block_size(41), Some((48, 7)));
+    assert_eq!(prev_code_block_size(48), Some(40));
+    assert_eq!(prev_code_block_size(40), None);
+
+    // 2. TS 36.211 Table 5.5.2.1.1-1 n_DMRS^(2) mapping and Extended CP n_PRS difference.
+    assert_eq!(N_DMRS_2_MAP, [0, 6, 3, 4, 2, 8, 10, 9]);
+    for dci in 0..8u8 {
+        assert_eq!(map_n_dmrs_2(dci), N_DMRS_2_MAP[dci as usize]);
+    }
+    let mut dmrs_norm = [Complex32::ZERO; 12];
+    let mut dmrs_ext = [Complex32::ZERO; 12];
+    ul_dmrs_sequence_with_cp(
+        1, 17, 1, 0, 0, 0, false, false, CyclicPrefix::Normal, &mut dmrs_norm,
+    )
+    .unwrap();
+    ul_dmrs_sequence_with_cp(
+        1, 17, 1, 0, 0, 0, false, false, CyclicPrefix::Extended, &mut dmrs_ext,
+    )
+    .unwrap();
+    assert_ne!(dmrs_norm, dmrs_ext, "Extended CP must use 6 symbols/slot in n_PRS");
+
+    // 3. PRACH Format 3 guard time = 21,984 T_s (total = 92,160 T_s = 3 subframes).
+    assert_eq!(PrachFormat::Format3.t_gt_ts(), 21_984);
+    assert_eq!(
+        PrachFormat::Format3.t_cp_ts()
+            + PrachFormat::Format3.t_seq_ts()
+            + PrachFormat::Format3.t_gt_ts(),
+        92_160
+    );
+
+    // 4. PRACH logical root wrap modulo 838 (Formats 0-3) and 138 (Format 4).
+    let cfg_wrap0 = PrachConfig {
+        format: PrachFormat::Format0,
+        root: PrachRootSpec::Logical(837),
+        zcz_config: 0, // 1 shift per root => preamble 1 wraps to logical root 0
+        high_speed_flag: false,
+        freq_offset_bins: 0,
+    };
+    assert_eq!(
+        cfg_wrap0.resolve_preamble(0).unwrap().0,
+        logical_to_physical_root(PrachFormat::Format0, 837).unwrap()
+    );
+    assert_eq!(
+        cfg_wrap0.resolve_preamble(1).unwrap().0,
+        logical_to_physical_root(PrachFormat::Format0, 0).unwrap()
+    );
+
+    let cfg_wrap4 = PrachConfig {
+        format: PrachFormat::Format4,
+        root: PrachRootSpec::Logical(137),
+        zcz_config: 6, // N_CS = 15 => 139 / 15 = 9 shifts per root => preamble 9 wraps to root 0
+        high_speed_flag: false,
+        freq_offset_bins: 0,
+    };
+    assert_eq!(
+        cfg_wrap4.resolve_preamble(9).unwrap().0,
+        logical_to_physical_root(PrachFormat::Format4, 0).unwrap()
+    );
+
+    // 5. PRACH TS 36.211 §5.7.1 frequency offset helper + PUCCH slot-1 mirroring helper.
+    // For n_prb_ra = 0, n_rb_ul = 6: k0 = -36; Format0: (7 + 12*(-36) + 6) mod 1536 = 1117.
+    assert_eq!(prach_freq_offset_bins(PrachFormat::Format0, 0, 6).unwrap(), 1117);
+    // Format4: (2 + 2*(-36) + 1) mod 256 = 187.
+    assert_eq!(prach_freq_offset_bins(PrachFormat::Format4, 0, 6).unwrap(), 187);
+    assert_eq!(pucch_slot_prb(0, 0, 6), 0);
+    assert_eq!(pucch_slot_prb(0, 1, 6), 5);
+    assert_eq!(pucch_slot_prb(1, 1, 6), 4);
+}
+
+#[test]
+fn harq_tdd_config0_sfn_wrap_rv_power_control_and_dac10() {
+    // TDD rejects mismatched DL/UL frequencies.
+    assert!(UlHarqScheduler::new(&BAND_40, Some(0), 2350, 2360, 0).is_err());
+
+    // TDD Config 0 ul_index (bit1=sf+4, bit0=sf+7, 3=both) and i_phich disambiguation.
+    let mut cfg0 = UlHarqScheduler::new(&BAND_40, Some(0), 2350, 2350, 0).unwrap();
+    let g_idx1 = UlGrant {
+        prb_start: 0,
+        prb_len: 2,
+        mcs: 4,
+        ndi: true,
+        rv_idx: None,
+        is_rar: false,
+        tpc: 1,
+        ul_index: 1, // LSB -> k=7 (sf 0 -> sf 7)
+    };
+    let tx_sf7 = cfg0.on_ul_grant(0, 0, g_idx1).unwrap();
+    assert_eq!(tx_sf7.subframe, 7);
+    let g_idx2 = UlGrant { ul_index: 2, ..g_idx1 }; // MSB -> k=4 (sf 0 -> sf 4)
+    let tx_sf4 = cfg0.on_ul_grant(0, 0, g_idx2).unwrap();
+    assert_eq!(tx_sf4.subframe, 4);
+    assert_ne!(tx_sf4.pid, tx_sf7.pid);
+
+    // SF 4 PHICH arrives at SF 0 (next frame, k_PHICH = 6, I_PHICH = 1);
+    // SF 7 PHICH arrives at SF 1 (next frame, k_PHICH = 4, I_PHICH = 0).
+    let retx4 = cfg0.on_phich_ex(1, 0, false, 1).unwrap().unwrap();
+    assert_eq!(retx4.pid, tx_sf4.pid);
+    assert_eq!(retx4.rv_idx, 2);
+    let retx7 = cfg0.on_phich_ex(1, 1, false, 0).unwrap().unwrap();
+    assert_eq!(retx7.pid, tx_sf7.pid);
+
+    // Explicit adaptive retx `grant.rv_idx = Some(3)` must persist through `poll_tx`.
+    let mut fdd = UlHarqScheduler::new(&BAND_7, None, 2650, 2530, 0).unwrap();
+    let g_new = UlGrant { rv_idx: None, ndi: true, ..g_idx1 };
+    let t0 = fdd.on_ul_grant(10, 0, g_new).unwrap();
+    let g_adapt = UlGrant { rv_idx: Some(3), ndi: true, ..g_idx1 };
+    let t1 = fdd.on_ul_grant(10, 8, g_adapt).unwrap();
+    assert_eq!(t1.pid, t0.pid);
+    assert_eq!(t1.rv_idx, 3);
+    let polled = fdd.poll_tx(t1.sfn, t1.subframe).unwrap();
+    assert_eq!(polled.rv_idx, 3);
+
+    // SFN wrap across 1023 -> 0 keeps monotonic PID sequence on TDD Config 6 (5 UL/frame, 6 PIDs).
+    let mut cfg6 = UlHarqScheduler::new(&BAND_40, Some(6), 2350, 2350, 0).unwrap();
+    let mut seen_pids = Vec::new();
+    for (sfn, sf) in [(1023u16, 0u8), (1023, 1), (1023, 5), (1023, 6), (1023, 9), (0, 0)] {
+        let tx = cfg6.on_ul_grant(sfn, sf, g_new).unwrap();
+        seen_pids.push(tx.pid);
+    }
+    // Six consecutive UL subframes across SFN wrap must hit all 6 distinct HARQ PIDs!
+    seen_pids.sort_unstable();
+    seen_pids.dedup();
+    assert_eq!(seen_pids.len(), 6);
+
+    // UL Power Control (TS 36.213 §5.1.1) + 10-bit DAC soft clipper.
+    let mut pc = UlPowerControl::new(23.0, -85.0, 0.8, true).unwrap();
+    let p_lo = pc.pusch_tx_power_dbm(1, 80.0, 0.0);
+    let p_hi = pc.pusch_tx_power_dbm(25, 140.0, 0.0);
+    assert!(p_lo < p_hi);
+    assert!((p_hi - pc.p_cmax_dbm).abs() < 1e-4, "must clamp at P_CMAX");
+    assert_eq!(pc.apply_tpc(3), 3.0);
+    assert_eq!(pc.apply_tpc(0), 2.0);
+
+    let iq_in = [
+        Complex32::new(0.25, -0.5),
+        Complex32::new(5.0, 5.0),
+        Complex32::new(-10.0, 0.0),
+    ];
+    let mut dac = [[0i16; 2]; 3];
+    assert_eq!(scale_and_clip_to_dac10(&iq_in, &mut dac, 200.0), 3);
+    for [i, q] in dac {
+        assert!((-511..=511).contains(&i) && (-511..=511).contains(&q));
+    }
+    // Radial peak clamp preserves 45-degree phase on (5, 5).
+    assert_eq!(dac[1][0], dac[1][1]);
+}
+
+#[cfg(feature = "tx-lab")]
+#[test]
+fn pusch_validate_and_pucch_dtx_delta_ss_and_ext_cp_regressions() {
+    let permit = TxPermitToken::issue_lab_permit();
+
+    // PuschConfig::validate rejects non-power-of-two n_fft, rv_idx > 3, and tb_bit_len > coded_bit_len.
+    let base = PuschConfig {
+        n_id_cell: 1,
+        n_rnti: 1,
+        subframe_idx: 0,
+        n_rb_ul: 6,
+        prb_start: 0,
+        prb_len: 1,
+        n_fft: 128,
+        cp: CyclicPrefix::Normal,
+        modulation: Modulation::Qpsk,
+        rv_idx: 0,
+        tb_bit_len: 40,
+        n_dmrs_1: 0,
+        n_dmrs_2: 0,
+        delta_ss: 0,
+        group_hopping: false,
+        seq_hopping: false,
+    };
+    assert!(base.validate().is_ok());
+    assert!(PuschConfig { n_fft: 96, ..base }.validate().is_err());
+    assert!(PuschConfig { rv_idx: 4, ..base }.validate().is_err());
+    assert!(PuschConfig { tb_bit_len: base.coded_bit_len() + 8, ..base }.validate().is_err());
+
+    // PUCCH Format 1 sr: false must be true zero DTX (zero data AND zero DM-RS).
+    let cfg1 = PucchFormat1Config {
+        format: PucchFormat::Format1,
+        n_id_cell: 17,
+        subframe_idx: 3,
+        n_oc: 0,
+        n_cs: 2,
+        delta_ss: 0,
+        group_hopping: true,
+        seq_hopping: false,
+    };
+    let mut dtx_grid = [Complex32::new(1.0, 1.0); 14 * N_SC_RB];
+    modulate_pucch_format1_grid(&cfg1, PucchPayload::Format1 { sr: false }, &mut dtx_grid, &permit)
+        .unwrap();
+    assert!(dtx_grid.iter().all(|c| c.re == 0.0 && c.im == 0.0));
+
+    // PUCCH ignores delta_ss per TS 36.211 §5.5.1.3 (f_ss^PUCCH = N_ID^cell mod 30).
+    let mut g_d0 = [Complex32::ZERO; 14 * N_SC_RB];
+    let mut g_d9 = [Complex32::ZERO; 14 * N_SC_RB];
+    let cfg_d0 = PucchFormat1Config { format: PucchFormat::Format1a, delta_ss: 0, ..cfg1 };
+    let cfg_d9 = PucchFormat1Config { format: PucchFormat::Format1a, delta_ss: 9, ..cfg1 };
+    modulate_pucch_format1_grid(&cfg_d0, PucchPayload::Format1a { ack0: true }, &mut g_d0, &permit).unwrap();
+    modulate_pucch_format1_grid(&cfg_d9, PucchPayload::Format1a { ack0: true }, &mut g_d9, &permit).unwrap();
+    assert_eq!(g_d0, g_d9);
+
+    // Extended CP rejected cleanly by modulate_pucch_subframe / demodulate_pucch_subframe.
+    let mut fft_w = vec![Complex32::ZERO; 128];
+    let mut sym_sc = vec![Complex32::ZERO; 6 * 6 * N_SC_RB];
+    let mut td = vec![Complex32::ZERO; CyclicPrefix::Extended.subframe_samples(128)];
+    assert_eq!(
+        modulate_pucch_subframe(&g_d0, 0, 6, CyclicPrefix::Extended, &mut fft_w, &mut sym_sc, &mut td, &permit),
+        Err(LteError::Unsupported)
+    );
 }

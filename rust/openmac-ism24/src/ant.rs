@@ -335,6 +335,9 @@ pub fn parse_serial_msg(bytes: &[u8]) -> Result<(AntSerialMsg, usize), AntError>
 #[cfg(any(test, feature = "tx-lab"))]
 pub fn encode_serial_msg(msg: &AntSerialMsg, out: &mut [u8]) -> Result<usize, AntError> {
     let len = msg.len as usize;
+    if len > MAX_SERIAL_DATA_LEN {
+        return Err(AntError::BufferTooSmall);
+    }
     let total = 4 + len;
     if out.len() < total {
         return Err(AntError::BufferTooSmall);

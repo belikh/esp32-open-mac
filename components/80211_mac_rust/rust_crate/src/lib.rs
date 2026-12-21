@@ -177,7 +177,8 @@ fn publish_snapshot<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
     let s1 = QUERY_SNAPSHOT.seq.load(Ordering::Relaxed);
     QUERY_SNAPSHOT
         .seq
-        .store(s1.wrapping_add(1) | 1, Ordering::Release);
+        .store(s1.wrapping_add(1) | 1, Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::Release);
 
     unsafe {
         let snap = &mut *QUERY_SNAPSHOT.data.get();
@@ -256,15 +257,16 @@ fn publish_snapshot<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
 }
 
 #[inline]
-fn read_snapshot_with<R>(mut f: impl FnMut(&MacQuerySnapshot) -> R) -> R {
+fn read_snapshot_with<R>(mut f: impl FnMut(*const MacQuerySnapshot) -> R) -> R {
     loop {
         let s1 = QUERY_SNAPSHOT.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
             core::hint::spin_loop();
             continue;
         }
-        let res = f(unsafe { &*QUERY_SNAPSHOT.data.get() });
-        let s2 = QUERY_SNAPSHOT.seq.load(Ordering::Acquire);
+        let res = f(QUERY_SNAPSHOT.data.get() as *const MacQuerySnapshot);
+        core::sync::atomic::fence(Ordering::Acquire);
+        let s2 = QUERY_SNAPSHOT.seq.load(Ordering::Relaxed);
         if s1 == s2 {
             return res;
         }
@@ -273,7 +275,7 @@ fn read_snapshot_with<R>(mut f: impl FnMut(&MacQuerySnapshot) -> R) -> R {
 
 #[no_mangle]
 pub extern "C" fn rs_mac_get_scan_ap_num() -> u16 {
-    read_snapshot_with(|s| unsafe { core::ptr::read(core::ptr::addr_of!(s.scan_count)) })
+    read_snapshot_with(|s| unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*s).scan_count)) })
 }
 
 #[no_mangle]
@@ -285,10 +287,10 @@ pub unsafe extern "C" fn rs_mac_get_scan_records(
         return 0;
     }
     read_snapshot_with(|s| {
-        let cnt = core::ptr::read(core::ptr::addr_of!(s.scan_count));
+        let cnt = core::ptr::read_volatile(core::ptr::addr_of!((*s).scan_count));
         let n = (cnt as usize).min(max_count as usize);
         for i in 0..n {
-            let rec = core::ptr::read(core::ptr::addr_of!(s.scan_records[i]));
+            let rec = core::ptr::read_volatile(core::ptr::addr_of!((*s).scan_records[i]));
             core::ptr::write(out_records.add(i), rec);
         }
         n as u16
@@ -301,10 +303,10 @@ pub unsafe extern "C" fn rs_mac_sta_get_ap_info(out_record: *mut rs_wifi_scan_re
         return false;
     }
     read_snapshot_with(|s| {
-        if core::ptr::read(core::ptr::addr_of!(s.sta_connected)) == 0 {
+        if core::ptr::read_volatile(core::ptr::addr_of!((*s).sta_connected)) == 0 {
             return false;
         }
-        let rec = core::ptr::read(core::ptr::addr_of!(s.sta_ap));
+        let rec = core::ptr::read_volatile(core::ptr::addr_of!((*s).sta_ap));
         core::ptr::write(out_record, rec);
         true
     })
@@ -317,8 +319,8 @@ pub unsafe extern "C" fn rs_mac_sta_get_rssi(out_rssi: *mut i8) -> bool {
     }
     let (conn, rssi) = read_snapshot_with(|s| {
         (
-            core::ptr::read(core::ptr::addr_of!(s.sta_connected)),
-            core::ptr::read(core::ptr::addr_of!(s.sta_rssi)),
+            core::ptr::read_volatile(core::ptr::addr_of!((*s).sta_connected)),
+            core::ptr::read_volatile(core::ptr::addr_of!((*s).sta_rssi)),
         )
     });
     if conn == 0 {
@@ -335,8 +337,8 @@ pub unsafe extern "C" fn rs_mac_get_channel(
 ) -> bool {
     let (ch, bw) = read_snapshot_with(|s| {
         (
-            core::ptr::read(core::ptr::addr_of!(s.channel)),
-            core::ptr::read(core::ptr::addr_of!(s.bw)),
+            core::ptr::read_volatile(core::ptr::addr_of!((*s).channel)),
+            core::ptr::read_volatile(core::ptr::addr_of!((*s).bw)),
         )
     });
     if !out_primary.is_null() {
@@ -354,7 +356,9 @@ pub unsafe extern "C" fn rs_mac_get_channel(
 
 #[no_mangle]
 pub extern "C" fn rs_mac_ap_get_sta_count() -> u8 {
-    read_snapshot_with(|s| unsafe { core::ptr::read(core::ptr::addr_of!(s.ap_sta_count)) })
+    read_snapshot_with(|s| unsafe {
+        core::ptr::read_volatile(core::ptr::addr_of!((*s).ap_sta_count))
+    })
 }
 
 #[no_mangle]
@@ -367,14 +371,14 @@ pub unsafe extern "C" fn rs_mac_ap_get_sta_mac(
         return false;
     }
     let (cnt, mac, rssi) = read_snapshot_with(|s| {
-        let cnt = core::ptr::read(core::ptr::addr_of!(s.ap_sta_count));
+        let cnt = core::ptr::read_volatile(core::ptr::addr_of!((*s).ap_sta_count));
         if idx >= cnt {
             (cnt, ZERO_MAC, 0i8)
         } else {
             (
                 cnt,
-                core::ptr::read(core::ptr::addr_of!(s.ap_sta_macs[idx as usize])),
-                core::ptr::read(core::ptr::addr_of!(s.ap_sta_rssis[idx as usize])),
+                core::ptr::read_volatile(core::ptr::addr_of!((*s).ap_sta_macs[idx as usize])),
+                core::ptr::read_volatile(core::ptr::addr_of!((*s).ap_sta_rssis[idx as usize])),
             )
         }
     });
@@ -1236,6 +1240,14 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
 
         if let Some(infra) = self.infra_mut() {
             let _ = infra.ampdu_tx.flush_expired(now_us, AMPDU_FLUSH_AGE_US, io);
+            while let Some((peer, tid)) = infra.ampdu_tx.pop_pending_bar() {
+                let ta = if infra.sta.has_target_ap && infra.sta.target_ap.bssid == peer {
+                    infra.sta.cfg.own_mac
+                } else {
+                    infra.ap.cfg.own_mac
+                };
+                let _ = ampdu::send_compressed_bar(&infra.ba, peer, ta, tid, io);
+            }
 
             let mut out_cnt = 0usize;
             let mut expired = [(ZERO_MAC, 0u8); 8];

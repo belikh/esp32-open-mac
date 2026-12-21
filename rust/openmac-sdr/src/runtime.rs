@@ -69,8 +69,12 @@ pub const fn reserved_bank_range() -> (u32, u32) {
 #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
 mod device {
     use core::cell::UnsafeCell;
-    use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    #[cfg(feature = "tx-lab")]
+    use core::ffi::c_long;
+    use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
     use core::slice;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use openmac_idf_sys::rtos::Spinlock;
 
     #[cfg(any(feature = "reserve-two-banks", feature = "reserve-all-banks"))]
     use crate::capture::{
@@ -165,7 +169,51 @@ mod device {
         }
     }
 
+    struct SpinlockGuard<'a>(&'a Spinlock);
+    impl<'a> SpinlockGuard<'a> {
+        #[inline(always)]
+        fn lock(lock: &'a Spinlock) -> Self {
+            lock.enter();
+            Self(lock)
+        }
+    }
+    impl Drop for SpinlockGuard<'_> {
+        #[inline(always)]
+        fn drop(&mut self) {
+            self.0.exit();
+        }
+    }
+
+    static S_STATE_LOCK: Spinlock = Spinlock::new();
     static S_STATE: SyncCell<SdrRuntimeState> = SyncCell(UnsafeCell::new(SdrRuntimeState::new()));
+    static S_RADIO_BUSY: AtomicBool = AtomicBool::new(false);
+
+    struct RadioSessionGuard;
+    impl RadioSessionGuard {
+        fn try_acquire() -> Result<Self, SdrError> {
+            if S_RADIO_BUSY
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                Ok(Self)
+            } else {
+                Err(SdrError::NotReady)
+            }
+        }
+    }
+    impl Drop for RadioSessionGuard {
+        fn drop(&mut self) {
+            S_RADIO_BUSY.store(false, Ordering::Release);
+        }
+    }
+
+    /// Execute `f` with exclusive interrupt-safe spinlock access to `S_STATE`.
+    /// Must only be held for short, non-blocking state reads/updates.
+    #[inline]
+    unsafe fn with_state<R>(f: impl FnOnce(&mut SdrRuntimeState) -> R) -> R {
+        let _guard = SpinlockGuard::lock(&S_STATE_LOCK);
+        f(&mut *S_STATE.0.get())
+    }
 
     unsafe fn state_mut() -> &'static mut SdrRuntimeState {
         &mut *S_STATE.0.get()
@@ -259,7 +307,17 @@ mod device {
     }
 
     pub unsafe extern "C" fn openmac_sdr_print_status() {
-        let st = state_mut();
+        let (inited, freq_mhz, fofs_khz, gain_auto, gain_idx, bw_mhz, snap) = with_state(|st| {
+            (
+                st.inited,
+                st.freq_mhz,
+                st.fofs_khz,
+                st.gain_auto,
+                st.gain_idx,
+                st.bw_mhz,
+                st.ctdo.snapshot(),
+            )
+        });
         let (res_start, res_end) = super::reserved_bank_range();
         let b0 = check_bank_safe_live(0).is_ok();
         let b1 = check_bank_safe_live(1).is_ok();
@@ -268,11 +326,10 @@ mod device {
         let largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         let free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         let largest_psram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        let snap = st.ctdo.snapshot();
 
         printf(
             c"sdr: inited=%d cpu=%luMHz reserved=0x%08lx..0x%08lx (%lu KiB) safe=[b0:%d b1:%d b2:%d]\n".as_ptr(),
-            st.inited as c_int,
+            inited as c_int,
             (cpu_hz() / 1_000_000) as c_ulong,
             res_start as c_ulong,
             res_end as c_ulong,
@@ -294,14 +351,41 @@ mod device {
                 largest_psram as c_ulong,
             );
         }
-        printf(
-            c"sdr: freq=%lu MHz fofs=%ld kHz gain=%s(%u) bw=%lu MHz tx_enabled=0 (rx-only)\n".as_ptr(),
-            st.freq_mhz as c_ulong,
-            st.fofs_khz as c_int,
-            if st.gain_auto { c"auto".as_ptr() } else { c"manual".as_ptr() },
-            st.gain_idx as c_uint,
-            st.bw_mhz as c_ulong,
-        );
+        #[cfg(feature = "tx-lab")]
+        {
+            let permit = tx::get_permit();
+            let stats = crate::tx_lab::tx_stats().snapshot();
+            let denials = stats
+                .permit_denials
+                .saturating_add(stats.bank_denials)
+                .saturating_add(stats.pll_unlock_denials);
+            printf(
+                c"sdr: freq=%lu MHz fofs=%ld kHz gain=%s(%u) bw=%lu MHz tx_lab=enabled permit=%d tx_banks=%u bursts=%lu/%lu to=%lu ab=%lu deny=%lu\n".as_ptr(),
+                freq_mhz as c_ulong,
+                fofs_khz as c_int,
+                if gain_auto { c"auto".as_ptr() } else { c"manual".as_ptr() },
+                gain_idx as c_uint,
+                bw_mhz as c_ulong,
+                permit.explicit_tx_enabled as c_int,
+                crate::tx_lab::reserved_tx_bank_count() as c_uint,
+                stats.bursts_succeeded as c_ulong,
+                stats.bursts_attempted as c_ulong,
+                stats.timeouts as c_ulong,
+                stats.aborts as c_ulong,
+                denials as c_ulong,
+            );
+        }
+        #[cfg(not(feature = "tx-lab"))]
+        {
+            printf(
+                c"sdr: freq=%lu MHz fofs=%ld kHz gain=%s(%u) bw=%lu MHz tx_lab=disabled (rx-only)\n".as_ptr(),
+                freq_mhz as c_ulong,
+                fofs_khz as c_int,
+                if gain_auto { c"auto".as_ptr() } else { c"manual".as_ptr() },
+                gain_idx as c_uint,
+                bw_mhz as c_ulong,
+            );
+        }
         printf(
             c"sdr: ctdo=%s corr_ppb=%ld unc_ppb=%lu pci=%u freq=%lu MHz obs=%lu\n".as_ptr(),
             lock_state_name(snap.state),
@@ -314,10 +398,18 @@ mod device {
     }
 
     pub unsafe extern "C" fn openmac_sdr_set_freq(freq_mhz: u32) -> c_int {
+        let _session = match RadioSessionGuard::try_acquire() {
+            Ok(g) => g,
+            Err(e) => {
+                printf(c"sdr freq err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+        let (corr, fofs) = with_state(|st| {
+            st.freq_mhz = freq_mhz;
+            (st.ctdo.corr_ppb(), st.fofs_khz)
+        });
         let st = state_mut();
-        st.freq_mhz = freq_mhz;
-        let corr = st.ctdo.corr_ppb();
-        let fofs = st.fofs_khz;
         let lo = match ensure_lo(st) {
             Ok(l) => l,
             Err(e) => {
@@ -361,8 +453,15 @@ mod device {
     }
 
     pub unsafe extern "C" fn openmac_sdr_set_sdm_hz(rf_hz: u64) -> c_int {
+        let _session = match RadioSessionGuard::try_acquire() {
+            Ok(g) => g,
+            Err(e) => {
+                printf(c"sdr sdm err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+        };
+        let corr = with_state(|st| st.ctdo.corr_ppb());
         let st = state_mut();
-        let corr = st.ctdo.corr_ppb();
         let lo = match ensure_lo(st) {
             Ok(l) => l,
             Err(e) => {
@@ -408,8 +507,7 @@ mod device {
     }
 
     pub unsafe extern "C" fn openmac_sdr_set_fofs(fofs_khz: i32) {
-        let st = state_mut();
-        st.fofs_khz = fofs_khz;
+        with_state(|st| st.fofs_khz = fofs_khz);
         printf(c"sdr fofs: %ld kHz\n".as_ptr(), fofs_khz as c_int);
     }
 
@@ -866,6 +964,7 @@ mod device {
     }
 
     unsafe fn capture_bank2_in_place(count: usize, rate: SdrRate) -> Result<u32, SdrError> {
+        let _session = RadioSessionGuard::try_acquire()?;
         check_bank_safe_live(2)?;
         let base = bank_base(2)?;
         let owner_bit = bank_usage_bit(2)?;
@@ -1639,27 +1738,45 @@ mod device {
     }
 
     // ---------------------------------------------------------------------------
-    // Transmit (tx-lab feature): arbitrary I/Q DAC playback via the 3-bank engine.
-    // Compiled only when `feature = "tx-lab"` is enabled on ESP32-S3 Xtensa.
+    // Transmit (tx-lab feature): arbitrary I/Q DAC playback via the multi-bank
+    // (1..=3 reserved banks) streaming engine. Compiled ONLY when `feature = "tx-lab"`
+    // is enabled on ESP32-S3 Xtensa.
     // ---------------------------------------------------------------------------
     #[cfg(feature = "tx-lab")]
     mod tx {
         use super::*;
         use crate::tx_lab::{
-            BankSelect, TxPermit, TxRate, generate_cw_tone, generate_two_tone,
-            dac_fire_three_bank, plan_three_bank_frame, validate_tx_permit,
-            resolve_power_step, TX_BANK0_ADDR, TX_BANK1_ADDR, TX_BANK2_ADDR,
-            TX_MAX_AMPLITUDE, TX_DEFAULT_SEAM_CYCLES, SENSITIVE_INTERNAL_SRAM_USAGE_3_REG,
+            advance_phase_for_seam, cos_u32, dac_disarm, dac_fire_banks, hann_ramp_weight,
+            phase_step_u32, plan_multi_bank_frame, resolve_power_step_for_chip, round_clamp_dac,
+            seam_cycles_for_cpu, sin_u32, soft_clip_dac, tx_clear_abort, tx_request_abort,
+            tx_stats, validate_tx_permit, BankSelect, TxPermit, TxPowerStep, TxRate,
+            TX_ARM_GUARD_US, TX_MAX_AMPLITUDE, TX_POWER_LADDER, TX_PRE_SPIN_US, TX_SAMPLES_MAX,
+            TX_ZERO_TAIL_SAMPLES,
         };
 
+        /// Default samples streamed per active bank for CW and two-tone lab tests
+        /// (102.4 us/bank at 40 MS/s, 51.2 us/bank at 80 MS/s; safely exceeds
+        /// `guard + pre_spin` = 22 us at both 160 MHz and 240 MHz CPU clocks).
         const N_PER_BANK: usize = 4096;
+        const RAMP_SAMPLES: usize = 32;
 
-        static mut TX_PERMIT: TxPermit = TxPermit::denied();
+        static S_TX_PERMIT_LOCK: Spinlock = Spinlock::new();
+        static S_TX_PERMIT: SyncCell<TxPermit> = SyncCell(UnsafeCell::new(TxPermit::denied()));
+
+        pub unsafe fn get_permit() -> TxPermit {
+            let _g = SpinlockGuard::lock(&S_TX_PERMIT_LOCK);
+            *S_TX_PERMIT.0.get()
+        }
 
         pub unsafe fn tx_set_permit(
-            explicit: bool, shielded: bool, authorised: bool, ack: bool, allow_power: bool,
+            explicit: bool,
+            shielded: bool,
+            authorised: bool,
+            ack: bool,
+            allow_power: bool,
         ) -> c_int {
-            TX_PERMIT = TxPermit {
+            let _g = SpinlockGuard::lock(&S_TX_PERMIT_LOCK);
+            *S_TX_PERMIT.0.get() = TxPermit {
                 explicit_tx_enabled: explicit,
                 shielded_lab_confirmed: shielded,
                 band_authorised: authorised,
@@ -1670,7 +1787,7 @@ mod device {
         }
 
         pub unsafe fn tx_permit_show() {
-            let p = TX_PERMIT;
+            let p = get_permit();
             printf(
                 c"sdr tx permit: explicit=%d shielded=%d authorised=%d ack=%d allow_power=%d\n"
                     .as_ptr(),
@@ -1682,91 +1799,313 @@ mod device {
             );
         }
 
-        unsafe fn write_iq_to_bank(base: usize, samples: &[IqSample]) {
-            let ptr = base as *mut u32;
-            for (i, &s) in samples.iter().enumerate() {
-                ptr.add(i).write_volatile(s.to_raw());
+        pub unsafe fn tx_print_status() {
+            let p = get_permit();
+            let stats = tx_stats().snapshot();
+            let chip_ver = openmac_phy::esp32s3::cal::phy_s3_get_chip_ver();
+            let banks = available_tx_banks();
+            printf(
+                c"sdr tx: feature=tx-lab chip=V%u banks=%u/%u permit=[e=%d s=%d a=%d k=%d p=%d]\n"
+                    .as_ptr(),
+                chip_ver as c_uint,
+                banks as c_uint,
+                crate::tx_lab::reserved_tx_bank_count() as c_uint,
+                p.explicit_tx_enabled as c_int,
+                p.shielded_lab_confirmed as c_int,
+                p.band_authorised as c_int,
+                p.operator_ack as c_int,
+                p.allow_above_min_power as c_int,
+            );
+            printf(
+                c"sdr tx stats: attempted=%lu ok=%lu timeout=%lu abort=%lu deny_permit=%lu deny_bank=%lu deny_pll=%lu samples=%lu\n"
+                    .as_ptr(),
+                stats.bursts_attempted as c_ulong,
+                stats.bursts_succeeded as c_ulong,
+                stats.timeouts as c_ulong,
+                stats.aborts as c_ulong,
+                stats.permit_denials as c_ulong,
+                stats.bank_denials as c_ulong,
+                stats.pll_unlock_denials as c_ulong,
+                (stats.total_samples as u32) as c_ulong,
+            );
+        }
+
+        pub unsafe fn tx_abort() -> c_int {
+            tx_request_abort();
+            printf(c"sdr tx: abort requested\n".as_ptr());
+            0
+        }
+
+        /// Count contiguous TX banks (`0..=3`, starting at `Bank0`) that are both
+        /// reserved in `.reserved_memory_address` and clear of live `.data/.bss/.iram`.
+        unsafe fn available_tx_banks() -> usize {
+            let mut n = 0usize;
+            for bank in BankSelect::ALL {
+                if bank.is_reserved() && check_bank_safe_live(bank.regs_bank_index()).is_ok() {
+                    n += 1;
+                } else {
+                    break;
+                }
             }
+            n
+        }
+
+        /// RAII guard for the ESP32-S3 TX front end.
+        ///
+        /// Pauses background `phy_track_pll`, saves dump/SRAM registers, tunes
+        /// `RadioLo` and verifies VCO lock, enables PBUS debug/TX PA at the
+        /// chip-revision-aware power step, and unconditionally disarms DAC +
+        /// shuts down TX PA/clock + restores registers + resumes `phy_track_pll`
+        /// on `Drop`.
+        struct TxFrontendGuard {
+            saved_dump_ctrl: u32,
+            saved_dump_cfg: u32,
+            saved_sram_usage: u32,
+            tx_active: bool,
+            power_step: TxPowerStep,
+            chip_ver: u8,
+        }
+
+        impl TxFrontendGuard {
+            unsafe fn enter(
+                lo: &mut RadioLo,
+                freq_mhz: u32,
+                fofs_khz: i32,
+                corr_ppb: i32,
+                requested_step: u8,
+                permit: &TxPermit,
+            ) -> Result<Self, SdrError> {
+                openmac_phy::common::phy_track_pll_pause(true);
+                let mut guard = Self {
+                    saved_dump_ctrl: read32(DUMP_CTRL_REG),
+                    saved_dump_cfg: read32(DUMP_CONFIG_REG),
+                    saved_sram_usage: read32(SRAM_USAGE_3_REG),
+                    tx_active: false,
+                    power_step: TX_POWER_LADDER[0],
+                    chip_ver: 0,
+                };
+
+                // Disarm capture & DAC engines before tuning and front-end switching.
+                write32(DUMP_CTRL_REG, 0);
+                write32(DAC_TRIG_REG, 0);
+
+                if let Err(e) = lo.tune(freq_mhz, fofs_khz, corr_ppb, now_ms()) {
+                    if e == SdrError::PllOutOfWindow {
+                        tx_stats().record_pll_unlock_denial();
+                    }
+                    return Err(e);
+                }
+
+                let chip_ver = openmac_phy::esp32s3::cal::phy_s3_get_chip_ver();
+                let step = resolve_power_step_for_chip(requested_step as usize, chip_ver, permit);
+                guard.chip_ver = chip_ver;
+                guard.power_step = step;
+
+                let funcs_ptr = openmac_phy::esp32s3::init::g_phyFuns;
+                if funcs_ptr.is_null() {
+                    return Err(SdrError::NotReady);
+                }
+                let funcs = &*funcs_ptr;
+                if let Some(f) = funcs.pbus_debugmode {
+                    f();
+                }
+                if let Some(f) = funcs.pbus_xpd_rx_off {
+                    f();
+                }
+                if let Some(f) = funcs.set_txclk_en {
+                    f(1);
+                }
+                if let Some(f) = funcs.pbus_xpd_tx_on {
+                    f(step.gain_mem_index as u16, step.bb_code);
+                }
+                if let (Some(to_idx), Some(set_dco)) = (funcs.txbbgain_to_index, funcs.pbus_set_dco)
+                {
+                    let tx_idx = (to_idx(step.bb_code) as usize).min(3);
+                    let dco_ptr = (*core::ptr::addr_of!(openmac_phy::esp32s3::init::phy_param))
+                        .fields
+                        .pbus_dco_tbl
+                        .as_ptr()
+                        .add(tx_idx * 4);
+                    set_dco(dco_ptr);
+                }
+                guard.tx_active = true;
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                core::arch::asm!("memw", options(nostack, preserves_flags));
+                Ok(guard)
+            }
+        }
+
+        impl Drop for TxFrontendGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    dac_disarm(self.saved_sram_usage);
+                    if self.tx_active {
+                        let funcs_ptr = openmac_phy::esp32s3::init::g_phyFuns;
+                        if !funcs_ptr.is_null() {
+                            let funcs = &*funcs_ptr;
+                            if let Some(f) = funcs.pbus_xpd_tx_off {
+                                f();
+                            }
+                            if let Some(f) = funcs.set_txclk_en {
+                                f(0);
+                            }
+                            if let Some(f) = funcs.pbus_workmode {
+                                f();
+                            }
+                        }
+                        self.tx_active = false;
+                    }
+                    write32(DUMP_CONFIG_REG, self.saved_dump_cfg);
+                    write32(DUMP_CTRL_REG, self.saved_dump_ctrl & !DUMP_CTRL_ENABLE_BIT);
+                    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                    core::arch::asm!("memw", options(nostack, preserves_flags));
+                    openmac_phy::common::phy_track_pll_pause(false);
+                }
+            }
+        }
+
+        /// Stream a phase-continuous CW waveform directly into `bank_count` reserved
+        /// SRAM banks (zero stack array allocation) with leading/trailing Hann ramps
+        /// and a 4-sample zero tail on the final bank.
+        unsafe fn stream_cw_to_banks(
+            bank_count: usize,
+            n_per_bank: usize,
+            tone_hz: i32,
+            rate: TxRate,
+            amp: i16,
+            cpu_mhz: u32,
+            seam_cycles: u32,
+        ) -> Result<(), SdrError> {
+            let sr = rate.hz();
+            if !(0..=TX_MAX_AMPLITUDE).contains(&amp) || tone_hz.unsigned_abs() > sr / 2 {
+                return Err(SdrError::InvalidArg);
+            }
+            let step = phase_step_u32(tone_hz, sr);
+            let amp_f = amp as f32;
+            let mut phase = 0u32;
+
+            for b in 0..bank_count {
+                let bank = BankSelect::ALL[b];
+                if !bank.is_reserved() {
+                    tx_stats().record_bank_denial();
+                    return Err(SdrError::BankUnavailable);
+                }
+                let ptr = bank.base_addr() as *mut u32;
+                let is_first = b == 0;
+                let is_last = b + 1 == bank_count;
+                let active_end = if is_last {
+                    n_per_bank.saturating_sub(TX_ZERO_TAIL_SAMPLES)
+                } else {
+                    n_per_bank
+                };
+                let ramp_len = RAMP_SAMPLES.min(active_end / 2);
+
+                for idx in 0..n_per_bank {
+                    let sample = if idx >= active_end {
+                        IqSample { i: 0, q: 0, gain: 0 }
+                    } else {
+                        let mut w = 1.0f32;
+                        if is_first && idx < ramp_len {
+                            w *= hann_ramp_weight(idx, ramp_len);
+                        }
+                        if is_last && idx >= active_end - ramp_len {
+                            w *= hann_ramp_weight(active_end - 1 - idx, ramp_len);
+                        }
+                        let a = amp_f * w;
+                        IqSample {
+                            i: round_clamp_dac(a * cos_u32(phase)),
+                            q: round_clamp_dac(a * sin_u32(phase)),
+                            gain: 0,
+                        }
+                    };
+                    ptr.add(idx).write_volatile(sample.to_raw());
+                    phase = phase.wrapping_add(step);
+                }
+                if !is_last {
+                    phase = advance_phase_for_seam(phase, tone_hz, rate, cpu_mhz, seam_cycles);
+                }
+            }
+            Ok(())
+        }
+
+        /// Stream a phase-continuous two-tone IMD waveform directly into `bank_count`
+        /// reserved SRAM banks (zero stack array allocation).
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn stream_twotone_to_banks(
+            bank_count: usize,
+            n_per_bank: usize,
+            tone1_hz: i32,
+            tone2_hz: i32,
+            rate: TxRate,
+            amp: i16,
+            cpu_mhz: u32,
+            seam_cycles: u32,
+        ) -> Result<(), SdrError> {
+            let sr = rate.hz();
+            let nyq = sr / 2;
+            if !(0..=TX_MAX_AMPLITUDE).contains(&amp)
+                || tone1_hz.unsigned_abs() > nyq
+                || tone2_hz.unsigned_abs() > nyq
+            {
+                return Err(SdrError::InvalidArg);
+            }
+            let step1 = phase_step_u32(tone1_hz, sr);
+            let step2 = phase_step_u32(tone2_hz, sr);
+            let half_amp = (amp as f32) * 0.5;
+            let mut ph1 = 0u32;
+            let mut ph2 = 0u32;
+
+            for b in 0..bank_count {
+                let bank = BankSelect::ALL[b];
+                if !bank.is_reserved() {
+                    tx_stats().record_bank_denial();
+                    return Err(SdrError::BankUnavailable);
+                }
+                let ptr = bank.base_addr() as *mut u32;
+                let is_first = b == 0;
+                let is_last = b + 1 == bank_count;
+                let active_end = if is_last {
+                    n_per_bank.saturating_sub(TX_ZERO_TAIL_SAMPLES)
+                } else {
+                    n_per_bank
+                };
+                let ramp_len = RAMP_SAMPLES.min(active_end / 2);
+
+                for idx in 0..n_per_bank {
+                    let sample = if idx >= active_end {
+                        IqSample { i: 0, q: 0, gain: 0 }
+                    } else {
+                        let mut w = 1.0f32;
+                        if is_first && idx < ramp_len {
+                            w *= hann_ramp_weight(idx, ramp_len);
+                        }
+                        if is_last && idx >= active_end - ramp_len {
+                            w *= hann_ramp_weight(active_end - 1 - idx, ramp_len);
+                        }
+                        let a = half_amp * w;
+                        IqSample {
+                            i: round_clamp_dac(a * (cos_u32(ph1) + cos_u32(ph2))),
+                            q: round_clamp_dac(a * (sin_u32(ph1) + sin_u32(ph2))),
+                            gain: 0,
+                        }
+                    };
+                    ptr.add(idx).write_volatile(sample.to_raw());
+                    ph1 = ph1.wrapping_add(step1);
+                    ph2 = ph2.wrapping_add(step2);
+                }
+                if !is_last {
+                    ph1 = advance_phase_for_seam(ph1, tone1_hz, rate, cpu_mhz, seam_cycles);
+                    ph2 = advance_phase_for_seam(ph2, tone2_hz, rate, cpu_mhz, seam_cycles);
+                }
+            }
+            Ok(())
         }
 
         pub unsafe fn tx_cw(
-            freq_mhz: u32, tone_hz: i32, amplitude: i16, gain: u8, rate_code: u8,
-        ) -> c_int {
-            let rate = match TxRate::from_code(rate_code) {
-                Some(r) => r,
-                None => {
-                    printf(
-                        c"sdr tx err: bad rate %u (use 0=80M, 1=40M)\n".as_ptr(),
-                        rate_code as c_uint,
-                    );
-                    return -1;
-                }
-            };
-
-            if let Err(e) = validate_tx_permit(freq_mhz, &TX_PERMIT) {
-                printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
-                return -1;
-            }
-
-            let amp = amplitude.clamp(0, TX_MAX_AMPLITUDE);
-            let _step = resolve_power_step(0, &TX_PERMIT);
-
-            let mut b0 = [IqSample::default(); N_PER_BANK];
-            let mut b1 = [IqSample::default(); N_PER_BANK];
-            let mut b2 = [IqSample::default(); N_PER_BANK];
-
-            if generate_cw_tone(&mut b0, tone_hz, rate, amp, gain).is_err()
-                || generate_cw_tone(&mut b1, tone_hz, rate, amp, gain).is_err()
-                || generate_cw_tone(&mut b2, tone_hz, rate, amp, gain).is_err()
-            {
-                printf(c"sdr tx err: waveform generation failed\n".as_ptr());
-                return -1;
-            }
-
-            write_iq_to_bank(TX_BANK0_ADDR, &b0);
-            write_iq_to_bank(TX_BANK1_ADDR, &b1);
-            write_iq_to_bank(TX_BANK2_ADDR, &b2);
-
-            let cpu_mhz = cpu_hz() / 1_000_000;
-            let now = read_ccount();
-            let target = now.wrapping_add(cpu_mhz * 5000);
-            let schedule = match plan_three_bank_frame(
-                [N_PER_BANK, N_PER_BANK, N_PER_BANK],
-                rate,
-                cpu_mhz,
-                target,
-                TX_DEFAULT_SEAM_CYCLES,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    printf(c"sdr tx err: schedule %s\n".as_ptr(), err_name(e));
-                    return -1;
-                }
-            };
-
-            let saved = read32(SENSITIVE_INTERNAL_SRAM_USAGE_3_REG);
-            match dac_fire_three_bank(freq_mhz, &TX_PERMIT, &schedule, saved) {
-                Ok(()) => {
-                    printf(
-                        c"sdr tx cw: %lu MHz tone=%ld Hz amp=%u gain=%u rate=%luM banks=3 ok\n"
-                            .as_ptr(),
-                        freq_mhz as c_ulong,
-                        tone_hz as c_long,
-                        amp as c_uint,
-                        gain as c_uint,
-                        rate.mhz() as c_ulong,
-                    );
-                    0
-                }
-                Err(e) => {
-                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
-                    -1
-                }
-            }
-        }
-
-        pub unsafe fn tx_twotone(
-            freq_mhz: u32, tone1_hz: i32, tone2_hz: i32, amplitude: i16, gain: u8,
+            freq_mhz: u32,
+            tone_hz: i32,
+            amplitude: i16,
+            power_step: u8,
             rate_code: u8,
         ) -> c_int {
             let rate = match TxRate::from_code(rate_code) {
@@ -1780,38 +2119,73 @@ mod device {
                 }
             };
 
-            if let Err(e) = validate_tx_permit(freq_mhz, &TX_PERMIT) {
+            let permit = get_permit();
+            if let Err(e) = validate_tx_permit(freq_mhz, &permit) {
+                tx_stats().record_permit_denial();
                 printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
                 return -1;
             }
 
-            let amp = amplitude.clamp(0, TX_MAX_AMPLITUDE);
+            let _session = match RadioSessionGuard::try_acquire() {
+                Ok(g) => g,
+                Err(e) => {
+                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                    return -1;
+                }
+            };
 
-            let mut b0 = [IqSample::default(); N_PER_BANK];
-            let mut b1 = [IqSample::default(); N_PER_BANK];
-            let mut b2 = [IqSample::default(); N_PER_BANK];
-
-            if generate_two_tone(&mut b0, tone1_hz, tone2_hz, rate, amp, gain).is_err()
-                || generate_two_tone(&mut b1, tone1_hz, tone2_hz, rate, amp, gain).is_err()
-                || generate_two_tone(&mut b2, tone1_hz, tone2_hz, rate, amp, gain).is_err()
-            {
-                printf(c"sdr tx err: waveform generation failed\n".as_ptr());
+            let bank_count = available_tx_banks();
+            if bank_count == 0 {
+                tx_stats().record_bank_denial();
+                printf(c"sdr tx err: bank_unavailable\n".as_ptr());
                 return -1;
             }
 
-            write_iq_to_bank(TX_BANK0_ADDR, &b0);
-            write_iq_to_bank(TX_BANK1_ADDR, &b1);
-            write_iq_to_bank(TX_BANK2_ADDR, &b2);
-
+            let amp = amplitude.clamp(0, TX_MAX_AMPLITUDE);
             let cpu_mhz = cpu_hz() / 1_000_000;
-            let now = read_ccount();
-            let target = now.wrapping_add(cpu_mhz * 5000);
-            let schedule = match plan_three_bank_frame(
-                [N_PER_BANK, N_PER_BANK, N_PER_BANK],
+            let seam_cycles = seam_cycles_for_cpu(cpu_mhz);
+            tx_clear_abort();
+
+            let (fofs, corr) = with_state(|st| (st.fofs_khz, st.ctdo.corr_ppb()));
+            let st = state_mut();
+            let lo = match ensure_lo(st) {
+                Ok(l) => l,
+                Err(e) => {
+                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                    return -1;
+                }
+            };
+
+            let guard = match TxFrontendGuard::enter(lo, freq_mhz, fofs, corr, power_step, &permit)
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                    return -1;
+                }
+            };
+
+            if let Err(e) = stream_cw_to_banks(
+                bank_count,
+                N_PER_BANK,
+                tone_hz,
+                rate,
+                amp,
+                cpu_mhz,
+                seam_cycles,
+            ) {
+                printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+
+            let counts = [N_PER_BANK; 3];
+            let target = read_ccount().wrapping_add(cpu_mhz.saturating_mul(2_000));
+            let schedule = match plan_multi_bank_frame(
+                &counts[..bank_count],
                 rate,
                 cpu_mhz,
                 target,
-                TX_DEFAULT_SEAM_CYCLES,
+                seam_cycles,
             ) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1820,18 +2194,27 @@ mod device {
                 }
             };
 
-            let saved = read32(SENSITIVE_INTERNAL_SRAM_USAGE_3_REG);
-            match dac_fire_three_bank(freq_mhz, &TX_PERMIT, &schedule, saved) {
+            let step_info = guard.power_step;
+            let chip_ver = guard.chip_ver;
+            let saved_sram = guard.saved_sram_usage;
+            let res = dac_fire_banks(freq_mhz, &permit, &schedule, saved_sram);
+            drop(guard);
+
+            match res {
                 Ok(()) => {
                     printf(
-                        c"sdr tx twotone: %lu MHz t1=%ld t2=%ld amp=%u gain=%u rate=%luM ok\n"
+                        c"sdr tx cw: %lu MHz tone=%ld Hz amp=%u step=%u(V%u pbus=0x%02x bb=0x%x %d qdB) rate=%luM banks=%u ok\n"
                             .as_ptr(),
                         freq_mhz as c_ulong,
-                        tone1_hz as c_long,
-                        tone2_hz as c_long,
+                        tone_hz as c_long,
                         amp as c_uint,
-                        gain as c_uint,
+                        crate::tx_lab::clamp_power_step(power_step as usize, &permit) as c_uint,
+                        chip_ver as c_uint,
+                        step_info.gain_mem_index as c_uint,
+                        step_info.bb_code as c_uint,
+                        step_info.power_qdb as c_int,
                         rate.mhz() as c_ulong,
+                        bank_count as c_uint,
                     );
                     0
                 }
@@ -1841,28 +2224,469 @@ mod device {
                 }
             }
         }
+
+        pub unsafe fn tx_twotone(
+            freq_mhz: u32,
+            tone1_hz: i32,
+            tone2_hz: i32,
+            amplitude: i16,
+            power_step: u8,
+            rate_code: u8,
+        ) -> c_int {
+            let rate = match TxRate::from_code(rate_code) {
+                Some(r) => r,
+                None => {
+                    printf(
+                        c"sdr tx err: bad rate %u (use 0=80M, 1=40M)\n".as_ptr(),
+                        rate_code as c_uint,
+                    );
+                    return -1;
+                }
+            };
+
+            let permit = get_permit();
+            if let Err(e) = validate_tx_permit(freq_mhz, &permit) {
+                tx_stats().record_permit_denial();
+                printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+
+            let _session = match RadioSessionGuard::try_acquire() {
+                Ok(g) => g,
+                Err(e) => {
+                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                    return -1;
+                }
+            };
+
+            let bank_count = available_tx_banks();
+            if bank_count == 0 {
+                tx_stats().record_bank_denial();
+                printf(c"sdr tx err: bank_unavailable\n".as_ptr());
+                return -1;
+            }
+
+            let amp = amplitude.clamp(0, TX_MAX_AMPLITUDE);
+            let cpu_mhz = cpu_hz() / 1_000_000;
+            let seam_cycles = seam_cycles_for_cpu(cpu_mhz);
+            tx_clear_abort();
+
+            let (fofs, corr) = with_state(|st| (st.fofs_khz, st.ctdo.corr_ppb()));
+            let st = state_mut();
+            let lo = match ensure_lo(st) {
+                Ok(l) => l,
+                Err(e) => {
+                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                    return -1;
+                }
+            };
+
+            let guard = match TxFrontendGuard::enter(lo, freq_mhz, fofs, corr, power_step, &permit)
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                    return -1;
+                }
+            };
+
+            if let Err(e) = stream_twotone_to_banks(
+                bank_count,
+                N_PER_BANK,
+                tone1_hz,
+                tone2_hz,
+                rate,
+                amp,
+                cpu_mhz,
+                seam_cycles,
+            ) {
+                printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                return -1;
+            }
+
+            let counts = [N_PER_BANK; 3];
+            let target = read_ccount().wrapping_add(cpu_mhz.saturating_mul(2_000));
+            let schedule = match plan_multi_bank_frame(
+                &counts[..bank_count],
+                rate,
+                cpu_mhz,
+                target,
+                seam_cycles,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    printf(c"sdr tx err: schedule %s\n".as_ptr(), err_name(e));
+                    return -1;
+                }
+            };
+
+            let step_info = guard.power_step;
+            let chip_ver = guard.chip_ver;
+            let saved_sram = guard.saved_sram_usage;
+            let res = dac_fire_banks(freq_mhz, &permit, &schedule, saved_sram);
+            drop(guard);
+
+            match res {
+                Ok(()) => {
+                    printf(
+                        c"sdr tx twotone: %lu MHz t1=%ld t2=%ld amp=%u step=%u(V%u pbus=0x%02x bb=0x%x %d qdB) rate=%luM banks=%u ok\n"
+                            .as_ptr(),
+                        freq_mhz as c_ulong,
+                        tone1_hz as c_long,
+                        tone2_hz as c_long,
+                        amp as c_uint,
+                        crate::tx_lab::clamp_power_step(power_step as usize, &permit) as c_uint,
+                        chip_ver as c_uint,
+                        step_info.gain_mem_index as c_uint,
+                        step_info.bb_code as c_uint,
+                        step_info.power_qdb as c_int,
+                        rate.mhz() as c_ulong,
+                        bank_count as c_uint,
+                    );
+                    0
+                }
+                Err(e) => {
+                    printf(c"sdr tx err: %s\n".as_ptr(), err_name(e));
+                    -1
+                }
+            }
+        }
+
+        /// Stream arbitrary baseband `[I, Q]` samples (from any protocol crate)
+        /// directly into `1..=3` reserved SRAM banks with linear upsampling,
+        /// soft-clipping, Hann edge ramps, and zero-tail, then transmit via DAC.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn tx_iq_burst(
+            freq_mhz: u32,
+            input_iq: *const [i16; 2],
+            input_len: usize,
+            in_rate_hz: u32,
+            max_amp: i16,
+            power_step: u8,
+            rate_code: u8,
+            invert_q: bool,
+        ) -> c_int {
+            if input_iq.is_null()
+                || input_len == 0
+                || in_rate_hz == 0
+                || !(0..=TX_MAX_AMPLITUDE).contains(&max_amp)
+            {
+                return -1;
+            }
+            let rate = match TxRate::from_code(rate_code) {
+                Some(r) => r,
+                None => return -1,
+            };
+            let out_hz = rate.hz();
+            if in_rate_hz > out_hz {
+                return -1;
+            }
+
+            let permit = get_permit();
+            if validate_tx_permit(freq_mhz, &permit).is_err() {
+                tx_stats().record_permit_denial();
+                return -1;
+            }
+
+            let _session = match RadioSessionGuard::try_acquire() {
+                Ok(g) => g,
+                Err(_) => return -1,
+            };
+
+            let max_banks = available_tx_banks();
+            if max_banks == 0 {
+                tx_stats().record_bank_denial();
+                return -1;
+            }
+
+            let out_active = ((input_len as u64).saturating_mul(out_hz as u64)
+                / (in_rate_hz as u64)) as usize;
+            if out_active == 0 {
+                return -1;
+            }
+            let total_samples = out_active.saturating_add(TX_ZERO_TAIL_SAMPLES);
+            if total_samples > max_banks * TX_SAMPLES_MAX {
+                return -1;
+            }
+
+            let cpu_mhz = cpu_hz() / 1_000_000;
+            let cps = match rate.cycles_per_sample(cpu_mhz) {
+                Some(c) => c,
+                None => return -1,
+            };
+            let min_chain_samples = (((TX_ARM_GUARD_US + TX_PRE_SPIN_US) * cpu_mhz) + cps - 1) / cps;
+
+            // Partition `total_samples` across 1..=max_banks banks while respecting TX_SAMPLES_MAX.
+            let mut counts = [0usize; 3];
+            let mut used_banks = 0usize;
+            let mut rem = total_samples;
+            while rem > 0 && used_banks < max_banks {
+                let take = rem.min(TX_SAMPLES_MAX);
+                counts[used_banks] = take;
+                rem -= take;
+                used_banks += 1;
+            }
+            if rem > 0 || used_banks == 0 {
+                return -1;
+            }
+            for &c in &counts[..used_banks - 1] {
+                if (c as u32) < min_chain_samples {
+                    return -1;
+                }
+            }
+
+            let input = slice::from_raw_parts(input_iq, input_len);
+            let mut peak = 0i32;
+            for &[i, q] in input {
+                let ai = (i as i32).abs();
+                let aq = (q as i32).abs();
+                if ai > peak {
+                    peak = ai;
+                }
+                if aq > peak {
+                    peak = aq;
+                }
+            }
+            let scale = if max_amp == 0 {
+                0.0f32
+            } else if peak > (max_amp as i32) {
+                (max_amp as f32) / (peak as f32)
+            } else {
+                1.0f32
+            };
+
+            let (fofs, corr) = with_state(|st| (st.fofs_khz, st.ctdo.corr_ppb()));
+            let st = state_mut();
+            let lo = match ensure_lo(st) {
+                Ok(l) => l,
+                Err(_) => return -1,
+            };
+
+            tx_clear_abort();
+            let guard = match TxFrontendGuard::enter(lo, freq_mhz, fofs, corr, power_step, &permit)
+            {
+                Ok(g) => g,
+                Err(_) => return -1,
+            };
+
+            let ramp_len = if out_active >= 4 {
+                (out_active / 16).clamp(1, RAMP_SAMPLES)
+            } else {
+                0
+            };
+            let den = out_hz as u64;
+            let last_in = input_len - 1;
+            let mut global_k = 0usize;
+
+            for b in 0..used_banks {
+                let bank = BankSelect::ALL[b];
+                let ptr = bank.base_addr() as *mut u32;
+                let n_bank = counts[b];
+                for local_idx in 0..n_bank {
+                    let sample = if global_k >= out_active {
+                        IqSample { i: 0, q: 0, gain: 0 }
+                    } else {
+                        let num = (global_k as u64) * (in_rate_hz as u64);
+                        let idx = ((num / den) as usize).min(last_in);
+                        let next = (idx + 1).min(last_in);
+                        let frac = ((num % den) as f32) / (den as f32);
+
+                        let i0 = input[idx][0] as f32;
+                        let q0 = input[idx][1] as f32;
+                        let i1 = input[next][0] as f32;
+                        let q1 = input[next][1] as f32;
+
+                        let mut w = scale;
+                        if ramp_len > 0 && global_k < ramp_len {
+                            w *= hann_ramp_weight(global_k, ramp_len);
+                        }
+                        if ramp_len > 0 && global_k >= out_active - ramp_len {
+                            w *= hann_ramp_weight(out_active - 1 - global_k, ramp_len);
+                        }
+
+                        let i_val = (i0 + (i1 - i0) * frac) * w;
+                        let mut q_val = (q0 + (q1 - q0) * frac) * w;
+                        if invert_q {
+                            q_val = -q_val;
+                        }
+                        IqSample {
+                            i: soft_clip_dac(i_val, max_amp),
+                            q: soft_clip_dac(q_val, max_amp),
+                            gain: 0,
+                        }
+                    };
+                    ptr.add(local_idx).write_volatile(sample.to_raw());
+                    global_k += 1;
+                }
+            }
+
+            let seam_cycles = seam_cycles_for_cpu(cpu_mhz);
+            let target = read_ccount().wrapping_add(cpu_mhz.saturating_mul(2_000));
+            let schedule = match plan_multi_bank_frame(
+                &counts[..used_banks],
+                rate,
+                cpu_mhz,
+                target,
+                seam_cycles,
+            ) {
+                Ok(s) => s,
+                Err(_) => return -1,
+            };
+
+            let saved_sram = guard.saved_sram_usage;
+            let res = dac_fire_banks(freq_mhz, &permit, &schedule, saved_sram);
+            drop(guard);
+            if res.is_ok() { 0 } else { -1 }
+        }
     }
 
+    #[cfg(feature = "tx-lab")]
     pub unsafe extern "C" fn openmac_sdr_tx_permit(
-        explicit: c_int, shielded: c_int, authorised: c_int, ack: c_int, allow_power: c_int,
+        explicit: c_int,
+        shielded: c_int,
+        authorised: c_int,
+        ack: c_int,
+        allow_power: c_int,
     ) -> c_int {
         tx::tx_set_permit(
-            explicit != 0, shielded != 0, authorised != 0, ack != 0, allow_power != 0,
+            explicit != 0,
+            shielded != 0,
+            authorised != 0,
+            ack != 0,
+            allow_power != 0,
         );
         tx::tx_permit_show();
         0
     }
 
-    pub unsafe extern "C" fn openmac_sdr_tx_cw(
-        freq_mhz: u32, tone_hz: i32, amplitude: i16, gain: u8, rate_code: u8,
-    ) -> c_int {
-        tx::tx_cw(freq_mhz, tone_hz, amplitude, gain, rate_code)
+    #[cfg(feature = "tx-lab")]
+    pub unsafe extern "C" fn openmac_sdr_tx_permit_show() {
+        tx::tx_permit_show();
     }
 
-    pub unsafe extern "C" fn openmac_sdr_tx_twotone(
-        freq_mhz: u32, tone1_hz: i32, tone2_hz: i32, amplitude: i16, gain: u8, rate_code: u8,
+    #[cfg(feature = "tx-lab")]
+    pub unsafe extern "C" fn openmac_sdr_tx_status() {
+        tx::tx_print_status();
+    }
+
+    #[cfg(feature = "tx-lab")]
+    pub unsafe extern "C" fn openmac_sdr_tx_abort() -> c_int {
+        tx::tx_abort()
+    }
+
+    #[cfg(feature = "tx-lab")]
+    pub unsafe extern "C" fn openmac_sdr_tx_cw(
+        freq_mhz: u32,
+        tone_hz: i32,
+        amplitude: i16,
+        power_step: u8,
+        rate_code: u8,
     ) -> c_int {
-        tx::tx_twotone(freq_mhz, tone1_hz, tone2_hz, amplitude, gain, rate_code)
+        tx::tx_cw(freq_mhz, tone_hz, amplitude, power_step, rate_code)
+    }
+
+    #[cfg(feature = "tx-lab")]
+    pub unsafe extern "C" fn openmac_sdr_tx_twotone(
+        freq_mhz: u32,
+        tone1_hz: i32,
+        tone2_hz: i32,
+        amplitude: i16,
+        power_step: u8,
+        rate_code: u8,
+    ) -> c_int {
+        tx::tx_twotone(freq_mhz, tone1_hz, tone2_hz, amplitude, power_step, rate_code)
+    }
+
+    #[cfg(feature = "tx-lab")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn openmac_sdr_tx_iq_burst(
+        freq_mhz: u32,
+        input_iq: *const [i16; 2],
+        input_len: usize,
+        in_rate_hz: u32,
+        max_amp: i16,
+        power_step: u8,
+        rate_code: u8,
+        invert_q: bool,
+    ) -> c_int {
+        tx::tx_iq_burst(
+            freq_mhz,
+            input_iq,
+            input_len,
+            in_rate_hz,
+            max_amp,
+            power_step,
+            rate_code,
+            invert_q,
+        )
+    }
+
+    // RX-only stubs when `tx-lab` is disabled: ZERO TX MMIO symbols compiled.
+    #[cfg(not(feature = "tx-lab"))]
+    pub unsafe extern "C" fn openmac_sdr_tx_permit(
+        _explicit: c_int,
+        _shielded: c_int,
+        _authorised: c_int,
+        _ack: c_int,
+        _allow_power: c_int,
+    ) -> c_int {
+        printf(c"sdr tx: disabled (rx-only build)\n".as_ptr());
+        -1
+    }
+
+    #[cfg(not(feature = "tx-lab"))]
+    pub unsafe extern "C" fn openmac_sdr_tx_permit_show() {
+        printf(c"sdr tx: disabled (rx-only build)\n".as_ptr());
+    }
+
+    #[cfg(not(feature = "tx-lab"))]
+    pub unsafe extern "C" fn openmac_sdr_tx_status() {
+        printf(c"sdr tx: disabled (rx-only build)\n".as_ptr());
+    }
+
+    #[cfg(not(feature = "tx-lab"))]
+    pub unsafe extern "C" fn openmac_sdr_tx_abort() -> c_int {
+        0
+    }
+
+    #[cfg(not(feature = "tx-lab"))]
+    pub unsafe extern "C" fn openmac_sdr_tx_cw(
+        _freq_mhz: u32,
+        _tone_hz: i32,
+        _amplitude: i16,
+        _power_step: u8,
+        _rate_code: u8,
+    ) -> c_int {
+        printf(c"sdr tx: disabled (rx-only build)\n".as_ptr());
+        -1
+    }
+
+    #[cfg(not(feature = "tx-lab"))]
+    pub unsafe extern "C" fn openmac_sdr_tx_twotone(
+        _freq_mhz: u32,
+        _tone1_hz: i32,
+        _tone2_hz: i32,
+        _amplitude: i16,
+        _power_step: u8,
+        _rate_code: u8,
+    ) -> c_int {
+        printf(c"sdr tx: disabled (rx-only build)\n".as_ptr());
+        -1
+    }
+
+    #[cfg(not(feature = "tx-lab"))]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn openmac_sdr_tx_iq_burst(
+        _freq_mhz: u32,
+        _input_iq: *const [i16; 2],
+        _input_len: usize,
+        _in_rate_hz: u32,
+        _max_amp: i16,
+        _power_step: u8,
+        _rate_code: u8,
+        _invert_q: bool,
+    ) -> c_int {
+        -1
     }
 
 }

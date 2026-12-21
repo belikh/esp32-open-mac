@@ -7,8 +7,8 @@
 use crate::crypto::{
     aes_siv_decrypt, aes_siv_encrypt, ampe_derive_aek, ampe_derive_mtk, bip_cmac_128_sign,
     bip_cmac_128_verify, ccmp_decrypt_frame, ccmp_encrypt_frame, ct_eq, fill_random, hmac_sha256,
-    zeroize, CryptoError, Key16, Key32, ReplayCounter, SaeCommitData, SaeConfirmData, SaeContext,
-    SaeState, SecretBytes, AES_SIV_IV_LEN,
+    next_ccmp_pn, zeroize, CryptoError, Key16, Key32, ReplayCounter, SaeCommitData, SaeConfirmData,
+    SaeContext, SaeState, SecretBytes, AES_SIV_IV_LEN,
 };
 use crate::ffi;
 use crate::frame::{
@@ -854,9 +854,11 @@ impl MeshPeering {
         1
     }
 
-    fn gen_random<IO: MacBackendIo>(io: &mut IO, out: &mut [u8]) {
-        if io.fill_random(out).is_err() && fill_random(out).is_err() {
-            out.fill(0xA5);
+    fn gen_random<IO: MacBackendIo>(io: &mut IO, out: &mut [u8]) -> Result<(), ()> {
+        if io.fill_random(out).is_ok() || fill_random(out).is_ok() {
+            Ok(())
+        } else {
+            Err(())
         }
     }
 
@@ -1077,8 +1079,10 @@ impl MeshPeering {
         if (action_code == ACTION_PEERING_OPEN || action_code == ACTION_PEERING_CONFIRM)
             && self.peers[idx].local_link_id == 0
         {
+            if Self::gen_random(io, &mut self.peers[idx].local_nonce).is_err() {
+                return false;
+            }
             self.peers[idx].local_link_id = Self::gen_nonzero_link_id(io);
-            Self::gen_random(io, &mut self.peers[idx].local_nonce);
         }
 
         let mut sp = MeshSelfProtFrame {
@@ -1288,13 +1292,17 @@ impl MeshPeering {
             return false;
         }
         let plain_len = w.len();
+        if plain_len < 24 {
+            return false;
+        }
 
         if self.cfg.sae_enabled
             && self.peers[idx].mpm_state == MpmState::Estab
             && self.peers[idx].has_mtk
         {
-            self.peers[idx].mgmt_tx_pn = self.peers[idx].mgmt_tx_pn.saturating_add(1);
-            let pn = self.peers[idx].mgmt_tx_pn;
+            let Some(pn) = next_ccmp_pn(&mut self.peers[idx].mgmt_tx_pn) else {
+                return false;
+            };
             let mut enc = [0u8; 96];
             if let Ok(enc_len) = ccmp_encrypt_frame(
                 &self.peers[idx].mtk,
@@ -1337,8 +1345,9 @@ impl MeshPeering {
             if total_len > buf.len() {
                 return false;
             }
-            self.own_igtk_tx_ipn = self.own_igtk_tx_ipn.saturating_add(1);
-            let ipn = self.own_igtk_tx_ipn;
+            let Some(ipn) = next_ccmp_pn(&mut self.own_igtk_tx_ipn) else {
+                return false;
+            };
             if bip_cmac_128_sign(
                 &self.own_igtk,
                 self.own_igtk_key_id,
@@ -1402,8 +1411,10 @@ impl MeshPeering {
             return;
         }
         if self.peers[idx].local_link_id == 0 {
+            if Self::gen_random(io, &mut self.peers[idx].local_nonce).is_err() {
+                return;
+            }
             self.peers[idx].local_link_id = Self::gen_nonzero_link_id(io);
-            Self::gen_random(io, &mut self.peers[idx].local_nonce);
         }
         self.peers[idx].mpm_retries = 0;
         self.enter_mpm_state(idx, MpmState::OpnSnt, now_us);
@@ -1588,9 +1599,13 @@ impl MeshPeering {
             w.len()
         };
 
+        if plain_len < 24 {
+            return;
+        }
         if self.cfg.sae_enabled {
-            self.own_mgtk_tx_pn = self.own_mgtk_tx_pn.saturating_add(1);
-            let pn = self.own_mgtk_tx_pn;
+            let Some(pn) = next_ccmp_pn(&mut self.own_mgtk_tx_pn) else {
+                return;
+            };
             let mut enc = [0u8; 160];
             if let Ok(enc_len) = ccmp_encrypt_frame(
                 &self.own_mgtk,
@@ -2481,8 +2496,10 @@ impl MeshPeering {
 
             self.peers[idx].peer_link_id = mpm.local_link_id;
             if self.peers[idx].local_link_id == 0 {
+                if Self::gen_random(io, &mut self.peers[idx].local_nonce).is_err() {
+                    return;
+                }
                 self.peers[idx].local_link_id = Self::gen_nonzero_link_id(io);
-                Self::gen_random(io, &mut self.peers[idx].local_nonce);
             }
             if !self.derive_peer_mtk_if_ready(idx) {
                 return;

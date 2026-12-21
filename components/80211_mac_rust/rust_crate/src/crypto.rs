@@ -19,7 +19,20 @@ pub const AES_128_KEY_LEN: usize = 16;
 pub const AES_SIV_IV_LEN: usize = 16;
 pub const CCMP_AAD_MAX_LEN: usize = 30;
 pub const CCMP_NONCE_LEN: usize = 13;
+/// Maximum safe 48-bit CCMP / BIP Packet Number before nonce exhaustion (`2^48 - 2`).
+pub const CCMP_MAX_PN: u64 = 0xFFFF_FFFF_FFFE;
 pub const SAE_KEY_LEN: usize = 32;
+
+/// Allocates the next strictly-increasing 48-bit CCMP/BIP packet number,
+/// returning `None` if the counter has reached `CCMP_MAX_PN` to prevent nonce reuse.
+#[inline]
+pub fn next_ccmp_pn(pn: &mut u64) -> Option<u64> {
+    if *pn >= CCMP_MAX_PN {
+        return None;
+    }
+    *pn += 1;
+    Some(*pn)
+}
 pub const SAE_PMKID_LEN: usize = 16;
 pub const SAE_GROUP_P256: u16 = 19;
 pub const AMPE_AEK_LEN: usize = 32;

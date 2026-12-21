@@ -303,13 +303,18 @@ impl FakeEnodeBConfig {
                 freq_band_indicator: 3,
                 si_window_length_ms: SiWindowLength::Ms20,
                 si_periodicity_rf: SiPeriodicity::Rf16,
+                q_rx_lev_min: -64,
+                tdd_config: None,
+                system_info_value_tag: 0,
             },
             sib2: Sib2 {
                 ul_earfcn: Some(19_575),
                 ul_bw_prb: 6,
                 prach_config_index: 3,
                 root_seq_index: 0,
+                high_speed_flag: false,
                 zero_correlation_zone: 1,
+                prach_freq_offset: 2,
                 t300_ms: 1000,
                 t301_ms: 1000,
                 t310_ms: 1000,
@@ -611,7 +616,7 @@ impl FakeEnodeB {
                 self.drb1_pdcp.enable_cipher();
                 // Send security-protected `AttachAccept` inside `RrcConnectionReconfiguration`.
                 let accept = NasMessage::AttachAccept(AttachAccept {
-                    guti: self.cfg.guti,
+                    guti: Some(self.cfg.guti),
                     tai_plmn: self.cfg.sib1.plmn_list[0].plmn,
                     tai_tac: self.cfg.sib1.tac,
                     t3412: 0x20,
@@ -623,9 +628,9 @@ impl FakeEnodeB {
                         bearer: self.cfg.bearer,
                     },
                 });
-                let mut plain = [0u8; 128];
+                let mut plain = [0u8; 192];
                 let plen = accept.encode(&mut plain)?;
-                let mut prot = [0u8; 160];
+                let mut prot = [0u8; 224];
                 let prot_len = wrap_nas_security(
                     SHT_INTEGRITY_AND_CIPHERED,
                     self.cfg.cipher_algo,
@@ -778,6 +783,9 @@ impl FakeEnodeB {
                     &mut self.k_rrc_int,
                     &mut self.k_up_enc,
                 )?;
+                self.srb1_pdcp
+                    .set_algorithms(self.cfg.cipher_algo, self.cfg.integrity_algo);
+                self.drb1_pdcp.set_cipher_algo(self.cfg.cipher_algo);
                 self.srb1_pdcp.enable_integrity();
                 let rrc_smc = RrcSecurityModeCommand {
                     rrc_transaction_id: 0,

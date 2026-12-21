@@ -4,8 +4,11 @@ use crate::wifi_init::WIFI_EVENT;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
+use core::sync::atomic::{AtomicU16, Ordering};
 use openmac_idf_sys::rtos::Spinlock;
 use openmac_idf_sys::sdkconfig;
+
+static RAW_80211_TX_SEQ: AtomicU16 = AtomicU16::new(0);
 
 const OPENMAC_MAX_SCAN_RECORDS: usize = 16;
 const OPENMAC_MAX_AP_CLIENTS: usize = 8;
@@ -179,6 +182,7 @@ static S_WIFI_MUX: Spinlock = Spinlock::new();
 
 #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
 pub fn reset_state_for_test() {
+    RAW_80211_TX_SEQ.store(0, Ordering::SeqCst);
     S_WIFI_MUX.enter();
     unsafe {
         *S_WIFI.0.get() = OpenmacWifiState::new();
@@ -2102,8 +2106,19 @@ pub unsafe extern "C" fn esp_wifi_80211_tx(
     ifx: bindings::wifi_interface_t,
     buffer: *const c_void,
     len: c_int,
-    _en_sys_seq: bool,
+    en_sys_seq: bool,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    let started = (*S_WIFI.0.get()).started;
+    S_WIFI_MUX.exit();
+
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if !started {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
+    }
     if ifx != bindings::wifi_interface_t_WIFI_IF_STA
         && ifx != bindings::wifi_interface_t_WIFI_IF_AP
     {
@@ -2112,16 +2127,46 @@ pub unsafe extern "C" fn esp_wifi_80211_tx(
     if buffer.is_null() || !(24..=1500).contains(&len) {
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    let smart = platform::get_smart_frame(len as usize);
+    let body_len = len as usize;
+    let total_len = body_len + 4;
+    let smart = platform::get_smart_frame(total_len);
     if smart.is_null() {
         return bindings::OPENMAC_ESP_ERR_NO_MEM;
     }
-    ptr::copy_nonoverlapping(buffer as *const u8, (*smart).payload, len as usize);
-    (*smart).payload_length = len as usize;
+    if (*smart).payload.is_null() || total_len > (*smart).payload_size {
+        platform::recycle_tx_smart_frame(smart);
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
+    }
+
+    ptr::copy_nonoverlapping(buffer as *const u8, (*smart).payload, body_len);
+    // Append 4 zero FCS bytes expected by the MAC hardware TX descriptor length.
+    ptr::write_bytes((*smart).payload.add(body_len), 0, 4);
+    (*smart).payload_length = total_len;
+
+    if en_sys_seq {
+        let ftype = (*(*smart).payload >> 2) & 0x03;
+        if ftype != 1 {
+            let seq = RAW_80211_TX_SEQ.fetch_add(1, Ordering::Relaxed) & 0x0fff;
+            let frag = *(*smart).payload.add(22) & 0x0f;
+            let seq_ctrl = (seq << 4) | (frag as u16);
+            *(*smart).payload.add(22) = (seq_ctrl & 0xff) as u8;
+            *(*smart).payload.add(23) = (seq_ctrl >> 8) as u8;
+        }
+    }
+
+    let is_mcast_ra = (*(*smart).payload.add(4) & 0x01) != 0;
     (*smart).rate = bindings::wifi_phy_rate_t_WIFI_PHY_RATE_6M as u32;
-    (*smart).flags = bindings::OPENMAC_RS_TX_FLAG_NONE;
+    (*smart).flags = if is_mcast_ra {
+        bindings::OPENMAC_RS_TX_FLAG_NO_ACK
+    } else {
+        bindings::OPENMAC_RS_TX_FLAG_NONE
+    };
     (*smart).crypto_key_slot = bindings::OPENMAC_RS_CRYPTO_KEY_SLOT_NONE;
-    platform::tx_smart_frame(smart);
+
+    if !platform::transmit_80211_frame(smart) {
+        platform::recycle_tx_smart_frame(smart);
+        return bindings::OPENMAC_ESP_ERR_NO_MEM;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -2180,7 +2225,9 @@ pub unsafe extern "C" fn esp_wifi_internal_tx(
     } else {
         return bindings::OPENMAC_ESP_ERR_WIFI_IF;
     };
-    platform::transmit_data_frame(iface, buffer as *mut u8, len as usize);
+    if !platform::transmit_data_frame(iface, buffer as *mut u8, len as usize) {
+        return bindings::OPENMAC_ESP_ERR_NO_MEM;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -2191,6 +2238,9 @@ pub unsafe extern "C" fn esp_wifi_internal_tx_by_ref(
     len: usize,
     _netstack_buf: *mut c_void,
 ) -> bindings::esp_err_t {
+    if len > u16::MAX as usize {
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
+    }
     esp_wifi_internal_tx(ifx, buffer, len as u16)
 }
 

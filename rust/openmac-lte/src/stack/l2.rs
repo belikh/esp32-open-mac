@@ -1,6 +1,6 @@
 //! LTE Layer 2 protocols: MAC (TS 36.321), RLC TM/UM/AM (TS 36.322), and PDCP (TS 36.323).
 
-use crate::stack::traits::{Direction, PdcpSecurity};
+use crate::stack::traits::{CipherAlgo, Direction, IntegrityAlgo, PdcpSecurity};
 use crate::{LteError, LteResult};
 
 // ---------------------------------------------------------------------------
@@ -716,6 +716,20 @@ impl RlcAmEntity {
         self.vr_h
     }
 
+    /// Returns `true` if `num_segs` contiguous TX ring slots starting at `vt_s` are unoccupied.
+    pub fn has_contiguous_tx_slots(&self, num_segs: usize) -> bool {
+        if num_segs > RLC_AM_SLOTS {
+            return false;
+        }
+        for k in 0..num_segs {
+            let slot_idx = ((self.vt_s as usize) + k) % RLC_AM_SLOTS;
+            if self.tx_slots[slot_idx].occupied {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Segments `sdu` into queued AMD PDUs no larger than `max_pdu_bytes` (including 2-byte header).
     pub fn enqueue_sdu(&mut self, sdu: &[u8], max_pdu_bytes: usize) -> LteResult<usize> {
         if sdu.is_empty() || max_pdu_bytes < 3 {
@@ -723,8 +737,7 @@ impl RlcAmEntity {
         }
         let max_seg = (max_pdu_bytes - 2).min(RLC_AM_MAX_SEG_DATA);
         let num_segs = sdu.len().div_ceil(max_seg);
-        let free_slots = self.tx_slots.iter().filter(|s| !s.occupied).count();
-        if num_segs > free_slots {
+        if !self.has_contiguous_tx_slots(num_segs) {
             return Err(LteError::BufferTooSmall);
         }
 
@@ -981,6 +994,8 @@ pub struct PdcpSrbEntity {
     integrity_active: bool,
     tx_cipher_active: bool,
     rx_cipher_active: bool,
+    cipher_algo: CipherAlgo,
+    integrity_algo: IntegrityAlgo,
 }
 
 impl PdcpSrbEntity {
@@ -994,6 +1009,8 @@ impl PdcpSrbEntity {
             integrity_active: false,
             tx_cipher_active: false,
             rx_cipher_active: false,
+            cipher_algo: CipherAlgo::Eea2,
+            integrity_algo: IntegrityAlgo::Eia2,
         }
     }
 
@@ -1005,6 +1022,24 @@ impl PdcpSrbEntity {
         self.integrity_active = false;
         self.tx_cipher_active = false;
         self.rx_cipher_active = false;
+        self.cipher_algo = CipherAlgo::Eea2;
+        self.integrity_algo = IntegrityAlgo::Eia2;
+    }
+
+    /// Configures the negotiated AS ciphering and integrity algorithms (`EEA0`/`EEA2`, `EIA0`/`EIA2`).
+    pub fn set_algorithms(&mut self, cipher: CipherAlgo, integrity: IntegrityAlgo) {
+        self.cipher_algo = cipher;
+        self.integrity_algo = integrity;
+    }
+
+    #[inline]
+    pub const fn cipher_algo(&self) -> CipherAlgo {
+        self.cipher_algo
+    }
+
+    #[inline]
+    pub const fn integrity_algo(&self) -> IntegrityAlgo {
+        self.integrity_algo
     }
 
     pub fn set_integrity(&mut self, active: bool) {
@@ -1079,13 +1114,25 @@ impl PdcpSrbEntity {
         out[0] = sn & 0x1F;
         out[1..1 + sdu.len()].copy_from_slice(sdu);
         let mac_i = if self.integrity_active {
-            sec.mac_eia2(count, self.bearer, direction, k_rrc_int, &out[..1 + sdu.len()])?
+            match self.integrity_algo {
+                IntegrityAlgo::Eia0 => [0u8; 4],
+                IntegrityAlgo::Eia2 => {
+                    sec.mac_eia2(count, self.bearer, direction, k_rrc_int, &out[..1 + sdu.len()])?
+                }
+                IntegrityAlgo::Eia1 | IntegrityAlgo::Eia3 => return Err(LteError::Unsupported),
+            }
         } else {
             [0u8; 4]
         };
         out[1 + sdu.len()..total].copy_from_slice(&mac_i);
         if self.tx_cipher_active {
-            sec.crypt_eea2(count, self.bearer, direction, k_rrc_enc, &mut out[1..total])?;
+            match self.cipher_algo {
+                CipherAlgo::Eea0 => {}
+                CipherAlgo::Eea2 => {
+                    sec.crypt_eea2(count, self.bearer, direction, k_rrc_enc, &mut out[1..total])?;
+                }
+                CipherAlgo::Eea1 | CipherAlgo::Eea3 => return Err(LteError::Unsupported),
+            }
         }
         if self.tx_sn == 31 {
             self.tx_sn = 0;
@@ -1132,25 +1179,44 @@ impl PdcpSrbEntity {
         let mut work = [0u8; PDCP_SRB_WORK_MAX];
         work[..pdu.len()].copy_from_slice(pdu);
         if self.rx_cipher_active {
-            sec.crypt_eea2(
-                count,
-                self.bearer,
-                direction,
-                k_rrc_enc,
-                &mut work[1..pdu.len()],
-            )?;
+            match self.cipher_algo {
+                CipherAlgo::Eea0 => {}
+                CipherAlgo::Eea2 => {
+                    sec.crypt_eea2(
+                        count,
+                        self.bearer,
+                        direction,
+                        k_rrc_enc,
+                        &mut work[1..pdu.len()],
+                    )?;
+                }
+                CipherAlgo::Eea1 | CipherAlgo::Eea3 => return Err(LteError::Unsupported),
+            }
         }
         if self.integrity_active {
-            let expected =
-                sec.mac_eia2(count, self.bearer, direction, k_rrc_int, &work[..1 + sdu_len])?;
-            let recv_mac = &work[1 + sdu_len..pdu.len()];
-            // Constant-time 4-byte comparison.
-            let mut diff = 0u8;
-            for i in 0..4 {
-                diff |= expected[i] ^ recv_mac[i];
-            }
-            if diff != 0 {
-                return Err(LteError::AuthFailed);
+            match self.integrity_algo {
+                IntegrityAlgo::Eia0 => {
+                    // Null integrity (TS 36.323 §5.7): zero MAC-I / pass-through.
+                }
+                IntegrityAlgo::Eia2 => {
+                    let expected = sec.mac_eia2(
+                        count,
+                        self.bearer,
+                        direction,
+                        k_rrc_int,
+                        &work[..1 + sdu_len],
+                    )?;
+                    let recv_mac = &work[1 + sdu_len..pdu.len()];
+                    // Constant-time 4-byte comparison.
+                    let mut diff = 0u8;
+                    for i in 0..4 {
+                        diff |= expected[i] ^ recv_mac[i];
+                    }
+                    if diff != 0 {
+                        return Err(LteError::AuthFailed);
+                    }
+                }
+                IntegrityAlgo::Eia1 | IntegrityAlgo::Eia3 => return Err(LteError::Unsupported),
             }
         }
 
@@ -1200,6 +1266,7 @@ pub struct PdcpDrbEntity {
     rx_next_sn: u16,
     rx_hfn: u32,
     cipher_active: bool,
+    cipher_algo: CipherAlgo,
 }
 
 impl PdcpDrbEntity {
@@ -1212,6 +1279,7 @@ impl PdcpDrbEntity {
             rx_next_sn: 0,
             rx_hfn: 0,
             cipher_active: false,
+            cipher_algo: CipherAlgo::Eea2,
         }
     }
 
@@ -1222,6 +1290,16 @@ impl PdcpDrbEntity {
         self.tx_hfn = 0;
         self.rx_next_sn = 0;
         self.rx_hfn = 0;
+    }
+
+    /// Configures the negotiated user-plane ciphering algorithm (`EEA0`/`EEA2`).
+    pub fn set_cipher_algo(&mut self, cipher: CipherAlgo) {
+        self.cipher_algo = cipher;
+    }
+
+    #[inline]
+    pub const fn cipher_algo(&self) -> CipherAlgo {
+        self.cipher_algo
     }
 
     pub fn enable_cipher(&mut self) {
@@ -1275,13 +1353,19 @@ impl PdcpDrbEntity {
         }
         out[hdr_len..total].copy_from_slice(ipv4_packet);
         if self.cipher_active {
-            sec.crypt_eea2(
-                count,
-                self.bearer,
-                direction,
-                k_up_enc,
-                &mut out[hdr_len..total],
-            )?;
+            match self.cipher_algo {
+                CipherAlgo::Eea0 => {}
+                CipherAlgo::Eea2 => {
+                    sec.crypt_eea2(
+                        count,
+                        self.bearer,
+                        direction,
+                        k_up_enc,
+                        &mut out[hdr_len..total],
+                    )?;
+                }
+                CipherAlgo::Eea1 | CipherAlgo::Eea3 => return Err(LteError::Unsupported),
+            }
         }
         let modulus = self.sn_len.modulus();
         if self.tx_sn + 1 == modulus {
@@ -1341,13 +1425,19 @@ impl PdcpDrbEntity {
         let count = (cand_hfn << bits) | (sn as u32);
         out_ipv4[..payload_len].copy_from_slice(&pdu[hdr_len..]);
         if self.cipher_active {
-            sec.crypt_eea2(
-                count,
-                self.bearer,
-                direction,
-                k_up_enc,
-                &mut out_ipv4[..payload_len],
-            )?;
+            match self.cipher_algo {
+                CipherAlgo::Eea0 => {}
+                CipherAlgo::Eea2 => {
+                    sec.crypt_eea2(
+                        count,
+                        self.bearer,
+                        direction,
+                        k_up_enc,
+                        &mut out_ipv4[..payload_len],
+                    )?;
+                }
+                CipherAlgo::Eea1 | CipherAlgo::Eea3 => return Err(LteError::Unsupported),
+            }
         }
         self.rx_hfn = cand_hfn;
         if sn + 1 == modulus {

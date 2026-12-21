@@ -11,11 +11,12 @@ use core::marker::PhantomData;
 
 use crate::ampdu::{
     decode_ba_param_set, decode_delba_param_set, decode_ssc, encode_ba_param_set, encode_ssc,
-    AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector, MAX_AMPDU_FRAME_LEN,
+    send_compressed_bar, AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector,
+    MAX_AMPDU_FRAME_LEN,
 };
 use crate::crypto::{
-    bip_cmac_128_verify, ccmp_decrypt_frame, ccmp_encrypt_frame, fill_random, CryptoError, Key32,
-    ReplayCounter,
+    bip_cmac_128_verify, ccmp_decrypt_frame, ccmp_encrypt_frame, fill_random, next_ccmp_pn,
+    CryptoError, Key32, ReplayCounter,
 };
 use crate::ffi::{self, sys};
 use crate::frame::{
@@ -28,7 +29,7 @@ use crate::frame::{
     FC_STYPE_REASSOC_RESP, FC_TYPE_CTRL, FC_TYPE_DATA, FC_TYPE_MGMT, QOS_TID_MASK,
     REASON_DEAUTH_LEAVING, STATUS_SUCCESS,
 };
-use crate::rate::{bcast_rate, mgmt_rate, PeerRateCaps, PeerRateTable, DEFAULT_LINK_FAIL_THRESHOLD};
+use crate::rate::{mgmt_rate, PeerRateCaps, PeerRateTable, DEFAULT_LINK_FAIL_THRESHOLD};
 use crate::rsna::{
     derive_wpa2_pmk, GtkKey, IgtkKey, Ptk, RsnaAkm, RsnaError, StaRsna, StaRsnaOutput,
     Wpa3AuthAction, Wpa3SaeSta,
@@ -1076,6 +1077,52 @@ impl<IO: MacBackendIo> StaCore<IO> {
         }
     }
 
+    fn retry_auth_step(&mut self, now_us: i64, io: &mut IO) -> bool {
+        if !self.has_target_ap {
+            return false;
+        }
+        if self.negotiated_akm != Some(RsnaAkm::Wpa3Sae) {
+            return self.send_auth_step(now_us, io);
+        }
+        let Some(ref mut wpa3) = self.wpa3_sta else {
+            return self.send_auth_step(now_us, io);
+        };
+        let Ok(auth) = wpa3.retry_auth_frame() else {
+            return self.send_auth_step(now_us, io);
+        };
+
+        let bssid = self.target_ap.bssid;
+        let own_mac = self.cfg.own_mac;
+        let seq = self.next_mgmt_seq();
+        let mut buf = [0u8; 256];
+        let len = {
+            let mut w = BufWriter::new(&mut buf);
+            if auth.build(&mut w, bssid, own_mac, bssid, seq).is_err() {
+                return false;
+            }
+            w.len()
+        };
+
+        self.last_tx_us = now_us;
+        if io
+            .tx_80211(TxFrameRequest {
+                payload: &buf[..len],
+                rate: mgmt_rate().phy_rate,
+                flags: sys::RS_TX_FLAG_NONE as u8,
+                crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
+                tid: 0,
+                tx_retries_limit: 7,
+                tx_ctx: 0,
+            })
+            .is_ok()
+        {
+            self.stats.auth_tx = self.stats.auth_tx.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     fn build_assoc_rsn_ie(&self) -> Option<RsnIe> {
         match self.negotiated_akm {
             None => None,
@@ -1268,8 +1315,9 @@ impl<IO: MacBackendIo> StaCore<IO> {
         }
         if self.pmf_active && self.port_authorized {
             if let Some(ref ptk) = self.ptk {
-                self.mgmt_tx_pn = self.mgmt_tx_pn.saturating_add(1);
-                let pn = self.mgmt_tx_pn;
+                let Some(pn) = next_ccmp_pn(&mut self.mgmt_tx_pn) else {
+                    return false;
+                };
                 let mut enc = [0u8; 256];
                 let Ok(enc_len) = ccmp_encrypt_frame(
                     &ptk.tk,
@@ -1370,8 +1418,9 @@ impl<IO: MacBackendIo> StaCore<IO> {
             let Some(ref ptk) = self.ptk else {
                 return false;
             };
-            self.tx_pn = self.tx_pn.saturating_add(1);
-            let pn = self.tx_pn;
+            let Some(pn) = next_ccmp_pn(&mut self.tx_pn) else {
+                return false;
+            };
             let mut enc = [0u8; 32 + 8 + 8 + 384 + 8];
             let Ok(enc_len) = ccmp_encrypt_frame(
                 &ptk.tk,
@@ -1525,6 +1574,13 @@ impl<IO: MacBackendIo> StaCore<IO> {
                 self.complete_connection(now_us, io, rates, ba);
             }
             Ok(StaRsnaOutput::SendGroupM2AndUpdate { frame, gtk }) => {
+                // Flush any queued A-MPDU subframes for (bssid, 0) before encrypting
+                // Group Key M2 with PTK so CCMP PNs remain strictly ordered on the wire.
+                let bssid = self.target_ap.bssid;
+                let _ = ampdu_tx.flush_queue(&bssid, 0, io);
+                while let Some((peer, tid)) = ampdu_tx.pop_pending_bar() {
+                    let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, tid, io);
+                }
                 self.send_eapol_frame(frame.as_slice(), true, io);
                 self.gtk = Some(gtk);
                 self.gtk_rx_replay = [ReplayCounter::new(); 16];
@@ -2028,6 +2084,8 @@ impl<IO: MacBackendIo> StaCore<IO> {
                                     .build(&mut w, hdr.addr2, self.cfg.own_mac, hdr.addr2, seq)
                                     .map(|()| w.len())
                             } {
+                                self.last_tx_us = now_us;
+                                self.retries = 0;
                                 let _ = io.tx_80211(TxFrameRequest {
                                     payload: &buf[..len],
                                     rate: mgmt_rate().phy_rate,
@@ -2048,6 +2106,8 @@ impl<IO: MacBackendIo> StaCore<IO> {
                                     .build(&mut w, hdr.addr2, self.cfg.own_mac, hdr.addr2, seq)
                                     .map(|()| w.len())
                             } {
+                                self.last_tx_us = now_us;
+                                self.retries = 0;
                                 let _ = io.tx_80211(TxFrameRequest {
                                     payload: &buf[..len],
                                     rate: mgmt_rate().phy_rate,
@@ -2335,7 +2395,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
 
         let bssid = self.target_ap.bssid;
         let tid: u8 = 0;
-        let seq_num = ba.assign_tx_seq(&bssid, tid);
+        let seq_num = ba.assign_tx_seq_at(&bssid, tid, now_us);
         let mut hdr = MacHeader::data_3addr(
             Some(tid),
             true,
@@ -2365,11 +2425,9 @@ impl<IO: MacBackendIo> StaCore<IO> {
             pw.len()
         };
 
-        let rate_dec = if is_mcast_mac(&dst_mac) {
-            bcast_rate()
-        } else {
-            rates.select_rate(&bssid, now_us)
-        };
+        // STA->AP frames always use unicast Addr1 == BSSID over the air, even when
+        // Addr3 (DA) is multicast/broadcast, so select the unicast AP rate.
+        let rate_dec = rates.select_rate(&bssid, now_us);
         let mut flags = sys::RS_TX_FLAG_REPORT_STATUS as u8;
         if rate_dec.ht40 {
             flags |= sys::RS_TX_FLAG_HT40 as u8;
@@ -2392,10 +2450,12 @@ impl<IO: MacBackendIo> StaCore<IO> {
                 .submit_frame(ba, io, bssid, tid, true, req, now_us)
                 .is_ok()
         } else if let Some(slot) = self.hw_ptk_slot {
-            self.tx_pn = self.tx_pn.saturating_add(1);
+            let Some(pn) = next_ccmp_pn(&mut self.tx_pn) else {
+                return false;
+            };
             let mut hw_frame = [0u8; 32 + 8 + 8 + STA_MAX_PAYLOAD_LEN + 8];
             let Ok(hw_len) =
-                write_hw_ccmp_tx_frame(&mut hw_frame, &hdr, self.tx_pn, 0, &plain_body[..plain_len])
+                write_hw_ccmp_tx_frame(&mut hw_frame, &hdr, pn, 0, &plain_body[..plain_len])
             else {
                 return false;
             };
@@ -2416,11 +2476,13 @@ impl<IO: MacBackendIo> StaCore<IO> {
             let Some(ref ptk) = self.ptk else {
                 return false;
             };
-            self.tx_pn = self.tx_pn.saturating_add(1);
+            let Some(pn) = next_ccmp_pn(&mut self.tx_pn) else {
+                return false;
+            };
             let mut enc = [0u8; 32 + 8 + 8 + STA_MAX_PAYLOAD_LEN + 8];
             let Ok(enc_len) = ccmp_encrypt_frame(
                 &ptk.tk,
-                self.tx_pn,
+                pn,
                 0,
                 &hdr_buf[..hdr_len],
                 &plain_body[..plain_len],
@@ -2441,6 +2503,10 @@ impl<IO: MacBackendIo> StaCore<IO> {
                 .submit_frame(ba, io, bssid, tid, true, req, now_us)
                 .is_ok()
         };
+
+        while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
+            let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
+        }
 
         if ok {
             self.stats.tx_data = self.stats.tx_data.saturating_add(1);
@@ -2552,7 +2618,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
                         );
                     } else {
                         self.retries += 1;
-                        self.send_auth_step(now_us, io);
+                        self.retry_auth_step(now_us, io);
                     }
                 }
             }
@@ -2711,6 +2777,9 @@ impl<IO: MacBackendIo> StaNode<IO> {
 
     pub fn tick(&mut self, now_us: i64, io: &mut IO) {
         let _ = self.ampdu_tx.flush_expired(now_us, AMPDU_FLUSH_AGE_US, io);
+        while let Some((peer, tid)) = self.ampdu_tx.pop_pending_bar() {
+            let _ = send_compressed_bar(&self.ba, peer, self.core.cfg.own_mac, tid, io);
+        }
 
         let mut out_cnt = 0usize;
         let mut expired = [(ZERO_MAC, 0u8); 8];

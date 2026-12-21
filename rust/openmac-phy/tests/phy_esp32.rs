@@ -358,11 +358,19 @@ fn test_cal_checksum_save_restore_and_lifecycle() {
         assert_eq!(state_copy().txcap_tbl, cal_snapshot.txcap_tbl);
         assert_eq!(state_copy().pbus_dco_tbl, cal_snapshot.pbus_dco_tbl);
         assert_eq!(
-            host_mock::snapshot().last_txiq_reg[0],
+            host_mock::snapshot().last_txiq_reg[1],
             cal_snapshot.txiq_mis[0]
         );
         assert_eq!(
+            host_mock::snapshot().last_txiq_reg[0],
+            cal_snapshot.txiq_mis[1]
+        );
+        assert_eq!(
             host_mock::snapshot().last_rxiq_reg[1],
+            cal_snapshot.rxiq_mis[0]
+        );
+        assert_eq!(
+            host_mock::snapshot().last_rxiq_reg[0],
             cal_snapshot.rxiq_mis[1]
         );
 

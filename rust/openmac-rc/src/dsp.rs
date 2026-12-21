@@ -1126,24 +1126,62 @@ fn exp_neg_q24(x_q16: u32) -> i64 {
     sum.max(0) >> k
 }
 
-/// Gaussian symbol pulse response `g(u)` evaluated directly with zero stack table.
+/// Pure integer Abramowitz & Stegun 7.1.26 approximation of `erf(x)` in Q24 (`1.0 == 1<<24`).
+///
+/// `x_q24` is signed Q24 (`1.0 == 1<<24`). Accurate to `< 2e-5` across all `x`.
+#[cfg(any(test, feature = "tx-lab"))]
+fn erf_q24(x_q24: i64) -> i64 {
+    const ONE: i64 = 1 << 24;
+    const P: i64 = 5_496_066; // 0.3275911 * 2^24
+    const A1: i64 = 4_275_331; //  0.254829592 * 2^24
+    const A2: i64 = -4_773_063; // -0.284496736 * 2^24
+    const A3: i64 = 23_847_366; //  1.421413741 * 2^24
+    const A4: i64 = -24_379_847; // -1.453152027 * 2^24
+    const A5: i64 = 17_807_428; //  1.061405429 * 2^24
+
+    let neg = x_q24 < 0;
+    let ax = x_q24.abs();
+    // For |x| >= 4.0, erf(x) == +/- 1.0 to within 1.5e-8.
+    if ax >= (4 * ONE) {
+        return if neg { -ONE } else { ONE };
+    }
+    let denom = ONE + (((P as i128 * ax as i128) >> 24) as i64);
+    let t = (((ONE as i128) << 24) / denom as i128) as i64;
+    let mut poly = A5;
+    poly = (((poly as i128 * t as i128) >> 24) as i64) + A4;
+    poly = (((poly as i128 * t as i128) >> 24) as i64) + A3;
+    poly = (((poly as i128 * t as i128) >> 24) as i64) + A2;
+    poly = (((poly as i128 * t as i128) >> 24) as i64) + A1;
+    poly = ((poly as i128 * t as i128) >> 24) as i64;
+
+    // x^2 in Q16: ((ax >> 8)^2) >> 16.
+    let ax_q16 = (ax >> 8) as u64;
+    let x2_q16 = ((ax_q16 * ax_q16) >> 16).min(u32::MAX as u64) as u32;
+    let exp_val = exp_neg_q24(x2_q16);
+    let y = ONE - (((poly as i128 * exp_val as i128) >> 24) as i64);
+    let clamped = y.clamp(0, ONE);
+    if neg { -clamped } else { clamped }
+}
+
+/// Rect-convolved GFSK Gaussian pulse response `0.5 * (erf(alpha*(u+0.5)) - erf(alpha*(u-0.5)))`
+/// in Q24 (`1.0 == 1<<24`), evaluated directly with zero stack table.
 ///
 /// `u_q12` is distance from symbol centre in symbol periods (`4096 == 1.0 Ts`).
 /// `bt_x10` is the bandwidth-time product multiplied by 10 (e.g. `5` for `BT = 0.5`).
 #[cfg(any(test, feature = "tx-lab"))]
 fn gaussian_weight_q24(u_q12: i32, bt_x10: u8) -> i64 {
-    let abs_u = u_q12.unsigned_abs() as u64;
-    // Truncate outside +/- 1.5 symbol periods.
-    if abs_u > 6144 {
+    let abs_u = u_q12.unsigned_abs();
+    // Truncate outside +/- 2.0 symbol periods where rect-convolved GFSK pulse is < 1e-6.
+    if abs_u > 8192 {
         return 0;
     }
-    // Classic Gaussian pulse: exp(-(alpha * u)^2), alpha = pi * BT * sqrt(2 / ln(2)) ~= 5.336 * BT.
-    // alpha_q8 for bt_x10 = 5 (BT=0.5) => 5.336 * 0.5 * 256 = 683.
-    let alpha_q8 = (bt_x10 as u64 * 137) as u64;
-    // (alpha * u)^2 in Q16: ((alpha_q8 * abs_u) >> 12)^2.
-    let arg = (alpha_q8 * abs_u) >> 12;
-    let x_q16 = (arg * arg).min(u32::MAX as u64) as u32;
-    exp_neg_q24(x_q16)
+    // alpha = pi * BT * sqrt(2 / ln(2)) ~= 5.336446 * BT.
+    // In Q12: 5.336446 * 4096 / 10 = 2185.81 -> 2186 per 0.1 BT.
+    let alpha_q12 = (bt_x10 as i64) * 2186;
+    // Q12 * Q12 = Q24.
+    let x_plus_q24 = alpha_q12 * (u_q12 as i64 + 2048);
+    let x_minus_q24 = alpha_q12 * (u_q12 as i64 - 2048);
+    ((erf_q24(x_plus_q24) - erf_q24(x_minus_q24)) >> 1).max(0)
 }
 
 /// Modulate a bit stream (packed bytes, MSB- or LSB-first) using constant-envelope GFSK.
@@ -1611,25 +1649,20 @@ pub fn dsss_modulate_pn64_words(
     if out.len() < total_samples {
         return Err(RcError::BufferTooShort);
     }
-    // Half-sine shaped phase step integrating to exact +/- pi/2 (0x4000_0000 in Q32) per chip.
+    // Exact MSK constant chip frequency (+/- chip_rate/4 Hz): integrates to exact +/- pi/2
+    // (0x4000_0000 in Q32) per chip regardless of samples-per-chip, eliminating Riemann
+    // integration error and spectral bloat at low oversampling ratios.
     let mut phase_q32: u32 = 0;
     let chip_phase_q32 = (((cfg.chip_rate_hz as u64) << 30) / cfg.sample_rate_hz as u64) as i64;
     for (n, dst) in out.iter_mut().take(total_samples).enumerate() {
-        let chip_pos_q12 = ((n as u64) << 20) / spc_q8;
-        let chip_idx = (chip_pos_q12 >> 12) as usize;
-        let frac_q12 = (chip_pos_q12 & 0x0FFF) as u32;
+        let chip_idx = (((n as u64) * cfg.chip_rate_hz as u64) / cfg.sample_rate_hz as u64) as usize;
         let chip_bit = if chip_idx < total_chips {
             (words[chip_idx / 64] >> (chip_idx % 64)) & 1
         } else {
             0
         };
         let sign: i64 = if chip_bit != 0 { 1 } else { -1 };
-        // Half-sine envelope pi/2 * sin(pi * frac) integrated over chip has unit average.
-        // sin(pi * frac) with pi mapped to 0x8000 => frac_q12 << 3.
-        let (s_q15, _) = sin_cos_q15((frac_q12 << 3) as u16);
-        // pi/2 in Q15 is 51472; normalise so sum over one chip equals exact +/- pi/2.
-        let shaped_dphi = (sign * chip_phase_q32 * s_q15 as i64 * 51472) >> 30;
-        phase_q32 = phase_q32.wrapping_add(shaped_dphi as u32);
+        phase_q32 = phase_q32.wrapping_add((sign * chip_phase_q32) as u32);
         let (sin_q15, cos_q15) = sin_cos_q15((phase_q32 >> 16) as u16);
         let i = ((cos_q15 as i32 * amplitude as i32) >> 15) as i16;
         let q_raw = ((sin_q15 as i32 * amplitude as i32) >> 15) as i16;

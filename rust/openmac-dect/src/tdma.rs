@@ -170,10 +170,17 @@ pub fn a_field_r_crc16(a_header: u8, a_tail: &[u8; 5]) -> u16 {
     r_crc16_bytes(&buf)
 }
 
-/// Compute 4-bit `X-CRC` (poly `x^4 + x + 1`) over all 320 bits of the `B-field`.
+/// Sampled `B-field` byte indices for 4-bit `X-CRC` per ETSI EN 300 175-3 §6.2.5.4:
+/// 80 bits `b_{i + 48 * (1 + floor(i / 16))}` for `i = 0..80`, covering the trailing
+/// 16 bits of each 64-bit B-field block (`[48..64], [112..128], [176..192], [240..256], [304..320]`).
+pub const X_CRC_B_FIELD_BYTES: [usize; 10] = [6, 7, 14, 15, 22, 23, 30, 31, 38, 39];
+
+/// Compute 4-bit `X-CRC` (poly `x^4 + x + 1`) over the ETSI EN 300 175-3 §6.2.5.4
+/// sampled 80-bit `B-field` subset.
 pub fn x_crc4(b_field: &[u8; 40]) -> u8 {
     let mut crc: u8 = 0;
-    for &byte in b_field {
+    for &byte_idx in &X_CRC_B_FIELD_BYTES {
+        let byte = b_field[byte_idx];
         for shift in (0..8).rev() {
             let bit = (byte >> shift) & 1;
             let fb = (((crc >> 3) & 1) ^ bit) != 0;
@@ -401,6 +408,10 @@ pub fn encode_p32_slot_bits(
 }
 
 /// Encode and GFSK-modulate one `P32` slot into IQ samples.
+///
+/// Modulates strictly the [`ACTIVE_SLOT_BITS`] (`424` bits) with short TX power ramp-up and
+/// ramp-down edges and zero-fills the remaining `56`-bit TDMA guard space (no CW tone radiated
+/// during the guard window).
 #[cfg(any(test, feature = "tx-lab"))]
 #[allow(clippy::too_many_arguments)]
 pub fn modulate_p32_slot(
@@ -413,9 +424,43 @@ pub fn modulate_p32_slot(
     token: &TxPermitToken,
     out_iq: &mut [IqSample],
 ) -> Result<usize, TdmaError> {
+    gfsk.validate()?;
+    let total_samples = ((BITS_PER_SLOT as f32 * gfsk.samples_per_bit()) + 0.5) as usize;
+    if out_iq.len() < total_samples {
+        return Err(TdmaError::Gfsk(DectGfskError::BufferTooSmall));
+    }
     let mut bits = [0u8; BITS_PER_SLOT];
     encode_p32_slot_bits(dir, a_header, a_tail, b_field, b_mode, token, &mut bits)?;
-    Ok(crate::gfsk::modulate_bits(gfsk, &bits, token, out_iq)?)
+
+    let active_samples =
+        crate::gfsk::modulate_bits(gfsk, &bits[..ACTIVE_SLOT_BITS], token, out_iq)?;
+    let ramp = (gfsk.samples_per_bit() as usize).clamp(2, 8).min(active_samples / 2);
+
+    // Smooth linear power ramp-up across the leading edge of preamble bit 0.
+    for (k, s) in out_iq[..ramp].iter_mut().enumerate() {
+        let gain = (k as f32 + 0.5) / ramp as f32;
+        s.i = (s.i as f32 * gain) as i16;
+        s.q = (s.q as f32 * gain) as i16;
+    }
+
+    // Smooth power ramp-down into the start of the 56-bit guard space, then silence.
+    let tail_sample = if active_samples > 0 {
+        out_iq[active_samples - 1]
+    } else {
+        IqSample::default()
+    };
+    let ramp_down = ramp.min(total_samples.saturating_sub(active_samples));
+    for k in 0..ramp_down {
+        let gain = (ramp_down - k) as f32 / (ramp_down as f32 + 1.0);
+        out_iq[active_samples + k] = IqSample::new(
+            (tail_sample.i as f32 * gain) as i16,
+            (tail_sample.q as f32 * gain) as i16,
+        );
+    }
+    for s in &mut out_iq[active_samples + ramp_down..total_samples] {
+        *s = IqSample::default();
+    }
+    Ok(total_samples)
 }
 
 #[inline]

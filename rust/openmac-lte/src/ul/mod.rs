@@ -56,21 +56,24 @@ pub use bands::{
     TDD_UL_DL_CONFIGS,
 };
 pub use harq::{
-    tdd_harq_process_count, tdd_k_phich, tdd_k_pusch, RetunePlan, ScheduledUlTx, UlGrant,
-    UlHarqProcess, UlHarqScheduler, FDD_HARQ_PROCESSES, FDD_K_PHICH, FDD_K_PUSCH, FDD_K_RAR,
-    MAX_HARQ_PROCESSES, N_TA_MAX, N_TA_OFFSET_FDD, N_TA_OFFSET_TDD, RV_SEQUENCE, TA_CMD_NEUTRAL,
+    scale_and_clip_to_dac10, tdd_harq_process_count, tdd_k_phich, tdd_k_pusch, RetunePlan,
+    ScheduledUlTx, UlGrant, UlHarqProcess, UlHarqScheduler, UlPowerControl, FDD_HARQ_PROCESSES,
+    FDD_K_PHICH, FDD_K_PUSCH, FDD_K_RAR, MAX_HARQ_PROCESSES, N_TA_MAX, N_TA_OFFSET_FDD,
+    N_TA_OFFSET_TDD, RV_SEQUENCE, TA_CMD_NEUTRAL,
 };
 pub use prach::{
     cyclic_shift_c_v, detect_prach_preamble, logical_to_physical_root,
-    logical_to_physical_root_format4, prach_generate_fd, prach_n_cs, prach_zc_root, PrachConfig,
-    PrachDetection, PrachFormat, PrachRootSpec, N_CS_FORMAT4_139, N_CS_RESTRICTED_839,
-    N_CS_UNRESTRICTED_839, PRACH_NUM_PREAMBLES, PRACH_N_ZC_LONG, PRACH_N_ZC_SHORT,
+    logical_to_physical_root_format4, prach_freq_offset_bins, prach_generate_fd, prach_n_cs,
+    prach_zc_root, PrachConfig, PrachDetection, PrachFormat, PrachRootSpec, N_CS_FORMAT4_139,
+    N_CS_RESTRICTED_839, N_CS_UNRESTRICTED_839, PRACH_NUM_PREAMBLES, PRACH_N_ZC_LONG,
+    PRACH_N_ZC_SHORT,
 };
 #[cfg(any(test, feature = "tx-lab"))]
 pub use prach::synthesize_prach_tx;
 pub use pucch::{
-    decode_pucch_format2, decode_rm20_soft, detect_pucch_format1, encode_rm20, pucch2_c_init,
-    pucch_format1_dmrs_seq, pucch_format2_dmrs_seq, PucchFormat, PucchFormat1Config,
+    decode_pucch_format2, decode_rm20_soft, demodulate_pucch_subframe, detect_pucch_format1,
+    encode_rm20, pucch2_c_init, pucch_format1_dmrs_seq, pucch_format2_dmrs_seq,
+    pucch_format2_dmrs_seq_sym, pucch_n_cs_cell, pucch_slot_prb, PucchFormat, PucchFormat1Config,
     PucchFormat2Config, PucchPayload, PucchRxResult, PUCCH_F1_DATA_SYMS_NORMAL,
     PUCCH_F1_DMRS_SYMS_NORMAL, PUCCH_F2_DATA_SYMS_NORMAL, PUCCH_F2_DMRS_SYMS_NORMAL,
     PUCCH_RM20_BASIS,
@@ -81,16 +84,17 @@ pub use pucch::{
 };
 pub use pusch::{
     pusch_c_init, pusch_code_block_count, pusch_data_symbols_per_subframe, pusch_dmrs_symbols,
-    pusch_rx_llrs, pusch_rx_subframe, pusch_rx_subframe_soft, PuschConfig, PuschEqualiser,
-    PuschRxResult, PuschScratch,
+    pusch_interleave_sym_idx, pusch_rx_llrs, pusch_rx_subframe, pusch_rx_subframe_soft,
+    PuschConfig, PuschEqualiser, PuschRxResult, PuschScratch,
 };
 #[cfg(any(test, feature = "tx-lab"))]
 pub use pusch::{map_16qam_symbol, map_qpsk_symbol, pusch_tx_subframe, PuschTxScratch};
 pub use scfdma::{
-    apply_half_sc_shift, apply_half_sc_shift_window, is_supported_ul_n_rb, mixed_radix_dft,
-    remove_cp, remove_half_sc_shift, scfdma_demod_slot, scfdma_demod_symbol,
+    apply_half_sc_shift, apply_half_sc_shift_window, is_supported_ul_n_rb, map_n_dmrs_2,
+    mixed_radix_dft, remove_cp, remove_half_sc_shift, scfdma_demod_slot, scfdma_demod_symbol,
     scfdma_demod_symbol_iq16, transform_deprecode, ul_dmrs_base_seq, ul_dmrs_cyclic_shift_alpha,
-    ul_dmrs_group_u_v, ul_dmrs_sequence, ul_sc_to_fft_bin, SUPPORTED_UL_N_RB,
+    ul_dmrs_cyclic_shift_alpha_with_cp, ul_dmrs_group_u_v, ul_dmrs_sequence,
+    ul_dmrs_sequence_with_cp, ul_sc_to_fft_bin, N_DMRS_2_MAP, SUPPORTED_UL_N_RB,
 };
 #[cfg(any(test, feature = "tx-lab"))]
 pub use scfdma::{

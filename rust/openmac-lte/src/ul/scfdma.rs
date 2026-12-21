@@ -24,6 +24,16 @@ pub const SUPPORTED_UL_N_RB: [usize; 10] = [1, 2, 3, 4, 5, 6, 12, 15, 25, 50];
 /// TS 36.211 Table 5.5.2.1.1-2 mapping of 3-bit `n_DMRS^(1)` to cyclic shift offset.
 const N_DMRS_1_MAP: [u8; 8] = [0, 2, 3, 4, 6, 8, 9, 10];
 
+/// TS 36.211 Table 5.5.2.1.1-1 mapping of 3-bit DCI `n_DMRS^(2)` field to cyclic shift offset.
+pub const N_DMRS_2_MAP: [u8; 8] = [0, 6, 3, 4, 2, 8, 10, 9];
+
+/// Maps a 3-bit DCI `n_DMRS^(2)` field (`0..=7`) to its cyclic shift offset per
+/// 3GPP TS 36.211 Table 5.5.2.1.1-1.
+#[inline]
+pub const fn map_n_dmrs_2(dci_field: u8) -> u8 {
+    N_DMRS_2_MAP[(dci_field & 7) as usize]
+}
+
 /// Maximum factor count for mixed-radix decomposition (`2^16 = 65_536`).
 const MAX_RADIX_FACTORS: usize = 16;
 
@@ -631,7 +641,31 @@ pub fn ul_dmrs_group_u_v(
     (u, v)
 }
 
-/// Computes cyclic shift angle `alpha` (radians) for UL DM-RS (TS 36.211 §5.5.2.1.1).
+/// Computes cyclic shift angle `alpha` (radians) for UL DM-RS (TS 36.211 §5.5.2.1.1)
+/// with explicit cyclic prefix length (`7` symbols/slot normal, `6` extended).
+pub fn ul_dmrs_cyclic_shift_alpha_with_cp(
+    n_dmrs_1: u8,
+    n_dmrs_2: u8,
+    n_id_cell: u16,
+    slot_idx: u8,
+    delta_ss: u8,
+    cp: CyclicPrefix,
+) -> f32 {
+    let nid = n_id_cell as u32;
+    let f_ss = (nid % 30 + (delta_ss as u32 % 30)) % 30;
+    let mut gold = GoldSeq::new((nid / 30) * 32 + f_ss);
+    gold.skip(8 * cp.symbols_per_slot() * (slot_idx as usize));
+    let mut n_prs = 0u32;
+    for i in 0..8 {
+        n_prs |= (gold.next_bit() as u32) << i;
+    }
+    let cs1 = N_DMRS_1_MAP[(n_dmrs_1 & 7) as usize] as u32;
+    let cs2 = map_n_dmrs_2(n_dmrs_2) as u32;
+    let n_cs = (cs1 + cs2 + n_prs) % 12;
+    TAU * (n_cs as f32) / 12.0
+}
+
+/// Computes cyclic shift angle `alpha` (radians) for UL DM-RS (TS 36.211 §5.5.2.1.1, normal CP).
 pub fn ul_dmrs_cyclic_shift_alpha(
     n_dmrs_1: u8,
     n_dmrs_2: u8,
@@ -639,18 +673,14 @@ pub fn ul_dmrs_cyclic_shift_alpha(
     slot_idx: u8,
     delta_ss: u8,
 ) -> f32 {
-    let nid = n_id_cell as u32;
-    let f_ss = (nid % 30 + (delta_ss as u32 % 30)) % 30;
-    let mut gold = GoldSeq::new((nid / 30) * 32 + f_ss);
-    gold.skip(8 * 7 * (slot_idx as usize));
-    let mut n_prs = 0u32;
-    for i in 0..8 {
-        n_prs |= (gold.next_bit() as u32) << i;
-    }
-    let cs1 = N_DMRS_1_MAP[(n_dmrs_1 & 7) as usize] as u32;
-    let cs2 = (n_dmrs_2 & 7) as u32;
-    let n_cs = (cs1 + cs2 + n_prs) % 12;
-    TAU * (n_cs as f32) / 12.0
+    ul_dmrs_cyclic_shift_alpha_with_cp(
+        n_dmrs_1,
+        n_dmrs_2,
+        n_id_cell,
+        slot_idx,
+        delta_ss,
+        CyclicPrefix::Normal,
+    )
 }
 
 /// Generates the unshifted UL DM-RS base sequence `r_bar_{u,v}[0..n_rb * 12]`
@@ -696,7 +726,35 @@ pub fn ul_dmrs_base_seq(n_rb: usize, u: u8, v: u8, out: &mut [Complex32]) -> Lte
     Ok(())
 }
 
-/// Generates a cyclic-shifted UL DM-RS sequence `r(n) = exp(j * alpha * n) * r_bar_{u,v}(n)`.
+/// Generates a cyclic-shifted UL DM-RS sequence `r(n) = exp(j * alpha * n) * r_bar_{u,v}(n)`
+/// with explicit cyclic prefix length (`Normal` or `Extended`).
+#[allow(clippy::too_many_arguments)]
+pub fn ul_dmrs_sequence_with_cp(
+    n_rb: usize,
+    n_id_cell: u16,
+    slot_idx: u8,
+    n_dmrs_1: u8,
+    n_dmrs_2: u8,
+    delta_ss: u8,
+    group_hopping: bool,
+    seq_hopping: bool,
+    cp: CyclicPrefix,
+    out: &mut [Complex32],
+) -> LteResult<()> {
+    let m_sc = n_rb * N_SC_RB;
+    let (u, v) = ul_dmrs_group_u_v(n_id_cell, slot_idx, delta_ss, group_hopping, seq_hopping, n_rb);
+    ul_dmrs_base_seq(n_rb, u, v, out)?;
+    let alpha =
+        ul_dmrs_cyclic_shift_alpha_with_cp(n_dmrs_1, n_dmrs_2, n_id_cell, slot_idx, delta_ss, cp);
+    for (n, dst) in out[..m_sc].iter_mut().enumerate() {
+        let rot = Complex32::from_polar(1.0, alpha * (n as f32));
+        *dst = *dst * rot;
+    }
+    Ok(())
+}
+
+/// Generates a cyclic-shifted UL DM-RS sequence `r(n) = exp(j * alpha * n) * r_bar_{u,v}(n)`
+/// (normal CP).
 #[allow(clippy::too_many_arguments)]
 pub fn ul_dmrs_sequence(
     n_rb: usize,
@@ -709,13 +767,16 @@ pub fn ul_dmrs_sequence(
     seq_hopping: bool,
     out: &mut [Complex32],
 ) -> LteResult<()> {
-    let m_sc = n_rb * N_SC_RB;
-    let (u, v) = ul_dmrs_group_u_v(n_id_cell, slot_idx, delta_ss, group_hopping, seq_hopping, n_rb);
-    ul_dmrs_base_seq(n_rb, u, v, out)?;
-    let alpha = ul_dmrs_cyclic_shift_alpha(n_dmrs_1, n_dmrs_2, n_id_cell, slot_idx, delta_ss);
-    for (n, dst) in out[..m_sc].iter_mut().enumerate() {
-        let rot = Complex32::from_polar(1.0, alpha * (n as f32));
-        *dst = *dst * rot;
-    }
-    Ok(())
+    ul_dmrs_sequence_with_cp(
+        n_rb,
+        n_id_cell,
+        slot_idx,
+        n_dmrs_1,
+        n_dmrs_2,
+        delta_ss,
+        group_hopping,
+        seq_hopping,
+        CyclicPrefix::Normal,
+        out,
+    )
 }

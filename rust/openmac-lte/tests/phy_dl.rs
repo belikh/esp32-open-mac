@@ -619,6 +619,14 @@ fn pcfich_all_cfi_and_dci_50prb_roundtrip_and_sfbc_pdsch_demap() {
                             * (2.0 - (1.0 - 2.0 * e_bits[4 * i + 3] as f32)),
                     )
                 }
+                Modulation::Qam64 => map_64qam_symbol(
+                    e_bits[6 * i],
+                    e_bits[6 * i + 1],
+                    e_bits[6 * i + 2],
+                    e_bits[6 * i + 3],
+                    e_bits[6 * i + 4],
+                    e_bits[6 * i + 5],
+                ),
             };
             mod_syms.push(s);
         }

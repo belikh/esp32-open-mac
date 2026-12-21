@@ -21,19 +21,195 @@ use openmac_idf_sys::rtos::Spinlock;
 
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 use crate::em::{
-    pack_data_txph, rxdesc_em_offset, TxDesc, EM_CONN_TXBUF0_OFFSET, EM_RXDESC_COUNT,
+    pack_data_txph, rxdesc_em_offset, TxDesc, BLE_PTI_CONN, EM_CONN_TXBUF0_OFFSET,
+    EM_RXDESC_COUNT,
 };
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
-use crate::hw::{ble_read_time, ble_schedule_et, em_pools};
+use crate::hw::{
+    bd_addr_ref, ble_get_tx_power, ble_read_time, ble_schedule_et, ble_try_read_time, em_pools,
+    S_ADV_ACTIVE, S_TX_POWER_DIRTY,
+};
+
+pub const TXQ_CAP: usize = 16;
+/// Last 4 slots of `TxQueue` are reserved exclusively for LLCP (`LLID = 3`) and ATT responses.
+pub const TXQ_RESERVED_SLOTS: usize = 4;
+pub const TXQ_NORMAL_LIMIT: usize = TXQ_CAP - TXQ_RESERVED_SLOTS;
 
 pub(crate) static S_CONNECTED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
+pub(crate) static S_DISCONNECT_PENDING: AtomicBool = AtomicBool::new(false);
 pub(crate) static S_CONN_COUNT: AtomicU32 = AtomicU32::new(0);
 pub(crate) static S_CONN_EVENTS: AtomicU32 = AtomicU32::new(0);
 pub(crate) static S_CONN_RX_PKTS: AtomicU32 = AtomicU32::new(0);
 pub(crate) static S_CONN_TX_PKTS: AtomicU32 = AtomicU32::new(0);
+pub(crate) static S_CONN_TX_DROPS: AtomicU32 = AtomicU32::new(0);
 
 pub fn is_connected() -> bool {
     S_CONNECTED.load(Ordering::Acquire)
+}
+
+/// Priority lane for outgoing BLE Data Channel PDUs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxPrio {
+    /// Burst/unsolicited traffic (e.g. GATT notifications): capped at `TXQ_NORMAL_LIMIT` (12) slots.
+    Notification,
+    /// Control traffic (LLCP `LLID = 3` and ATT responses): may use all `TXQ_CAP` (16) slots.
+    Control,
+}
+
+/// One queued BLE 1M Data Channel TX PDU (max 27 bytes unencrypted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxPdu {
+    pub llid: u8,
+    pub len: u8,
+    pub data: [u8; 27],
+}
+
+impl TxPdu {
+    pub const fn empty() -> Self {
+        Self {
+            llid: 0,
+            len: 0,
+            data: [0; 27],
+        }
+    }
+}
+
+/// Fixed-capacity BLE Data Channel TX FIFO with reserved tail slots for LLCP/ATT responses.
+pub struct TxQueue {
+    buf: [TxPdu; TXQ_CAP],
+    head: usize,
+    tail: usize,
+    count: usize,
+}
+
+impl TxQueue {
+    pub const fn new() -> Self {
+        Self {
+            buf: [TxPdu::empty(); TXQ_CAP],
+            head: 0,
+            tail: 0,
+            count: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.count = 0;
+    }
+
+    pub fn push_with_prio(&mut self, llid: u8, payload: &[u8], prio: TxPrio) -> bool {
+        if payload.len() > 27 {
+            return false;
+        }
+        let limit = match prio {
+            TxPrio::Notification => TXQ_NORMAL_LIMIT,
+            TxPrio::Control => TXQ_CAP,
+        };
+        if self.count >= limit {
+            return false;
+        }
+        let slot = &mut self.buf[self.tail];
+        slot.llid = llid;
+        slot.len = payload.len() as u8;
+        slot.data[..payload.len()].copy_from_slice(payload);
+        self.tail = (self.tail + 1) % TXQ_CAP;
+        self.count += 1;
+        true
+    }
+
+    pub fn pop(&mut self) -> Option<TxPdu> {
+        if self.count == 0 {
+            return None;
+        }
+        let item = self.buf[self.head];
+        self.head = (self.head + 1) % TXQ_CAP;
+        self.count -= 1;
+        Some(item)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+}
+
+/// Dispatch decision for a received RW-BLE `RXDESC` entry based strictly on `rxlinklbl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxDispatchAction {
+    Ignore,
+    DataRx,
+    ConnectInd,
+    ScanRx,
+}
+
+/// Verify that a `CONNECT_IND` payload's LSB-first on-air `adv_a` matches our
+/// local MSB-first eFuse `bd_addr` (i.e. reversed byte order).
+#[inline]
+pub fn connect_ind_matches_local_addr(adv_a: &[u8; 6], local_bd_addr: &[u8; 6]) -> bool {
+    adv_a[0] == local_bd_addr[5]
+        && adv_a[1] == local_bd_addr[4]
+        && adv_a[2] == local_bd_addr[3]
+        && adv_a[3] == local_bd_addr[2]
+        && adv_a[4] == local_bd_addr[1]
+        && adv_a[5] == local_bd_addr[0]
+}
+
+/// Strictly classify a received RW-BLE packet by hardware `rxlinklbl & 0x1f`.
+///
+/// Prevents passive scan (`linklbl == 1`) from ever hijacking third-party `CONNECT_IND`
+/// packets, rejects `CONNECT_IND` whose `AdvA` does not match local `bd_addr`, and prevents
+/// ghost connections when advertising is inactive or non-connectable.
+pub fn classify_rx_packet(
+    linklbl: u8,
+    rxstat: u16,
+    rxph: u16,
+    pdu_len: usize,
+    payload: &[u8],
+    connected: bool,
+    adv_active: bool,
+    adv_connectable: bool,
+    scan_active: bool,
+    local_bd_addr: &[u8; 6],
+) -> RxDispatchAction {
+    match linklbl & 0x1f {
+        2 => {
+            if connected {
+                RxDispatchAction::DataRx
+            } else {
+                RxDispatchAction::Ignore
+            }
+        }
+        0 => {
+            if !connected
+                && adv_active
+                && adv_connectable
+                && (rxstat & 0x006f) == 0
+                && (rxph & 0x000f) == 0x05
+                && pdu_len == 34
+                && payload.len() >= 34
+            {
+                if let Some(params) = parse_connect_ind(&payload[..34]) {
+                    if connect_ind_matches_local_addr(&params.adv_a, local_bd_addr) {
+                        return RxDispatchAction::ConnectInd;
+                    }
+                }
+            }
+            RxDispatchAction::Ignore
+        }
+        1 => {
+            if scan_active && (rxstat & 0x006f) == 0 {
+                RxDispatchAction::ScanRx
+            } else {
+                RxDispatchAction::Ignore
+            }
+        }
+        _ => RxDispatchAction::Ignore,
+    }
 }
 
 /// Parsed fields of a 34-byte BLE `CONNECT_IND` payload (Bluetooth Core Spec Vol 6 Part B §2.3.3.1).
@@ -168,6 +344,37 @@ pub const fn offset_anchor_minus_hus(
     (hs, hus as u16)
 }
 
+/// Cap slave RX half-window width in microseconds so it never exceeds 8000 us or
+/// overlaps adjacent connection events (`half_win_us < (interval_us / 2).saturating_sub(150)`).
+pub const fn cap_conn_half_win_us(raw_half_win_us: u32, interval_hs: u16) -> u32 {
+    let interval_us = (interval_hs as u32) * 625 / 2;
+    let max_for_interval = (interval_us / 2).saturating_sub(151);
+    let limit = if max_for_interval < 8000 {
+        max_for_interval
+    } else {
+        8000
+    };
+    let capped = if raw_half_win_us > limit {
+        limit
+    } else {
+        raw_half_win_us
+    };
+    if capped < 150 {
+        150
+    } else {
+        capped
+    }
+}
+
+/// Check whether supervision timeout has elapsed with 28-bit `SLOTCLK` wrap safety.
+/// Differences `>= 0x0800_0000` indicate `now_hs` is slightly behind `last_valid_rx_hs`
+/// and must not trigger a spurious timeout.
+#[inline(always)]
+pub const fn supervision_timed_out(now_hs: u32, last_valid_rx_hs: u32, timeout_hs: u32) -> bool {
+    let diff = now_hs.wrapping_sub(last_valid_rx_hs) & SLOTCLK_MASK;
+    diff < 0x0800_0000 && diff >= timeout_hs
+}
+
 /// Encode RW-BLE `CS.rxwincntl` from half-window width `half_win_us` (so total hardware
 /// listening window from `ET` start is `2 * half_win_us` microseconds; matches
 /// `r_lld_con_evt_start_cbk`).
@@ -227,11 +434,11 @@ pub fn configure_slave_conn_cs(
     cs.set_syncword(params.aa);
     cs.set_crcinit(params.crc_init);
     cs.set_hopcntl(0x8000 | ((params.hop as u16) << 8) | ((initial_unmapped_ch as u16) & 0x3f));
-    cs.set_txrxcntl(0x0009); // +9 dBm TX power
+    cs.set_txrxcntl(crate::hw::ble_get_tx_power() as u16);
     cs.set_rxwincntl(rxwin_cntl);
     cs.set_txdescptr(txdesc_em_offset(2));
     cs.set_chmap(&params.chm);
-    cs.set_maxrxbyte(251);
+    cs.set_maxrxbyte(64);
     cs.set_conn_maxrxtime(0);
     cs.set_evtcnt(0);
 }
@@ -270,10 +477,20 @@ pub fn handle_llcp_pdu(pdu: &[u8], version_sent: &mut bool, out_rsp: &mut [u8; 2
             }
             let win_size_hs = (pdu[1] as u16) * 4;
             let win_offset_hs = u16::from_le_bytes([pdu[2], pdu[3]]).saturating_mul(4);
-            let interval_hs = u16::from_le_bytes([pdu[4], pdu[5]]).saturating_mul(4);
+            let interval = u16::from_le_bytes([pdu[4], pdu[5]]);
             let latency = u16::from_le_bytes([pdu[6], pdu[7]]);
-            let timeout_hs = (u16::from_le_bytes([pdu[8], pdu[9]]) as u32) * 32;
+            let timeout = u16::from_le_bytes([pdu[8], pdu[9]]);
             let instant = u16::from_le_bytes([pdu[10], pdu[11]]);
+
+            if !(6..=3200).contains(&interval) || !(10..=3200).contains(&timeout) {
+                return LlcpAction::None;
+            }
+            let interval_hs = interval * 4;
+            if interval_hs < 24 {
+                return LlcpAction::None;
+            }
+            let timeout_hs = (timeout as u32) * 32;
+
             LlcpAction::ScheduleConnUpdate {
                 win_size_hs,
                 win_offset_hs,
@@ -289,6 +506,10 @@ pub fn handle_llcp_pdu(pdu: &[u8], version_sent: &mut bool, out_rsp: &mut [u8; 2
                 return LlcpAction::None;
             }
             let chm = [pdu[1], pdu[2], pdu[3], pdu[4], pdu[5] & 0x1f];
+            let active_ch: u32 = chm.iter().map(|b| b.count_ones()).sum();
+            if active_ch < 2 {
+                return LlcpAction::None;
+            }
             let instant = u16::from_le_bytes([pdu[6], pdu[7]]);
             LlcpAction::ScheduleChMapUpdate { chm, instant }
         }
@@ -333,73 +554,6 @@ pub fn handle_llcp_pdu(pdu: &[u8], version_sent: &mut bool, out_rsp: &mut [u8; 2
 mod hw_conn {
     use super::*;
 
-    const TXQ_CAP: usize = 16;
-
-    #[derive(Clone, Copy)]
-    struct TxPdu {
-        llid: u8,
-        len: u8,
-        data: [u8; 27],
-    }
-
-    impl TxPdu {
-        const fn empty() -> Self {
-            Self {
-                llid: 0,
-                len: 0,
-                data: [0; 27],
-            }
-        }
-    }
-
-    struct TxQueue {
-        buf: [TxPdu; TXQ_CAP],
-        head: usize,
-        tail: usize,
-        count: usize,
-    }
-
-    impl TxQueue {
-        const fn new() -> Self {
-            Self {
-                buf: [TxPdu::empty(); TXQ_CAP],
-                head: 0,
-                tail: 0,
-                count: 0,
-            }
-        }
-        fn clear(&mut self) {
-            self.head = 0;
-            self.tail = 0;
-            self.count = 0;
-        }
-        fn push(&mut self, llid: u8, payload: &[u8]) -> bool {
-            if self.count >= TXQ_CAP || payload.len() > 27 {
-                return false;
-            }
-            let slot = &mut self.buf[self.tail];
-            slot.llid = llid;
-            slot.len = payload.len() as u8;
-            slot.data[..payload.len()].copy_from_slice(payload);
-            self.tail = (self.tail + 1) % TXQ_CAP;
-            self.count += 1;
-            true
-        }
-        fn pop(&mut self) -> Option<TxPdu> {
-            if self.count == 0 {
-                return None;
-            }
-            let item = self.buf[self.head];
-            self.head = (self.head + 1) % TXQ_CAP;
-            self.count -= 1;
-            Some(item)
-        }
-        #[allow(dead_code)]
-        fn is_empty(&self) -> bool {
-            self.count == 0
-        }
-    }
-
     struct SyncCell<T>(UnsafeCell<T>);
     unsafe impl<T> Sync for SyncCell<T> {}
 
@@ -436,6 +590,7 @@ mod hw_conn {
         tx_prod: usize,
         version_sent: bool,
         terminate_rx: bool,
+        disconnect_evts: u8,
         pending_chm: PendingChMap,
         pending_upd: PendingConnUpd,
     }
@@ -469,6 +624,7 @@ mod hw_conn {
                 tx_prod: 0,
                 version_sent: false,
                 terminate_rx: false,
+                disconnect_evts: 0,
                 pending_chm: PendingChMap {
                     active: false,
                     chm: [0; 5],
@@ -490,22 +646,71 @@ mod hw_conn {
     static S_CONN: SyncCell<ConnState> = SyncCell(UnsafeCell::new(ConnState::new()));
     static S_RX_CUR: AtomicUsize = AtomicUsize::new(0);
 
-    pub(crate) fn enqueue_tx(llid: u8, payload: &[u8]) -> bool {
+    pub(crate) fn reset_rx_ring_cursor() {
+        S_RX_CUR.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn enqueue_tx(llid: u8, payload: &[u8], prio: TxPrio) -> bool {
         if !is_connected() {
             return false;
         }
         S_TXQ_LOCK.enter();
-        let ok = unsafe { (*S_TXQ.0.get()).push(llid, payload) };
+        let ok = unsafe { (*S_TXQ.0.get()).push_with_prio(llid, payload, prio) };
         S_TXQ_LOCK.exit();
+        if !ok {
+            S_CONN_TX_DROPS.fetch_add(1, Ordering::Relaxed);
+        }
         ok
     }
 
-    pub(crate) fn disconnect() {
+    /// Request a graceful BLE disconnect from any core (Core 1 safe).
+    /// Enqueues `LL_TERMINATE_IND` (0x13 = Remote User Terminated Connection) and marks
+    /// pending disconnect so `ble_sched_task` on Core 0 transmits it and tears down cleanly.
+    pub(crate) fn request_disconnect() {
+        if !is_connected() {
+            S_DISCONNECT_PENDING.store(false, Ordering::Release);
+            return;
+        }
+        if !S_DISCONNECT_PENDING.swap(true, Ordering::AcqRel) {
+            let _ = enqueue_tx(3, &[0x02, 0x13], TxPrio::Control);
+        }
+        crate::hw::ble_notify_sched_task();
+    }
+
+    /// Tear down the active connection cleanly on Core 0 (after current ET finished or on FSM recovery).
+    pub(crate) unsafe fn teardown_connection() {
         S_CONNECTED.store(false, Ordering::Release);
+        S_DISCONNECT_PENDING.store(false, Ordering::Release);
+
+        let pools = em_pools();
+        if pools.is_allocated() {
+            // Mark TXDESC[2..3] TXDONE=1 so stale PDUs can never leak across reconnections.
+            ptr::write_volatile(
+                &mut (*pools.txdesc_mut(2)).txptr,
+                0x8000 | txdesc_em_offset(3),
+            );
+            ptr::write_volatile(
+                &mut (*pools.txdesc_mut(3)).txptr,
+                0x8000 | txdesc_em_offset(2),
+            );
+        }
+
         S_TXQ_LOCK.enter();
-        unsafe { (*S_TXQ.0.get()).clear() };
+        (*S_TXQ.0.get()).clear();
         S_TXQ_LOCK.exit();
         crate::gatt::gatt_reset_connection();
+    }
+
+    unsafe fn tx_ring_idle(pools: &crate::em::EmPools) -> bool {
+        let p2 = ptr::read_volatile(&(*pools.txdesc_mut(2)).txptr);
+        let p3 = ptr::read_volatile(&(*pools.txdesc_mut(3)).txptr);
+        if (p2 & 0x8000) == 0 || (p3 & 0x8000) == 0 {
+            return false;
+        }
+        S_TXQ_LOCK.enter();
+        let empty = (*S_TXQ.0.get()).is_empty();
+        S_TXQ_LOCK.exit();
+        empty
     }
 
     unsafe fn pump_tx(st: &mut ConnState) {
@@ -521,10 +726,12 @@ mod hw_conn {
                 // Hardware still owns this TXDESC slot
                 break;
             }
+            fence(Ordering::Acquire);
 
             S_TXQ_LOCK.enter();
             let q = &mut *S_TXQ.0.get();
             let item = q.pop();
+            let more_data = !q.is_empty();
             S_TXQ_LOCK.exit();
 
             let Some(pdu) = item else {
@@ -540,11 +747,9 @@ mod hw_conn {
                 &mut (*tx).txdataptr,
                 EM_CONN_TXBUF0_OFFSET + (slot as u16) * 0x40,
             );
-            // Set MD=1 on Slave TX PDUs (matches r_lld_con_tx_prog_new_packet_hack role=1)
-            // so the Central immediately sends a same-event Empty ACK and frees TXDESC.
             ptr::write_volatile(
                 &mut (*tx).txphadv,
-                pack_data_txph(pdu.llid, true, pdu.len),
+                pack_data_txph(pdu.llid, more_data, pdu.len),
             );
             fence(Ordering::Release);
             let next_desc = txdesc_em_offset(2 + (slot ^ 1));
@@ -564,6 +769,9 @@ mod hw_conn {
         let Some(params) = parse_connect_ind(buf) else {
             return;
         };
+        if !connect_ind_matches_local_addr(&params.adv_a, bd_addr_ref()) {
+            return;
+        }
         let pools = em_pools();
         if !pools.is_allocated() {
             return;
@@ -575,11 +783,16 @@ mod hw_conn {
         let mut evt_cnt: u16 = 0;
         // RW-BLE CS.hopcntl stores lastUnmappedChannel; hardware adds `hop` mod 37 at event start.
         let mut unmapped = 0u8;
-        let half_win_us = ((params.win_size_hs as u32) * 625 / 4 + 150).min(8000);
+        let half_win_us = cap_conn_half_win_us(
+            (params.win_size_hs as u32) * 625 / 4 + 150,
+            params.interval_hs,
+        );
         let (mut et_hs, mut et_hus) =
             offset_anchor_minus_hus(anchor_hs, first_hus, half_win_us * 2);
 
-        let (now_hs, now_hus) = ble_read_time();
+        let Some((now_hs, now_hus)) = ble_try_read_time() else {
+            return;
+        };
         while !time_is_at_least_future(now_hs, now_hus, et_hs, et_hus, 450) && evt_cnt < 6 {
             evt_cnt = evt_cnt.wrapping_add(1);
             anchor_hs = anchor_hs.wrapping_add(params.interval_hs as u32) & SLOTCLK_MASK;
@@ -641,13 +854,15 @@ mod hw_conn {
         st.tx_prod = 0;
         st.version_sent = false;
         st.terminate_rx = false;
+        st.disconnect_evts = 0;
         st.pending_chm.active = false;
         st.pending_upd.active = false;
 
+        S_DISCONNECT_PENDING.store(false, Ordering::Release);
         S_CONN_COUNT.fetch_add(1, Ordering::Relaxed);
         S_CONNECTED.store(true, Ordering::Release);
 
-        ble_schedule_et(et_idx, 2, et_hs, et_hus, dur_hs, 20);
+        ble_schedule_et(et_idx, 2, et_hs, et_hus, dur_hs, BLE_PTI_CONN);
         S_CONN_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -697,7 +912,7 @@ mod hw_conn {
             match handle_llcp_pdu(&payload[..len], &mut st.version_sent, &mut rsp) {
                 LlcpAction::None => {}
                 LlcpAction::Reply(n) => {
-                    enqueue_tx(3, &rsp[..n]);
+                    let _ = enqueue_tx(3, &rsp[..n], TxPrio::Control);
                 }
                 LlcpAction::Terminate => {
                     st.terminate_rx = true;
@@ -733,11 +948,11 @@ mod hw_conn {
             let mut ntf = [0u8; 27];
             let (rsp_len, ntf_len) =
                 crate::gatt::gatt_handle_acl_rx(llid, &payload[..len], &mut rsp, &mut ntf);
-            if rsp_len > 0 {
-                enqueue_tx(2, &rsp[..rsp_len]);
+            if rsp_len > 0 && enqueue_tx(2, &rsp[..rsp_len], TxPrio::Control) {
+                crate::gatt::S_GATT_TX.fetch_add(1, Ordering::Relaxed);
             }
-            if ntf_len > 0 {
-                enqueue_tx(2, &ntf[..ntf_len]);
+            if ntf_len > 0 && enqueue_tx(2, &ntf[..ntf_len], TxPrio::Notification) {
+                crate::gatt::S_GATT_TX.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -755,21 +970,32 @@ mod hw_conn {
         let st = &mut *S_CONN.0.get();
         pump_tx(st);
 
-        if st.terminate_rx {
-            disconnect();
-            return;
-        }
-
-        let (now_hs, now_hus) = ble_read_time();
-        if (now_hs.wrapping_sub(st.last_valid_rx_hs) & SLOTCLK_MASK) >= st.params.timeout_hs {
-            disconnect();
-            return;
-        }
-
         // Check exact ET status for our scheduled CS[2] event (status >= 3 means completed/skipped)
         let extab0 = ptr::read_volatile(&(*pools.et_mut(st.sched_et_idx)).extab0);
         let status = (extab0 >> 3) & 0x07;
         if status < 3 {
+            return;
+        }
+
+        if st.terminate_rx {
+            teardown_connection();
+            return;
+        }
+
+        if S_DISCONNECT_PENDING.load(Ordering::Acquire) {
+            st.disconnect_evts = st.disconnect_evts.saturating_add(1);
+            // Tear down once LL_TERMINATE_IND has drained from TXDESC[2..3] or after 3 events.
+            if (st.disconnect_evts >= 2 && tx_ring_idle(pools)) || st.disconnect_evts >= 3 {
+                teardown_connection();
+                return;
+            }
+        }
+
+        let Some((now_hs, now_hus)) = ble_try_read_time() else {
+            return;
+        };
+        if supervision_timed_out(now_hs, st.last_valid_rx_hs, st.params.timeout_hs) {
+            teardown_connection();
             return;
         }
 
@@ -780,7 +1006,7 @@ mod hw_conn {
         let mut half_win_us: u32;
         let mut et_hs: u32;
         let mut et_hus: u16;
-        let intv = (st.params.interval_hs as u32).max(4);
+        let intv = (st.params.interval_hs as u32).max(24);
 
         loop {
             evt_inc = evt_inc.wrapping_add(1);
@@ -793,11 +1019,12 @@ mod hw_conn {
                 .saturating_mul(intv)
                 .saturating_mul(313)
                 / 1000;
-            half_win_us = if !st.synced {
-                ((st.params.win_size_hs as u32) * 625 / 4 + 150 + drift_us).min(8000)
+            let raw_half_win = if !st.synced {
+                (st.params.win_size_hs as u32) * 625 / 4 + 150 + drift_us
             } else {
-                (200u32 + drift_us).min(8000)
+                200u32 + drift_us
             };
+            half_win_us = cap_conn_half_win_us(raw_half_win, st.params.interval_hs);
             let (eh, ehu) = offset_anchor_minus_hus(next_hs, st.anchor_hus, half_win_us * 2);
             et_hs = eh;
             et_hus = ehu;
@@ -805,7 +1032,7 @@ mod hw_conn {
                 break;
             }
             if evt_inc >= 64 {
-                disconnect();
+                teardown_connection();
                 return;
             }
         }
@@ -815,6 +1042,10 @@ mod hw_conn {
         st.unmapped_ch = csa1_next_unmapped(st.unmapped_ch, st.params.hop, evt_inc);
 
         let cs = &mut *pools.cs_mut(2);
+
+        if S_TX_POWER_DIRTY.swap(false, Ordering::AcqRel) {
+            cs.set_txrxcntl(ble_get_tx_power() as u16);
+        }
 
         if st.pending_chm.active {
             let diff = st.conn_evt_cnt.wrapping_sub(st.pending_chm.instant);
@@ -832,7 +1063,7 @@ mod hw_conn {
                     .wrapping_sub((diff as u32).wrapping_mul(intv))
                     & SLOTCLK_MASK;
                 st.params.win_size_hs = st.pending_upd.win_size_hs;
-                st.params.interval_hs = st.pending_upd.interval_hs.max(4);
+                st.params.interval_hs = st.pending_upd.interval_hs.max(24);
                 st.params.latency = st.pending_upd.latency;
                 st.params.timeout_hs = st.pending_upd.timeout_hs.max(320);
                 let new_intv = st.params.interval_hs as u32;
@@ -846,7 +1077,10 @@ mod hw_conn {
                 st.synced = false;
                 st.pending_upd.active = false;
 
-                half_win_us = ((st.params.win_size_hs as u32) * 625 / 4 + 150).min(8000);
+                half_win_us = cap_conn_half_win_us(
+                    (st.params.win_size_hs as u32) * 625 / 4 + 150,
+                    st.params.interval_hs,
+                );
                 let (eh, ehu) = offset_anchor_minus_hus(next_hs, st.anchor_hus, half_win_us * 2);
                 et_hs = eh;
                 et_hus = ehu;
@@ -880,12 +1114,13 @@ mod hw_conn {
         let next_et = crate::adv::next_et_idx();
         st.sched_et_idx = next_et;
         let dur_hs = ((half_win_us * 2) / 312 + 8).max(16) as u16;
-        ble_schedule_et(next_et, 2, et_hs, et_hus, dur_hs, 20);
+        ble_schedule_et(next_et, 2, et_hs, et_hus, dur_hs, BLE_PTI_CONN);
         S_CONN_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Unified `RXDESC[0..10]` ring drain shared by ADV (`CS[0]`), Scan (`CS[1]`),
-    /// and Connection (`CS[2]`). Recycles each descriptor before dispatching.
+    /// and Connection (`CS[2]`). Strictly dispatches by hardware `rxlinklbl & 0x1f`
+    /// with Acquire/Release DMA fences and recycles each descriptor before callbacks.
     pub(crate) unsafe fn ble_drain_rx() {
         let pools = em_pools();
         if !pools.is_allocated() {
@@ -899,6 +1134,7 @@ mod hw_conn {
             if (rxptr & 0x8000) == 0 {
                 break;
             }
+            fence(Ordering::Acquire);
 
             let rxstat = ptr::read_volatile(&(*rx).rxstat);
             let rxph = ptr::read_volatile(&(*rx).rxphadv);
@@ -906,6 +1142,7 @@ mod hw_conn {
             let rxclknsync0 = ptr::read_volatile(&(*rx).rxclknsync0);
             let rxclknsync1 = ptr::read_volatile(&(*rx).rxclknsync1);
             let rxfcntsync = ptr::read_volatile(&(*rx).rxfcntsync);
+            let linklbl = (ptr::read_volatile(&(*rx).rxlinklbl) & 0x1f) as u8;
 
             let pdu_len = ((rxph >> 8) & 0x00ff) as usize;
             let mut raw = [0u8; 64];
@@ -917,33 +1154,52 @@ mod hw_conn {
 
             // Hand RXDESC[cur] back to hardware immediately before running callbacks
             let next_idx = (cur + 1) % EM_RXDESC_COUNT;
+            fence(Ordering::Release);
             ptr::write_volatile(&mut (*rx).rxstat, 0);
             ptr::write_volatile(&mut (*rx).rxptr, rxdesc_em_offset(next_idx));
             cur = next_idx;
             S_RX_CUR.store(cur, Ordering::Relaxed);
 
-            if is_connected() {
-                on_data_rx(
-                    rxstat,
-                    rxph,
-                    rxclknsync0,
-                    rxclknsync1,
-                    rxfcntsync,
-                    &raw[..copy_len],
-                );
-            } else if (rxstat & 0x001f) == 0 && (rxph & 0x000f) == 0x05 && pdu_len == 34 {
-                on_connect_ind(&raw[..34], rxclknsync0, rxclknsync1, rxfcntsync);
-            } else if (rxstat & 0x001f) == 0 && crate::scan::S_SCAN_ACTIVE.load(Ordering::Acquire) {
-                crate::scan::ingest_scan_rx(rxph, rxchass, &raw[..copy_len]);
+            let action = classify_rx_packet(
+                linklbl,
+                rxstat,
+                rxph,
+                pdu_len,
+                &raw[..copy_len],
+                is_connected(),
+                S_ADV_ACTIVE.load(Ordering::Acquire),
+                crate::adv::S_ADV_CONNECTABLE.load(Ordering::Acquire),
+                crate::scan::S_SCAN_ACTIVE.load(Ordering::Acquire),
+                bd_addr_ref(),
+            );
+
+            match action {
+                RxDispatchAction::DataRx => {
+                    on_data_rx(
+                        rxstat,
+                        rxph,
+                        rxclknsync0,
+                        rxclknsync1,
+                        rxfcntsync,
+                        &raw[..copy_len],
+                    );
+                }
+                RxDispatchAction::ConnectInd => {
+                    on_connect_ind(&raw[..34], rxclknsync0, rxclknsync1, rxfcntsync);
+                }
+                RxDispatchAction::ScanRx => {
+                    crate::scan::ingest_scan_rx(rxph, rxchass, &raw[..copy_len]);
+                }
+                RxDispatchAction::Ignore => {}
             }
         }
     }
 }
 
-pub(crate) fn conn_enqueue_acl(l2cap_frame: &[u8]) -> bool {
+pub(crate) fn conn_enqueue_notify(l2cap_frame: &[u8]) -> bool {
     #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
     {
-        hw_conn::enqueue_tx(2, l2cap_frame)
+        hw_conn::enqueue_tx(2, l2cap_frame, TxPrio::Notification)
     }
     #[cfg(not(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3)))]
     {
@@ -952,15 +1208,25 @@ pub(crate) fn conn_enqueue_acl(l2cap_frame: &[u8]) -> bool {
     }
 }
 
-pub(crate) fn conn_disconnect() {
+pub(crate) fn conn_request_disconnect() {
     #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
     {
-        hw_conn::disconnect();
+        hw_conn::request_disconnect();
     }
     #[cfg(not(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3)))]
     {
         S_CONNECTED.store(false, Ordering::Release);
     }
+}
+
+#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
+pub(crate) unsafe fn conn_force_teardown_on_error() {
+    hw_conn::teardown_connection();
+}
+
+#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
+pub(crate) fn reset_rx_ring_cursor() {
+    hw_conn::reset_rx_ring_cursor();
 }
 
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]

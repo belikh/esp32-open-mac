@@ -13,6 +13,7 @@
 #![cfg_attr(all(not(test), any(target_arch = "xtensa", target_os = "none")), no_std)]
 
 pub mod error;
+pub mod modem;
 pub mod phy;
 pub mod sim;
 pub mod sim_adapter;

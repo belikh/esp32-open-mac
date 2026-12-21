@@ -9,9 +9,10 @@ use core::marker::PhantomData;
 
 use crate::ampdu::{
     decode_ba_param_set, decode_delba_param_set, decode_ssc, encode_ba_param_set, encode_ssc,
-    AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector, MAX_AMPDU_FRAME_LEN,
+    send_compressed_bar, AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector,
+    MAX_AMPDU_FRAME_LEN,
 };
-use crate::crypto::ccmp_encrypt_frame;
+use crate::crypto::{ccmp_encrypt_frame, next_ccmp_pn};
 use crate::ffi;
 use crate::frame::{
     BlockAckAction, BufWriter, ControlFrame, MacHeader, ACTION_CAT_BLOCK_ACK,
@@ -303,6 +304,9 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         plain_frame: &[u8],
         io: &mut IO,
     ) -> bool {
+        if plain_frame.len() < 24 {
+            return false;
+        }
         let rate_dec = mgmt_rate();
         let use_ccmp = self.cfg.sae_enabled
             && self
@@ -314,8 +318,9 @@ impl<IO: MacBackendIo> MeshNode<IO> {
             let Some(peer) = self.peering.find_peer_mut(&peer_mac) else {
                 return false;
             };
-            peer.mgmt_tx_pn = peer.mgmt_tx_pn.saturating_add(1);
-            let pn = peer.mgmt_tx_pn;
+            let Some(pn) = next_ccmp_pn(&mut peer.mgmt_tx_pn) else {
+                return false;
+            };
             let mut enc = [0u8; 128];
             let Ok(enc_len) = ccmp_encrypt_frame(
                 &peer.mtk,
@@ -913,9 +918,14 @@ impl<IO: MacBackendIo> MeshNode<IO> {
     }
 
     pub fn tick(&mut self, now_us: i64, io: &mut IO) {
-        let _ = self
-            .ampdu_tx
-            .flush_expired(now_us, DEFAULT_AMPDU_FLUSH_AGE_US, io);
+        if !self.peering.is_data_tx_muted() {
+            let _ = self
+                .ampdu_tx
+                .flush_expired(now_us, DEFAULT_AMPDU_FLUSH_AGE_US, io);
+            while let Some((peer, tid)) = self.ampdu_tx.pop_pending_bar() {
+                let _ = send_compressed_bar(&self.ba, peer, self.own_mac, tid, io);
+            }
+        }
 
         let mut expired_rx = [(ZERO_MAC, 0u8); 16];
         let mut expired_rx_cnt = 0usize;

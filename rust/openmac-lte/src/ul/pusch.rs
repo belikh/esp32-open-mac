@@ -13,15 +13,19 @@
 use crate::phy::crs::GoldSeq;
 use crate::phy::fft::{CyclicPrefix, N_SC_RB};
 use crate::phy::math::{log10_f32, max_f32, Complex32};
-use crate::phy::pdcch_pdsch::{demap_16qam_soft, demap_qpsk_soft, Modulation};
+use crate::phy::pdcch_pdsch::{
+    demap_16qam_soft, demap_64qam_soft, demap_qpsk_soft, Modulation,
+};
+#[cfg(any(test, feature = "tx-lab"))]
+use crate::phy::pdcch_pdsch::map_64qam_symbol;
 use crate::phy::turbo::{
-    crc24b_bits, rate_dematch_turbo, select_code_block_size, turbo_decode, TurboConfig,
-    TurboScratch, TURBO_MAX_K,
+    crc24b_bits, prev_code_block_size, rate_dematch_turbo, select_code_block_size, turbo_decode,
+    TurboConfig, TurboScratch, TURBO_MAX_K,
 };
 #[cfg(any(test, feature = "tx-lab"))]
 use crate::phy::turbo::{crc24a_bits, rate_match_turbo, turbo_encode};
 use crate::ul::scfdma::{
-    is_supported_ul_n_rb, scfdma_demod_symbol, transform_deprecode, ul_dmrs_sequence,
+    is_supported_ul_n_rb, scfdma_demod_symbol, transform_deprecode, ul_dmrs_sequence_with_cp,
 };
 #[cfg(any(test, feature = "tx-lab"))]
 use crate::ul::scfdma::{scfdma_mod_symbol, transform_precode};
@@ -102,14 +106,18 @@ pub struct PuschConfig {
 }
 
 impl PuschConfig {
-    /// Validates basic allocation and buffer geometry.
+    /// Validates basic allocation, FFT geometry, RV index, and buffer capacity.
     pub fn validate(&self) -> LteResult<()> {
         if self.subframe_idx > 9
             || self.prb_len == 0
             || !is_supported_ul_n_rb(self.prb_len)
             || self.prb_start + self.prb_len > self.n_rb_ul
+            || self.n_fft < 2
+            || !self.n_fft.is_power_of_two()
             || self.n_rb_ul * N_SC_RB > self.n_fft
+            || self.rv_idx > 3
             || self.tb_bit_len == 0
+            || self.tb_bit_len > self.coded_bit_len()
         {
             return Err(LteError::InvalidArg);
         }
@@ -123,6 +131,16 @@ impl PuschConfig {
             * (self.prb_len * N_SC_RB)
             * self.modulation.bits_per_symbol()
     }
+}
+
+/// Maps `(row, col)` of the 3GPP TS 36.212 §5.2.2.8 `(R_mux = M_sc, C_mux = N_symb^PUSCH)`
+/// channel interleaver matrix to its pre-interleaving modulation symbol index `g_k`.
+///
+/// Symbols are written row-by-row (`r = 0..M_sc`, `c = 0..C_mux`) and read out column-by-column
+/// (`c = 0..C_mux`, `r = 0..M_sc`) across SC-FDMA data symbols.
+#[inline]
+pub const fn pusch_interleave_sym_idx(row: usize, col: usize, c_mux: usize) -> usize {
+    row * c_mux + col
 }
 
 /// Verified metadata emitted alongside a decoded PUSCH transport block.
@@ -214,19 +232,39 @@ fn unpack_bytes_msb(bytes: &[u8], bit_len: usize, out: &mut [u8]) -> LteResult<(
     Ok(())
 }
 
-/// Computes `(k_cb, num_filler, data_bits_in_cb)` for code block `cb_idx` in `0..num_cb`.
-fn code_block_geometry(b_total: usize, num_cb: usize, cb_idx: usize) -> LteResult<(usize, usize, usize)> {
+/// Computes `(k_cb, num_filler, data_bits_in_cb)` for code block `cb_idx` in `0..num_cb`
+/// per 3GPP TS 36.212 §5.1.2 (`C-`, `C+`, `K-`, `K+`, `F`).
+///
+/// Filler bits `F` are prepended strictly to code block `0`, followed by `C-` blocks of size `K-`
+/// and `C+` blocks of size `K+`.
+pub(crate) fn code_block_geometry(
+    b_total: usize,
+    num_cb: usize,
+    cb_idx: usize,
+) -> LteResult<(usize, usize, usize)> {
+    if num_cb == 0 || cb_idx >= num_cb {
+        return Err(LteError::InvalidArg);
+    }
     if num_cb == 1 {
-        let (k, fill) = select_code_block_size(b_total).ok_or(LteError::Unsupported)?;
-        return Ok((k, fill, b_total));
+        let (k_plus, fill) = select_code_block_size(b_total).ok_or(LteError::Unsupported)?;
+        return Ok((k_plus, fill, b_total));
     }
     let b_prime = b_total + num_cb * 24;
-    let base_payload = b_prime.div_ceil(num_cb) - 24;
-    let start_check = cb_idx * base_payload;
-    let rem = b_total.saturating_sub(start_check);
-    let data_len = rem.min(base_payload);
-    let (k, fill) = select_code_block_size(data_len + 24).ok_or(LteError::Unsupported)?;
-    Ok((k, fill, data_len))
+    let min_k = b_prime.div_ceil(num_cb);
+    let (k_plus, _) = select_code_block_size(min_k).ok_or(LteError::Unsupported)?;
+    let k_minus = prev_code_block_size(k_plus).ok_or(LteError::Unsupported)?;
+    let delta_k = k_plus - k_minus;
+    let c_minus = (num_cb * k_plus - b_prime) / delta_k;
+    let c_plus = num_cb - c_minus;
+    let total_filler = c_plus * k_plus + c_minus * k_minus - b_prime;
+
+    let k_r = if cb_idx < c_minus { k_minus } else { k_plus };
+    let fill_r = if cb_idx == 0 { total_filler } else { 0 };
+    if k_r < fill_r + 24 {
+        return Err(LteError::InvalidArg);
+    }
+    let data_len = k_r - fill_r - 24;
+    Ok((k_r, fill_r, data_len))
 }
 
 /// Synthesises a complete `1.0 ms` baseband PUSCH subframe (`SC-FDMA` + `DM-RS` + `7.5 kHz` shift).
@@ -314,17 +352,15 @@ pub fn pusch_tx_subframe(
         e_off += e_cb;
     }
 
-    // 3. Bit-level Gold scrambling (TS 36.211 §5.3.1).
+    // 3 & 4. TS 36.212 §5.2.2.8 (R_mux = M_sc, C_mux = N_symb^PUSCH) channel interleaving,
+    // Gold scrambling (TS 36.211 §5.3.1), QPSK/16QAM mapping, DFT transform precoding,
+    // and SC-FDMA modulation (+ UL DM-RS).
     let mut gold = GoldSeq::new(pusch_c_init(cfg.n_rnti, 0, cfg.subframe_idx * 2, cfg.n_id_cell));
-    for b in scratch.coded_bits[..coded_len].iter_mut() {
-        *b ^= gold.next_bit();
-    }
-
-    // 4. QPSK/16QAM mapping -> DFT transform precoding -> SC-FDMA modulation (+ DM-RS).
+    let c_mux = pusch_data_symbols_per_subframe(cfg.cp);
     let dmrs_syms = pusch_dmrs_symbols(cfg.cp);
     let n_sym_slot = cfg.cp.symbols_per_slot();
     let k_start = cfg.prb_start * N_SC_RB;
-    let mut bit_idx = 0usize;
+    let mut data_col = 0usize;
     let mut sample_off = 0usize;
 
     for sym in 0..n_sym_sf {
@@ -338,7 +374,7 @@ pub fn pusch_tx_subframe(
 
         if sym == dmrs_syms[0] || sym == dmrs_syms[1] {
             let slot_idx = cfg.subframe_idx * 2 + slot_rel as u8;
-            ul_dmrs_sequence(
+            ul_dmrs_sequence_with_cp(
                 cfg.prb_len,
                 cfg.n_id_cell,
                 slot_idx,
@@ -347,31 +383,43 @@ pub fn pusch_tx_subframe(
                 cfg.delta_ss,
                 cfg.group_hopping,
                 cfg.seq_hopping,
+                cfg.cp,
                 &mut scratch.full_sc[k_start..k_start + m_sc],
             )?;
         } else {
             match cfg.modulation {
                 Modulation::Qpsk => {
-                    for dst in scratch.sym_a[..m_sc].iter_mut() {
-                        *dst = map_qpsk_symbol(
-                            scratch.coded_bits[bit_idx],
-                            scratch.coded_bits[bit_idx + 1],
-                        );
-                        bit_idx += 2;
+                    for (r, dst) in scratch.sym_a[..m_sc].iter_mut().enumerate() {
+                        let g_bit = pusch_interleave_sym_idx(r, data_col, c_mux) * 2;
+                        let b0 = scratch.coded_bits[g_bit] ^ gold.next_bit();
+                        let b1 = scratch.coded_bits[g_bit + 1] ^ gold.next_bit();
+                        *dst = map_qpsk_symbol(b0, b1);
                     }
                 }
                 Modulation::Qam16 => {
-                    for dst in scratch.sym_a[..m_sc].iter_mut() {
-                        *dst = map_16qam_symbol(
-                            scratch.coded_bits[bit_idx],
-                            scratch.coded_bits[bit_idx + 1],
-                            scratch.coded_bits[bit_idx + 2],
-                            scratch.coded_bits[bit_idx + 3],
-                        );
-                        bit_idx += 4;
+                    for (r, dst) in scratch.sym_a[..m_sc].iter_mut().enumerate() {
+                        let g_bit = pusch_interleave_sym_idx(r, data_col, c_mux) * 4;
+                        let b0 = scratch.coded_bits[g_bit] ^ gold.next_bit();
+                        let b1 = scratch.coded_bits[g_bit + 1] ^ gold.next_bit();
+                        let b2 = scratch.coded_bits[g_bit + 2] ^ gold.next_bit();
+                        let b3 = scratch.coded_bits[g_bit + 3] ^ gold.next_bit();
+                        *dst = map_16qam_symbol(b0, b1, b2, b3);
+                    }
+                }
+                Modulation::Qam64 => {
+                    for (r, dst) in scratch.sym_a[..m_sc].iter_mut().enumerate() {
+                        let g_bit = pusch_interleave_sym_idx(r, data_col, c_mux) * 6;
+                        let b0 = scratch.coded_bits[g_bit] ^ gold.next_bit();
+                        let b1 = scratch.coded_bits[g_bit + 1] ^ gold.next_bit();
+                        let b2 = scratch.coded_bits[g_bit + 2] ^ gold.next_bit();
+                        let b3 = scratch.coded_bits[g_bit + 3] ^ gold.next_bit();
+                        let b4 = scratch.coded_bits[g_bit + 4] ^ gold.next_bit();
+                        let b5 = scratch.coded_bits[g_bit + 5] ^ gold.next_bit();
+                        *dst = map_64qam_symbol(b0, b1, b2, b3, b4, b5);
                     }
                 }
             }
+            data_col += 1;
             transform_precode(
                 &scratch.sym_a[..m_sc],
                 &mut scratch.sym_b[..m_sc],
@@ -476,7 +524,7 @@ pub fn pusch_rx_llrs(
         &mut scratch.fft_work[..cfg.n_fft],
         &mut scratch.full_sc[..n_sc_full],
     )?;
-    ul_dmrs_sequence(
+    ul_dmrs_sequence_with_cp(
         cfg.prb_len,
         cfg.n_id_cell,
         cfg.subframe_idx * 2,
@@ -485,6 +533,7 @@ pub fn pusch_rx_llrs(
         cfg.delta_ss,
         cfg.group_hopping,
         cfg.seq_hopping,
+        cfg.cp,
         &mut scratch.sym_a[..m_sc],
     )?;
     let n0 = estimate_dmrs_channel(
@@ -500,7 +549,7 @@ pub fn pusch_rx_llrs(
         &mut scratch.fft_work[..cfg.n_fft],
         &mut scratch.full_sc[..n_sc_full],
     )?;
-    ul_dmrs_sequence(
+    ul_dmrs_sequence_with_cp(
         cfg.prb_len,
         cfg.n_id_cell,
         cfg.subframe_idx * 2 + 1,
@@ -509,6 +558,7 @@ pub fn pusch_rx_llrs(
         cfg.delta_ss,
         cfg.group_hopping,
         cfg.seq_hopping,
+        cfg.cp,
         &mut scratch.sym_a[..m_sc],
     )?;
     let n1 = estimate_dmrs_channel(
@@ -525,11 +575,12 @@ pub fn pusch_rx_llrs(
     let avg_sig = max_f32(sig_sum / (m_sc as f32) - noise_var, 1.0e-9);
     let snr_db = 10.0 * log10_f32(max_f32(avg_sig / noise_var, 1.0e-6));
 
-    // Pass 2: equalise, IDFT-deprecode, demap soft LLRs, and descramble.
+    // Pass 2: equalise, IDFT-deprecode, demap soft LLRs, descramble, and channel deinterleave.
     let mut gold = GoldSeq::new(pusch_c_init(cfg.n_rnti, 0, cfg.subframe_idx * 2, cfg.n_id_cell));
+    let c_mux = pusch_data_symbols_per_subframe(cfg.cp);
     let span = (dmrs_syms[1] - dmrs_syms[0]) as f32;
     let mut sample_off = 0usize;
-    let mut llr_idx = 0usize;
+    let mut data_col = 0usize;
 
     for sym in 0..n_sym_sf {
         let cp_len = cfg.cp.cp_len(cfg.n_fft, sym % n_sym_slot);
@@ -582,23 +633,33 @@ pub fn pusch_rx_llrs(
 
         match cfg.modulation {
             Modulation::Qpsk => {
-                for &y in &scratch.sym_b[..m_sc] {
+                for (r, &y) in scratch.sym_b[..m_sc].iter().enumerate() {
                     let l = demap_qpsk_soft(y, eff_h, eff_noise);
-                    scratch.llrs[llr_idx] = if gold.next_bit() == 0 { l[0] } else { -l[0] };
-                    scratch.llrs[llr_idx + 1] = if gold.next_bit() == 0 { l[1] } else { -l[1] };
-                    llr_idx += 2;
+                    let g_bit = pusch_interleave_sym_idx(r, data_col, c_mux) * 2;
+                    scratch.llrs[g_bit] = if gold.next_bit() == 0 { l[0] } else { -l[0] };
+                    scratch.llrs[g_bit + 1] = if gold.next_bit() == 0 { l[1] } else { -l[1] };
                 }
             }
             Modulation::Qam16 => {
-                for &y in &scratch.sym_b[..m_sc] {
+                for (r, &y) in scratch.sym_b[..m_sc].iter().enumerate() {
                     let l = demap_16qam_soft(y, eff_h, eff_noise);
-                    for &lv in &l {
-                        scratch.llrs[llr_idx] = if gold.next_bit() == 0 { lv } else { -lv };
-                        llr_idx += 1;
+                    let g_bit = pusch_interleave_sym_idx(r, data_col, c_mux) * 4;
+                    for (b_i, &lv) in l.iter().enumerate() {
+                        scratch.llrs[g_bit + b_i] = if gold.next_bit() == 0 { lv } else { -lv };
+                    }
+                }
+            }
+            Modulation::Qam64 => {
+                for (r, &y) in scratch.sym_b[..m_sc].iter().enumerate() {
+                    let l = demap_64qam_soft(y, eff_h, eff_noise);
+                    let g_bit = pusch_interleave_sym_idx(r, data_col, c_mux) * 6;
+                    for (b_i, &lv) in l.iter().enumerate() {
+                        scratch.llrs[g_bit + b_i] = if gold.next_bit() == 0 { lv } else { -lv };
                     }
                 }
             }
         }
+        data_col += 1;
     }
 
     Ok((coded_len, snr_db, noise_var))

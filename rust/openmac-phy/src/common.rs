@@ -5,7 +5,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]
 use openmac_idf_sys::raw as idf;
@@ -38,6 +38,10 @@ static S_PHY_MODEM_FLAG: AtomicU16 = AtomicU16::new(0);
 
 #[cfg_attr(target_arch = "xtensa", link_section = ".dram1.openmac")]
 static S_PHY_ANT_NEED_UPDATE_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Reference-counted pause gate for background RFPLL/TX-power tracking.
+#[cfg_attr(target_arch = "xtensa", link_section = ".dram1.openmac")]
+static S_PLL_TRACK_PAUSE_CNT: AtomicU32 = AtomicU32::new(0);
 
 static S_PLL_TS_LOCK: Spinlock = Spinlock::new();
 static S_WIFI_PREV_TS: SyncCell<i64> = SyncCell::new(0);
@@ -90,8 +94,38 @@ pub extern "C" fn phy_ant_clr_update_flag() {
     S_PHY_ANT_NEED_UPDATE_FLAG.store(false, Ordering::Relaxed);
 }
 
+/// Pause or resume background RFPLL/TX-power tracking (`phy_param_track_tot`).
+///
+/// Reference-counted so nested exclusive SDR RX/TX sessions safely keep
+/// background tracking suspended until the outermost session exits.
+#[no_mangle]
+pub extern "C" fn phy_track_pll_pause(pause: bool) {
+    if pause {
+        S_PLL_TRACK_PAUSE_CNT.fetch_add(1, Ordering::AcqRel);
+    } else {
+        loop {
+            let cur = S_PLL_TRACK_PAUSE_CNT.load(Ordering::Acquire);
+            if cur == 0 {
+                break;
+            }
+            if S_PLL_TRACK_PAUSE_CNT
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+}
+
+/// Return `true` while background RFPLL/TX-power tracking is paused.
+#[no_mangle]
+pub extern "C" fn phy_track_pll_is_paused() -> bool {
+    S_PLL_TRACK_PAUSE_CNT.load(Ordering::Acquire) != 0
+}
+
 unsafe fn phy_track_pll_internal() {
-    if sdkconfig::CONFIG_ESP_PHY_DISABLE_PLL_TRACK {
+    if sdkconfig::CONFIG_ESP_PHY_DISABLE_PLL_TRACK || phy_track_pll_is_paused() {
         return;
     }
     let mut wifi_track = false;
@@ -119,7 +153,7 @@ unsafe fn phy_track_pll_internal() {
 
 #[no_mangle]
 pub unsafe extern "C" fn phy_track_pll() {
-    if sdkconfig::CONFIG_ESP_PHY_DISABLE_PLL_TRACK {
+    if sdkconfig::CONFIG_ESP_PHY_DISABLE_PLL_TRACK || phy_track_pll_is_paused() {
         return;
     }
     let now = openmac_idf_sys::rtos::time_us();
@@ -144,10 +178,9 @@ pub unsafe extern "C" fn phy_track_pll() {
 
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]
 unsafe extern "C" fn phy_track_pll_timer_callback(_arg: *mut c_void) {
-    let mut lock = crate::init::phy_get_lock();
-    idf::_lock_acquire(&mut lock);
+    crate::init::phy_lock_acquire();
     phy_track_pll_internal();
-    idf::_lock_release(&mut lock);
+    crate::init::phy_lock_release();
 }
 
 #[no_mangle]

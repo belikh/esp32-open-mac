@@ -81,9 +81,10 @@ pub mod platform {
                 interface: bindings::rs_mac_interface_type_t,
                 frame: *mut u8,
                 len: usize,
-            );
+            ) -> bool;
             fn rs_get_smart_frame(size_hint: usize) -> *mut bindings::rs_smart_frame_t;
-            fn rs_tx_smart_frame(frame: *mut bindings::rs_smart_frame_t);
+            fn rs_transmit_80211_frame(frame: *mut bindings::rs_smart_frame_t) -> bool;
+            fn rs_recycle_tx_smart_frame(frame: *mut bindings::rs_smart_frame_t);
 
             fn rs_mac_get_scan_ap_num() -> u16;
             fn rs_mac_get_scan_records(out_records: *mut rs_wifi_scan_record_t, max_count: u16) -> u16;
@@ -176,16 +177,20 @@ pub mod platform {
             interface: bindings::rs_mac_interface_type_t,
             frame: *mut u8,
             len: usize,
-        ) {
-            c_transmit_data_frame(interface, frame, len);
+        ) -> bool {
+            c_transmit_data_frame(interface, frame, len)
         }
 
         pub unsafe fn get_smart_frame(size_hint: usize) -> *mut bindings::rs_smart_frame_t {
             rs_get_smart_frame(size_hint)
         }
 
-        pub unsafe fn tx_smart_frame(frame: *mut bindings::rs_smart_frame_t) {
-            rs_tx_smart_frame(frame);
+        pub unsafe fn transmit_80211_frame(frame: *mut bindings::rs_smart_frame_t) -> bool {
+            rs_transmit_80211_frame(frame)
+        }
+
+        pub unsafe fn recycle_tx_smart_frame(frame: *mut bindings::rs_smart_frame_t) {
+            rs_recycle_tx_smart_frame(frame);
         }
 
         pub unsafe fn mac_get_scan_ap_num() -> u16 {
@@ -272,6 +277,15 @@ pub mod platform {
             pub ap_sta_rssis: [i8; 2],
             pub recycled_rx: u32,
             pub tx_data_calls: u32,
+            pub tx_data_ok: bool,
+            pub smart_frame_available: bool,
+            pub smart_frame_payload_size: usize,
+            pub tx_80211_ok: bool,
+            pub tx_80211_calls: u32,
+            pub recycled_smart_frames: u32,
+            pub last_tx_80211_len: usize,
+            pub last_tx_80211_flags: u8,
+            pub last_tx_80211_buf: [u8; 64],
             pub sem_count: u32,
             pub timer_us: i64,
         }
@@ -300,6 +314,15 @@ pub mod platform {
                     ap_sta_rssis: [0; 2],
                     recycled_rx: 0,
                     tx_data_calls: 0,
+                    tx_data_ok: true,
+                    smart_frame_available: true,
+                    smart_frame_payload_size: 1600,
+                    tx_80211_ok: true,
+                    tx_80211_calls: 0,
+                    recycled_smart_frames: 0,
+                    last_tx_80211_len: 0,
+                    last_tx_80211_flags: 0,
+                    last_tx_80211_buf: [0; 64],
                     sem_count: 0,
                     timer_us: 424242,
                 }
@@ -468,19 +491,49 @@ pub mod platform {
             _interface: bindings::rs_mac_interface_type_t,
             _frame: *mut u8,
             _len: usize,
-        ) {
-            with_mock(|m| m.tx_data_calls += 1);
+        ) -> bool {
+            with_mock(|m| {
+                m.tx_data_calls += 1;
+                m.tx_data_ok
+            })
         }
 
         pub unsafe fn get_smart_frame(_size_hint: usize) -> *mut bindings::rs_smart_frame_t {
+            let (avail, cap) = with_mock(|m| (m.smart_frame_available, m.smart_frame_payload_size));
+            if !avail {
+                return ptr::null_mut();
+            }
             let sf = &mut *SMART_FRAME.0.get();
             sf.payload = (*SMART_BUF.0.get()).as_mut_ptr();
             sf.payload_length = 0;
-            sf.payload_size = 1600;
+            sf.payload_size = cap.min(1600);
             sf as *mut _
         }
 
-        pub unsafe fn tx_smart_frame(_frame: *mut bindings::rs_smart_frame_t) {}
+        pub unsafe fn transmit_80211_frame(frame: *mut bindings::rs_smart_frame_t) -> bool {
+            if frame.is_null() {
+                return false;
+            }
+            with_mock(|m| {
+                m.tx_80211_calls += 1;
+                m.last_tx_80211_len = (*frame).payload_length;
+                m.last_tx_80211_flags = (*frame).flags;
+                m.last_tx_80211_buf = [0; 64];
+                if !(*frame).payload.is_null() {
+                    let n = (*frame).payload_length.min(m.last_tx_80211_buf.len());
+                    ptr::copy_nonoverlapping(
+                        (*frame).payload,
+                        m.last_tx_80211_buf.as_mut_ptr(),
+                        n,
+                    );
+                }
+                m.tx_80211_ok
+            })
+        }
+
+        pub unsafe fn recycle_tx_smart_frame(_frame: *mut bindings::rs_smart_frame_t) {
+            with_mock(|m| m.recycled_smart_frames += 1);
+        }
 
         pub unsafe fn mac_get_scan_ap_num() -> u16 {
             with_mock(|m| m.scan_count)

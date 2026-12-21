@@ -71,9 +71,12 @@ pub const SLOTCLK_SAMP_BIT: u32 = 1 << 31;
 pub const SLOTCLK_MASK: u32 = 0x0fff_ffff;
 pub const FINETIMECNT_MAX_HUS: u16 = 624;
 
+pub const EM_SLOT_COUNT: usize = 56;
+
 /// Return the MMIO address of EMI mapping register `idx` (`0..56`).
 #[inline(always)]
 pub const fn em_base_reg(idx: usize) -> u32 {
+    assert!(idx < EM_SLOT_COUNT, "openmac-ble: EMI slot index out of range");
     if idx < 48 {
         0x6003_1204 + (idx as u32) * 4
     } else {
@@ -98,18 +101,24 @@ pub const fn decode_em_base(reg: u32) -> (u16, u32) {
 
 /// Program one EMI mapping slot and set its enable bit.
 pub unsafe fn em_map_slot(idx: usize, em_offset: u16, dram_ptr: u32) {
+    if !openmac_idf_sys::IS_ESP32S3 || idx >= EM_SLOT_COUNT {
+        return;
+    }
     write32(em_base_reg(idx), encode_em_base(em_offset, dram_ptr));
     if idx < 32 {
         set_bits32(EM_EN0, 1u32 << idx);
     } else if idx < 48 {
         set_bits32(EM_EN1, 1u32 << (idx - 32));
-    } else if idx < 56 {
+    } else {
         set_bits32(EM_EN2, 1u32 << (idx - 48));
     }
 }
 
 /// Clear all 56 EMI slot enable bits.
 pub unsafe fn em_clear_all_slots() {
+    if !openmac_idf_sys::IS_ESP32S3 {
+        return;
+    }
     write32(EM_EN0, 0);
     write32(EM_EN1, 0);
     write32(EM_EN2, 0);
@@ -117,12 +126,18 @@ pub unsafe fn em_clear_all_slots() {
 
 /// Write a disabled EMI sentinel slot so the preceding slot has an explicit upper EM bound.
 pub unsafe fn em_write_sentinel(idx: usize, em_offset: u16) {
+    if !openmac_idf_sys::IS_ESP32S3 || idx >= EM_SLOT_COUNT {
+        return;
+    }
     write32(em_base_reg(idx), encode_em_base(em_offset, 0));
 }
 
 /// Program ESP32-S3 RW-BLE 5.0 RF interface timing and radio control registers
 /// (clean-room equivalent of `r_rf_rw_v9_le_init`).
 pub unsafe fn rf_rw_v9_le_init() {
+    if !openmac_idf_sys::IS_ESP32S3 {
+        return;
+    }
     clear_bits32(RADIOCNTL1, 1 << 13);
 
     for addr in [RADIOPWRUPDN0, RADIOPWRUPDN1, RADIOPWRUPDN2, RADIOPWRUPDN3] {

@@ -458,7 +458,13 @@ pub unsafe extern "C" fn pwdet_tone_start() {
     clear_bits32(0x6000_e050, 0x0000_0002);
     set_bits32(0x6000_e050, 0x0000_0002);
     delay_us(2);
-    while ((read32(0x6000_e050) >> 24) & 7) != 7 {}
+    let mut spins = 0u32;
+    while ((read32(0x6000_e050) >> 24) & 7) != 7 {
+        spins += 1;
+        if spins >= 100_000 {
+            break;
+        }
+    }
     clear_bits32(0x6000_6040, 0x0004_0000);
 }
 
@@ -1126,8 +1132,8 @@ pub unsafe extern "C" fn rom_set_tx_gain_mem(
     count: u8,
     c: *const u8,
     d: *const u16,
-    e: *const u16,
-    f_tbl: *const u16,
+    dco_tbl: *const u16,
+    txiq_word: *const u16,
 ) {
     let off = if mode != 0 { 16u8 } else { 0u8 };
     let base = (((read32(0x6000_6000) >> 18) & 0xff) as u8).wrapping_add(off);
@@ -1143,10 +1149,10 @@ pub unsafe extern "C" fn rom_set_tx_gain_mem(
 
         let mut w = [0u16; 4];
         for k in 0..4usize {
-            w[k] = *f_tbl.add((idx as usize) * 4 + k);
+            w[k] = *dco_tbl.add((idx as usize) * 4 + k);
         }
 
-        let mem_hi = ((*e.add(0) as u32) << 21)
+        let mem_hi = ((*txiq_word.add(0) as u32) << 21)
             | ((w[0] as u32) << 12)
             | ((w[1] as u32) << 3)
             | ((w[2] as u32) >> 6);
@@ -1556,6 +1562,35 @@ pub unsafe extern "C" fn tx_gain_set() {
     }
 }
 
+/// Return the detected ESP32-S3 PHY silicon revision (`0` = V0, `1` = V1) from `phy_param`.
+#[cfg_attr(
+    all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3),
+    no_mangle
+)]
+pub unsafe extern "C" fn phy_s3_get_chip_ver() -> u8 {
+    param_fields().chip_ver_20d
+}
+
+/// Resolve `(pbus_param, bb_gain)` for a weakest-first TX power ladder step (`0..=17`)
+/// matching the active ESP32-S3 silicon revision (`V0` or `V1`).
+pub unsafe fn phy_s3_tx_power_step_params(step: usize) -> (u8, u16) {
+    let clamped = if step > 17 { 17 } else { step };
+    // Silicon tables are strongest-first (`0..=17`); invert index for weakest-first callers.
+    let rev_idx = 17 - clamped;
+    if param_fields().chip_ver_20d == 1 {
+        let pbus_param = (S_TX_PBUS_PARAM_V1[rev_idx] & 0xff) as u8;
+        let bb_gain = match rev_idx {
+            0 => 32,
+            1 => 256,
+            2 => 128,
+            _ => 0,
+        };
+        (pbus_param, bb_gain)
+    } else {
+        (S_TX_PBUS_PARAM_V0[rev_idx], S_TX_PBUS_GAIN_V0[rev_idx])
+    }
+}
+
 // ==========================================================================
 // 6. RX DC / IQ / Spur / Saturation Calibration (from phy_rx_cal.o)
 // ==========================================================================
@@ -1603,10 +1638,15 @@ pub unsafe extern "C" fn ram_iq_est_enable(_a: u8, b: u16) {
 
     let mut sat_cnt = param_fields().rx_cal_2e0;
     let mut sat_seen = 0u8;
+    let mut spins = 0u32;
     while (read32(0x6000_6174) & 0x0001_0000) == 0 {
         if ((read32(0x6001_c08c) >> 12) & 0x7f) <= 69 {
             sat_cnt = sat_cnt.wrapping_add(1);
             sat_seen = 1;
+        }
+        spins += 1;
+        if spins >= 100_000 {
+            break;
         }
     }
     if sat_seen != 0 {
@@ -2855,7 +2895,13 @@ pub unsafe extern "C" fn txdc_cal_v70(mut out: *mut i16) {
 
             rmw32(0x6000_e04c, 0x00ff_ffff, 0x0011_3cf1);
             rmw32(0x6000_e04c, 0x00ff_ffff, 0x0011_3cf3);
-            while (read32(0x6000_e04c) & 0x0100_0000) == 0 {}
+            let mut spins = 0u32;
+            while (read32(0x6000_e04c) & 0x0100_0000) == 0 {
+                spins += 1;
+                if spins >= 100_000 {
+                    break;
+                }
+            }
 
             let res = read32(0x6000_e04c);
             if (res as i32) < 0 {
@@ -3117,7 +3163,7 @@ pub unsafe extern "C" fn get_power_atten(
 )]
 pub unsafe extern "C" fn rfcal_txiq(
     a: u16,
-    b: *const u16,
+    b: *mut u16,
     c: *mut u16,
     d: u8,
     e: i8,
@@ -3138,7 +3184,7 @@ pub unsafe extern "C" fn rfcal_txiq(
         (rf.loopback_mode_en.unwrap())(1);
         txdc_cal_v70(b as *mut i16);
     } else {
-        (rf.pbus_set_dco.unwrap())(b);
+        (rf.pbus_set_dco.unwrap())(b as *const u16);
     }
 
     let saved_6040 = read32(0x6000_6040);
@@ -3187,7 +3233,7 @@ pub unsafe extern "C" fn bt_txiq_cal() {
     let raw = param_raw_mut();
     rfcal_txiq(
         0,
-        raw.as_ptr().add(0x182) as *const u16,
+        raw.as_mut_ptr().add(0x182) as *mut u16,
         raw.as_mut_ptr().add(0x180) as *mut u16,
         32,
         raw[0xd8] as i8,
@@ -3209,7 +3255,7 @@ pub unsafe extern "C" fn txiq_cal_init() {
         return;
     }
 
-    let raw = param_raw();
+    let raw = param_raw_mut();
     let mut g0 = raw[0xd8] as i8;
     if g0 < 0 {
         g0 = 0;
@@ -3218,7 +3264,7 @@ pub unsafe extern "C" fn txiq_cal_init() {
     let pf = param_fields_mut();
     rfcal_txiq(
         0,
-        raw.as_ptr().add(0x124) as *const u16,
+        raw.as_mut_ptr().add(0x124) as *mut u16,
         pf.rx_cal_iq.as_mut_ptr(),
         128,
         g0,
@@ -3230,10 +3276,10 @@ pub unsafe extern "C" fn txiq_cal_init() {
         g1 = 0;
     }
 
-    let dummy_dco = [0u16; 4];
+    let mut dummy_dco = [0u16; 4];
     rfcal_txiq(
         0,
-        dummy_dco.as_ptr(),
+        dummy_dco.as_mut_ptr(),
         core::ptr::addr_of_mut!(pf.cal_val_162),
         128,
         g1 as i8,

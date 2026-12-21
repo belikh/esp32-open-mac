@@ -15,10 +15,11 @@ pub mod device {
 
     const IEEE80211_MAX_FRAME_LEN: usize = 2352;
     const IEEE80211_MAX_PAYLOAD_LEN: usize = 2304;
-    const NUM_TX_SMART_FRAME_BUFFERS: usize = 4;
+    const NUM_TX_SMART_FRAME_BUFFERS: usize = 12;
     const NUM_TX_STATUS_BUFFERS: usize = 16;
     const NUM_RX_BUFFERS: usize = 4;
     const MAC_EVENT_QUEUE_DEPTH: u32 = 64;
+    const MAC_EVENT_QUEUE_TX_RESERVE: u32 = 16;
     const MAC_CMD_QUEUE_DEPTH: u32 = 16;
 
     #[repr(C)]
@@ -665,18 +666,19 @@ pub mod device {
         interface: rs_mac_interface_type_t,
         frame: *mut u8,
         len: usize,
-    ) {
+    ) -> bool {
         let q = *RUST_MAC_EVENT_QUEUE.get();
         if q.is_null() || frame.is_null() || len == 0 {
-            return;
+            return false;
         }
-        if idf::uxQueueSpacesAvailable(q) == 0 {
-            return;
+        // Reserve headroom in the MAC event queue for PHY_RX_DATA and PHY_TX_STATUS events.
+        if idf::uxQueueSpacesAvailable(q) <= MAC_EVENT_QUEUE_TX_RESERVE {
+            return false;
         }
         let queued_buffer = malloc(1 + len) as *mut u8;
         if queued_buffer.is_null() {
             NETIF_TX_OOM_DROPS.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
         *queued_buffer = interface as u8;
         ptr::copy_nonoverlapping(frame, queued_buffer.add(1), len);
@@ -693,7 +695,9 @@ pub mod device {
         ) != rtos::PD_TRUE
         {
             rs_recycle_mac_tx_data(queued_buffer);
+            return false;
         }
+        true
     }
 
     #[no_mangle]

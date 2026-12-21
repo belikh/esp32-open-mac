@@ -4,8 +4,8 @@
 
 #![allow(dead_code)]
 
-use crate::ampdu::{BaSessionTable, TxAmpduCollector};
-use crate::crypto::{ccmp_decrypt_frame, ccmp_encrypt_frame};
+use crate::ampdu::{send_compressed_bar, BaSessionTable, TxAmpduCollector};
+use crate::crypto::{ccmp_decrypt_frame, ccmp_encrypt_frame, next_ccmp_pn};
 use crate::ffi;
 use crate::frame::{
     ccmp_parse_hdr, write_hw_ccmp_tx_frame, BufReader, BufWriter, LlcSnap, MacHeader,
@@ -344,6 +344,9 @@ impl MeshFwd {
         plain: &[u8],
         io: &mut IO,
     ) -> bool {
+        if plain.len() < 24 {
+            return false;
+        }
         let is_bcast = ra == BROADCAST_MAC;
         let rate_dec = if is_bcast { bcast_rate() } else { mgmt_rate() };
         let flags = if is_bcast {
@@ -354,8 +357,9 @@ impl MeshFwd {
 
         if peering.cfg.sae_enabled {
             if is_bcast {
-                peering.own_mgtk_tx_pn = peering.own_mgtk_tx_pn.saturating_add(1);
-                let pn = peering.own_mgtk_tx_pn;
+                let Some(pn) = next_ccmp_pn(&mut peering.own_mgtk_tx_pn) else {
+                    return false;
+                };
                 let mut enc = [0u8; 512];
                 let Ok(enc_len) = ccmp_encrypt_frame(
                     &peering.own_mgtk,
@@ -386,8 +390,9 @@ impl MeshFwd {
             if peer.mpm_state != MpmState::Estab || !peer.has_mtk {
                 return false;
             }
-            peer.mgmt_tx_pn = peer.mgmt_tx_pn.saturating_add(1);
-            let pn = peer.mgmt_tx_pn;
+            let Some(pn) = next_ccmp_pn(&mut peer.mgmt_tx_pn) else {
+                return false;
+            };
             let mut enc = [0u8; 512];
             let Ok(enc_len) =
                 ccmp_encrypt_frame(&peer.mtk, pn, 0, &plain[..24], &plain[24..], &mut enc)
@@ -592,7 +597,7 @@ impl MeshFwd {
                 if is_mcast {
                     b.assign_mgmt_seq()
                 } else {
-                    b.assign_tx_seq(&ra, tid)
+                    b.assign_tx_seq_at(&ra, tid, now_us)
                 }
             }
             None => peering.next_seq_num(),
@@ -667,8 +672,9 @@ impl MeshFwd {
                     .is_ok();
             }
 
-            peering.own_mgtk_tx_pn = peering.own_mgtk_tx_pn.saturating_add(1);
-            let pn = peering.own_mgtk_tx_pn;
+            let Some(pn) = next_ccmp_pn(&mut peering.own_mgtk_tx_pn) else {
+                return false;
+            };
             let Ok(enc_len) = ccmp_encrypt_frame(
                 &peering.own_mgtk,
                 pn,
@@ -717,8 +723,10 @@ impl MeshFwd {
                 if peer.mpm_state != MpmState::Estab || !peer.has_mtk {
                     return false;
                 }
-                peer.tx_pn = peer.tx_pn.saturating_add(1);
-                (peer.mtk.clone(), peer.tx_pn)
+                let Some(pn) = next_ccmp_pn(&mut peer.tx_pn) else {
+                    return false;
+                };
+                (peer.mtk.clone(), pn)
             };
 
             if let Some(slot) = hw_slot {
@@ -754,9 +762,13 @@ impl MeshFwd {
             tx_ctx: 0,
         };
         if let Some(b) = ba {
-            ampdu_tx
+            let ok = ampdu_tx
                 .submit_frame(b, io, ra, tid, true, req, now_us)
-                .is_ok()
+                .is_ok();
+            while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
+                let _ = send_compressed_bar(b, peer, peering.cfg.own_mac, bar_tid, io);
+            }
+            ok
         } else {
             io.tx_80211(req).is_ok()
         }

@@ -67,14 +67,16 @@ static S_IS_PHY_CALIBRATED: AtomicBool = AtomicBool::new(false);
 static S_PHY_RF_EN_TS_LOCK: Spinlock = Spinlock::new();
 static S_PHY_RF_EN_TS: SyncCell<i64> = SyncCell::new(0);
 
+/// Acquire the global PHY access mutex protecting RF/PLL calibration and tracking.
 #[inline(always)]
-unsafe fn phy_lock_acquire() {
+pub unsafe fn phy_lock_acquire() {
     #[cfg(any(target_arch = "xtensa", target_os = "none"))]
     idf::_lock_acquire(S_PHY_ACCESS_LOCK.get());
 }
 
+/// Release the global PHY access mutex.
 #[inline(always)]
-unsafe fn phy_lock_release() {
+pub unsafe fn phy_lock_release() {
     #[cfg(any(target_arch = "xtensa", target_os = "none"))]
     idf::_lock_release(S_PHY_ACCESS_LOCK.get());
 }

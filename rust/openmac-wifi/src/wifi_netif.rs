@@ -71,7 +71,7 @@ unsafe extern "C" fn wifi_transmit(
     len: usize,
 ) -> bindings::esp_err_t {
     let driver = h as *mut wifi_netif_driver;
-    if driver.is_null() {
+    if driver.is_null() || len > u16::MAX as usize {
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
     esp_wifi_internal_tx((*driver).wifi_if, buffer, len as u16)

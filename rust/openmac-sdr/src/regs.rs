@@ -559,9 +559,25 @@ pub fn live_sram_bounds() -> Result<SramBounds, SdrError> {
     Err(SdrError::UnsupportedTarget)
 }
 
-/// Check bank safety against the live ESP32-S3 linker bounds.
+/// Return `true` when the 64 KiB SRAM bank at `base_addr` lies entirely within
+/// this build's `.reserved_memory_address` range (`runtime::reserved_bank_range()`).
+#[inline]
+pub const fn bank_is_reserved(base_addr: u32) -> bool {
+    let (start, end) = crate::runtime::reserved_bank_range();
+    let bank_end = match base_addr.checked_add(DUMP_BANK_SIZE as u32) {
+        Some(e) => e,
+        None => return false,
+    };
+    base_addr >= start && bank_end <= end
+}
+
+/// Check bank safety against both the compile-time reservation range and live
+/// ESP32-S3 linker bounds (`_data_end`, `_bss_end`, `_iram_end`).
 pub fn check_bank_safe_live(bank: usize) -> Result<(), SdrError> {
-    let _ = bank_base(bank)?;
+    let base = bank_base(bank)?;
+    if !bank_is_reserved(base) {
+        return Err(SdrError::BankUnavailable);
+    }
     let bounds = live_sram_bounds()?;
     check_bank_safe(bank, bounds)
 }

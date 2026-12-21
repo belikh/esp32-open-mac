@@ -357,6 +357,15 @@ pub mod platform {
     pub type QueueHandle = *mut c_void;
     pub type SemaphoreHandle = *mut c_void;
 
+    #[derive(Clone, Copy, Debug)]
+    pub struct RecordedTxStatus {
+        pub peer_mac: [u8; 6],
+        pub rate: u32,
+        pub flags: u8,
+        pub retry_count: u8,
+        pub acked: bool,
+    }
+
     #[derive(Default)]
     pub struct HostMockState {
         pub queue: VecDeque<HardwareQueueEntry>,
@@ -369,6 +378,14 @@ pub mod platform {
         pub agc_enable_calls: u32,
         pub coex_chan_calls: u32,
         pub coex_last_chan: u8,
+        pub coex_tx_prepare_calls: u32,
+        pub coex_tx_complete_calls: u32,
+        pub coex_last_req_evt: u8,
+        pub pwctrl_calls: u32,
+        pub recycled_frames: Vec<usize>,
+        pub tx_statuses: Vec<RecordedTxStatus>,
+        pub sem_take_fail: bool,
+        pub queue_send_fail: bool,
     }
 
     pub static HOST_MOCK: Mutex<HostMockState> = Mutex::new(HostMockState {
@@ -382,6 +399,14 @@ pub mod platform {
         agc_enable_calls: 0,
         coex_chan_calls: 0,
         coex_last_chan: 0,
+        coex_tx_prepare_calls: 0,
+        coex_tx_complete_calls: 0,
+        coex_last_req_evt: 0,
+        pwctrl_calls: 0,
+        recycled_frames: Vec::new(),
+        tx_statuses: Vec::new(),
+        sem_take_fail: false,
+        queue_send_fail: false,
     });
 
     static DUMMY_QUEUE_TOKEN: AtomicU32 = AtomicU32::new(1);
@@ -399,6 +424,14 @@ pub mod platform {
         st.agc_enable_calls = 0;
         st.coex_chan_calls = 0;
         st.coex_last_chan = 0;
+        st.coex_tx_prepare_calls = 0;
+        st.coex_tx_complete_calls = 0;
+        st.coex_last_req_evt = 0;
+        st.pwctrl_calls = 0;
+        st.recycled_frames.clear();
+        st.tx_statuses.clear();
+        st.sem_take_fail = false;
+        st.queue_send_fail = false;
     }
 
     pub fn ms_to_ticks(ms: u32) -> u32 {
@@ -421,7 +454,7 @@ pub mod platform {
             return false;
         }
         let mut st = HOST_MOCK.lock().unwrap();
-        if st.queue.len() >= st.queue_cap {
+        if st.queue_send_fail || st.queue.len() >= st.queue_cap {
             return false;
         }
         st.queue.push_back(*(item as *const HardwareQueueEntry));
@@ -456,7 +489,7 @@ pub mod platform {
         if !hptw.is_null() {
             *hptw = 0;
         }
-        true
+        !HOST_MOCK.lock().unwrap().sem_take_fail
     }
 
     pub unsafe fn sem_give_from_isr(_s: SemaphoreHandle, hptw: *mut i32) -> bool {
@@ -504,9 +537,24 @@ pub mod platform {
         }
     }
 
-    pub unsafe fn tx_pwctrl_background(_a: i32, _b: i32) {}
-    pub unsafe fn c_recycle_tx_smart_frame(_frame: *mut rs_smart_frame_t) {}
-    pub unsafe fn c_post_tx_status(_status: *const rs_tx_status_t) {}
+    pub unsafe fn tx_pwctrl_background(_a: i32, _b: i32) {
+        HOST_MOCK.lock().unwrap().pwctrl_calls += 1;
+    }
+    pub unsafe fn c_recycle_tx_smart_frame(frame: *mut rs_smart_frame_t) {
+        HOST_MOCK.lock().unwrap().recycled_frames.push(frame as usize);
+    }
+    pub unsafe fn c_post_tx_status(status: *const rs_tx_status_t) {
+        if !status.is_null() {
+            let s = &*status;
+            HOST_MOCK.lock().unwrap().tx_statuses.push(RecordedTxStatus {
+                peer_mac: s.peer_mac,
+                rate: s.rate,
+                flags: s.flags,
+                retry_count: s.retry_count,
+                acked: s.acked,
+            });
+        }
+    }
     pub unsafe fn c_hand_rx_to_mac_stack(_item: *mut dma_list_item) {}
     pub unsafe fn csi_isr_latch_rx_gain() {}
     pub unsafe fn csi_note_tx_us(_ts: i64) {}
@@ -523,16 +571,23 @@ pub mod platform {
         st.coex_last_chan = ch;
     }
     pub unsafe fn coex_tx_prepare(
-        _slot: u32,
-        _frame: *const u8,
-        _len: usize,
+        slot: u32,
+        frame: *const u8,
+        len: usize,
         out_evt: *mut u8,
     ) {
+        openmac_coex::openmac_coex_tx_prepare(slot, frame, len, out_evt);
+        let mut st = HOST_MOCK.lock().unwrap();
+        st.coex_tx_prepare_calls += 1;
         if !out_evt.is_null() {
-            *out_evt = 0;
+            st.coex_last_req_evt = *out_evt;
         }
     }
-    pub unsafe fn coex_tx_complete(_evt: u8) {}
+    pub unsafe fn coex_tx_complete(evt: u8) {
+        openmac_coex::openmac_coex_tx_complete(evt);
+        let mut st = HOST_MOCK.lock().unwrap();
+        st.coex_tx_complete_calls += 1;
+    }
     pub unsafe fn coex_handle_start_event() {}
     pub unsafe fn coex_handle_schm_event() {}
     pub unsafe fn coex_handle_tbtt_event() {}
@@ -545,9 +600,11 @@ pub mod platform {
 // Hardware state
 // ---------------------------------------------------------------------------
 
-static TX_QUEUE_RESOURCES: SyncCell<platform::SemaphoreHandle> = SyncCell::new(ptr::null_mut());
 static RX_QUEUE_RESOURCES: SyncCell<platform::SemaphoreHandle> = SyncCell::new(ptr::null_mut());
 static HARDWARE_EVENT_QUEUE: SyncCell<platform::QueueHandle> = SyncCell::new(ptr::null_mut());
+static PENDING_DMA_INT_CAUSE: AtomicU32 = AtomicU32::new(0);
+static S_TX_PAUSED: AtomicBool = AtomicBool::new(false);
+static LAST_PWCTRL_US: SyncCell<i64> = SyncCell::new(0);
 
 static RX_CHAIN_BEGIN: SyncCell<*mut dma_list_item> = SyncCell::new(ptr::null_mut());
 static RX_CHAIN_LAST: SyncCell<*mut dma_list_item> = SyncCell::new(ptr::null_mut());
@@ -589,6 +646,8 @@ struct TxHardwareSlot {
     tx_ctx: *mut c_void,
     tx_start_us: i64,
     coex_req_event: u8,
+    dma_desc_count: u8,
+    last_tx_was_ampdu: bool,
     in_use: bool,
     hw_armed: bool,
 }
@@ -615,6 +674,8 @@ impl TxHardwareSlot {
             tx_ctx: ptr::null_mut(),
             tx_start_us: 0,
             coex_req_event: 0,
+            dma_desc_count: 0,
+            last_tx_was_ampdu: false,
             in_use: false,
             hw_armed: false,
         }
@@ -1254,6 +1315,64 @@ unsafe fn setup_tx_ampdu_stage() {
     }
 }
 
+#[inline(always)]
+unsafe fn tx_dma_memory_barrier() {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    #[cfg(target_arch = "xtensa")]
+    core::arch::asm!("memw", options(nostack, preserves_flags));
+}
+
+#[inline(always)]
+unsafe fn clear_tx_complete_w1c(bits: u32) {
+    mmio::write32(WIFI_TXQ_CLR_STATE_COMPLETE, bits);
+    #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+    mmio::clear_bits32(WIFI_TXQ_GET_STATE_COMPLETE, bits);
+}
+
+#[inline(always)]
+unsafe fn clear_tx_error_w1c(bits: u32) {
+    mmio::write32(WIFI_TXQ_CLR_STATE_ERROR, bits);
+    #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+    mmio::clear_bits32(WIFI_TXQ_GET_STATE_ERROR, bits);
+}
+
+#[inline(always)]
+unsafe fn clear_dma_int_w1c(bits: u32) {
+    mmio::write32(WIFI_DMA_INT_CLR, bits);
+    #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+    mmio::clear_bits32(WIFI_DMA_INT_STATUS, bits);
+}
+
+#[inline(always)]
+unsafe fn is_high_priority_tx_frame(frame: &rs_smart_frame_t, count: u8, flags: u8) -> bool {
+    if count != 1 || (flags & (RS_TX_FLAG_AMPDU as u8)) != 0 || frame.payload_length < 2 {
+        return false;
+    }
+    let fc0 = *frame.payload;
+    let ftype = (fc0 >> 2) & 0x03;
+    // Management (beacons, auth, assoc, action) and Control (BAR, BA) frames.
+    if ftype == 0 || ftype == 1 {
+        return true;
+    }
+    if ftype == 2 {
+        // Unencrypted LLC/SNAP EAPOL (EtherType 0x888E) in 3-addr non-QoS or QoS frames.
+        let has_qos = (fc0 & 0x80) != 0;
+        let llc_off = if has_qos { 26 } else { 24 };
+        if frame.payload_length >= llc_off + 8 {
+            let llc = core::slice::from_raw_parts(frame.payload.add(llc_off), 8);
+            if llc == [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e] {
+                return true;
+            }
+        }
+        // PTK-encrypted EAPOL (e.g. Group Key M2): single unicast data frame without
+        // REPORT_STATUS or NO_ACK flags.
+        if (flags & ((RS_TX_FLAG_REPORT_STATUS | RS_TX_FLAG_NO_ACK) as u8)) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
     let sl = &mut (*TX_SLOTS.get())[slot as usize];
     let count = sl.frame_count as usize;
@@ -1267,6 +1386,7 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
     }
     if is_ampdu && rate < 0x10 {
         rate = 0x10;
+        sl.rate = rate;
     }
 
     let is_ht: u32 = if (0x10..=0x1f).contains(&rate) { 1 } else { 0 };
@@ -1277,14 +1397,17 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
     } else {
         0
     };
+    // Use invalid slot 0x1f when HW encryption is disabled so software-encrypted
+    // frames with FC.Protected=1 never collide with an active pairwise key in slot 0.
     let hw_key_slot: u32 = if (flags & (RS_TX_FLAG_HW_ENCRYPT as u8)) != 0
         && (crypto_key_slot as usize) < HW_CRYPTO_MAX_SLOTS
     {
         crypto_key_slot as u32
     } else {
-        0
+        0x1f
     };
     let no_ack = (flags & (RS_TX_FLAG_NO_ACK as u8)) != 0;
+    sl.last_tx_was_ampdu = is_ampdu && is_ht != 0;
 
     let mut total_len: u32 = 0;
     for i in 0..count {
@@ -1306,6 +1429,7 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
             }
         }
         if can_stage {
+            sl.dma_desc_count = count as u8;
             for i in 0..count {
                 let f = &*sl.frames[i];
                 let buf = stage[slot as usize][i];
@@ -1333,11 +1457,12 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
                 tx_item.set__unknown(0x20);
                 let len = hdr_len + (f.payload_length as u16);
                 tx_item.set_length(len);
-                tx_item.set_size(len + 32);
+                tx_item.set_size(AMPDU_STAGE_BUF_SIZE.min(4095) as u16);
                 tx_item.packet = buf as *mut wifi_promiscuous_pkt_openmac_t;
                 tx_item.next = next_ptr;
             }
         } else {
+            sl.dma_desc_count = (count * 2) as u8;
             for i in 0..count {
                 let f = &*sl.frames[i];
                 let hdr_ptr = sl.ampdu_hdr[i].as_mut_ptr();
@@ -1364,7 +1489,7 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
                     hdr_item.set_has_data(0);
                     hdr_item.set__unknown(0x20);
                     hdr_item.set_length(hdr_len);
-                    hdr_item.set_size(hdr_len + 8);
+                    hdr_item.set_size(hdr_len);
                     hdr_item.packet = hdr_ptr as *mut wifi_promiscuous_pkt_openmac_t;
                     hdr_item.next = pay_ptr;
                 }
@@ -1375,13 +1500,14 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
                     pay_item.set_owner(1);
                     pay_item.set_has_data(if (i + 1) == count { 1 } else { 0 });
                     pay_item.set_length(f.payload_length as u16);
-                    pay_item.set_size((f.payload_length as u16) + 32);
+                    pay_item.set_size(f.payload_size.min(4095) as u16);
                     pay_item.packet = f.payload as *mut wifi_promiscuous_pkt_openmac_t;
                     pay_item.next = next_hdr;
                 }
             }
         }
     } else {
+        sl.dma_desc_count = count as u8;
         for i in 0..count {
             let f = &*sl.frames[i];
             let next_ptr = if (i + 1) < count {
@@ -1396,7 +1522,7 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
             tx_item.set_owner(1);
             tx_item.set_has_data(if (i + 1) == count { 1 } else { 0 });
             tx_item.set_length(f.payload_length as u16);
-            tx_item.set_size((f.payload_length as u16) + 32);
+            tx_item.set_size(f.payload_size.min(4095) as u16);
             tx_item.packet = f.payload as *mut wifi_promiscuous_pkt_openmac_t;
             tx_item.next = next_ptr;
         }
@@ -1439,8 +1565,10 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
         | ((is_ht & 0x1) << 25);
     if IS_ESP32S3 {
         mmio::write32(tx_plcp1_addr(slot), plcp1_base);
-        mmio::write32(
+        // Preserve Coex PTI bits [31:4] in PLCP2 while updating A-MPDU mode in [3:0].
+        mmio::rmw32(
             tx_plcp2_addr(slot),
+            0x0f,
             if is_ampdu && is_ht != 0 { 1 } else { 0 },
         );
         let rate_class: u32 = if rate <= 0x1f {
@@ -1547,10 +1675,17 @@ unsafe fn submit_tx_frames(
         ptr::copy_nonoverlapping(f0.payload.add(4), peer_mac.as_mut_ptr(), 6);
     }
 
+    let high_prio = is_high_priority_tx_frame(f0, count, flags);
+    let slot_start = if high_prio || TX_SLOT_CNT <= 1 { 0 } else { 1 };
+
     let mut slot = TX_SLOT_CNT;
     TX_SLOTS_MUX.enter();
+    if S_TX_PAUSED.load(Ordering::Acquire) {
+        TX_SLOTS_MUX.exit();
+        return false;
+    }
     let slots = &mut *TX_SLOTS.get();
-    for i in 0..TX_SLOT_CNT {
+    for i in slot_start..TX_SLOT_CNT {
         if !slots[i].in_use {
             slot = i;
             slots[i].in_use = true;
@@ -1572,6 +1707,8 @@ unsafe fn submit_tx_frames(
             slots[i].tx_ctx = tx_ctx;
             slots[i].tx_start_us = platform::time_us();
             slots[i].coex_req_event = 0;
+            slots[i].dma_desc_count = 0;
+            slots[i].last_tx_was_ampdu = false;
             slots[i].hw_armed = false;
             break;
         }
@@ -1583,22 +1720,35 @@ unsafe fn submit_tx_frames(
         return false;
     }
 
+    let init_backoff = ((platform::time_us() as u32) ^ (slot as u32)) & 0x0f;
+    program_tx_slot_hw(slot as u32, init_backoff);
+
     let mut coex_req_evt: u8 = 0;
     platform::coex_tx_prepare(slot as u32, f0.payload, f0.payload_length, &mut coex_req_evt);
-    if coex_req_evt != 0 {
-        TX_SLOTS_MUX.enter();
-        (*TX_SLOTS.get())[slot].coex_req_event = coex_req_evt;
-        TX_SLOTS_MUX.exit();
-    }
-
-    program_tx_slot_hw(slot as u32, 3);
 
     TX_SLOTS_MUX.enter();
-    mmio::write32(WIFI_TXQ_CLR_STATE_ERROR, tx_slot_err_mask(slot as u32));
-    mmio::write32(WIFI_TXQ_CLR_STATE_COMPLETE, 1u32 << slot);
+    if S_TX_PAUSED.load(Ordering::Acquire) {
+        let sl = &mut (*TX_SLOTS.get())[slot];
+        sl.in_use = false;
+        sl.hw_armed = false;
+        sl.frame_count = 0;
+        sl.frames = [ptr::null_mut(); AMPDU_MAX_SUBFRAMES];
+        sl.coex_req_event = 0;
+        sl.last_tx_was_ampdu = false;
+        sl.dma_desc_count = 0;
+        TX_SLOTS_MUX.exit();
+        if coex_req_evt != 0 {
+            platform::coex_tx_complete(coex_req_evt);
+        }
+        return false;
+    }
+    (*TX_SLOTS.get())[slot].coex_req_event = coex_req_evt;
+    clear_tx_error_w1c(tx_slot_err_mask(slot as u32));
+    clear_tx_complete_w1c(1u32 << slot);
     let now = platform::time_us();
     (*TX_SLOTS.get())[slot].tx_start_us = now;
     (*TX_SLOTS.get())[slot].hw_armed = true;
+    tx_dma_memory_barrier();
     mmio::set_bits32(tx_plcp0_addr(slot as u32), 0xc000_0000);
     TX_SLOTS_MUX.exit();
 
@@ -1682,6 +1832,59 @@ unsafe fn init_mac() {
     }
 }
 
+unsafe fn quiesce_tx_slots_for_channel_switch() {
+    #[cfg(any(target_arch = "xtensa", target_os = "none"))]
+    {
+        for _ in 0..20 {
+            process_tx_complete();
+            TX_SLOTS_MUX.enter();
+            let any_active = (*TX_SLOTS.get()).iter().any(|sl| sl.in_use);
+            TX_SLOTS_MUX.exit();
+            if !any_active {
+                return;
+            }
+            platform::task_delay_ms(1);
+        }
+    }
+    #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+    {
+        process_tx_complete();
+    }
+
+    for slot in 0..(TX_SLOT_CNT as u32) {
+        let mut snap = TxHardwareSlot::zeroed();
+        let mut had_frame = false;
+
+        TX_SLOTS_MUX.enter();
+        let sl = &mut (*TX_SLOTS.get())[slot as usize];
+        if sl.in_use {
+            mmio::clear_bits32(tx_config_addr(slot), WIFI_TX_CONFIG_TX_EN_BIT);
+            mmio::clear_bits32(tx_plcp0_addr(slot), 0xc000_0000);
+            clear_tx_error_w1c(tx_slot_err_mask(slot));
+            clear_tx_complete_w1c(1u32 << slot);
+            snap = *sl;
+            had_frame = snap.frame_count > 0;
+            sl.in_use = false;
+            sl.hw_armed = false;
+            sl.frame_count = 0;
+            sl.frames = [ptr::null_mut(); AMPDU_MAX_SUBFRAMES];
+            sl.tx_start_us = 0;
+            sl.coex_req_event = 0;
+            sl.report_status = false;
+            sl.tx_ctx = ptr::null_mut();
+            sl.last_tx_was_ampdu = false;
+            sl.dma_desc_count = 0;
+        }
+        TX_SLOTS_MUX.exit();
+
+        if had_frame {
+            release_and_report_tx_slot(&snap, false, snap.retries_done);
+        } else if snap.coex_req_event != 0 {
+            platform::coex_tx_complete(snap.coex_req_event);
+        }
+    }
+}
+
 pub unsafe fn change_channel_to_ex(primary_channel: u8, bw: rs_chan_bw_t) {
     if !validate_channel_bw(primary_channel, bw) {
         platform::log_msg(1, "ignoring invalid channel/bw");
@@ -1693,6 +1896,9 @@ pub unsafe fn change_channel_to_ex(primary_channel: u8, bw: rs_chan_bw_t) {
         rs_chan_bw_t::RS_BW_40_BELOW => 0xff,
         _ => 0,
     };
+
+    S_TX_PAUSED.store(true, Ordering::Release);
+    quiesce_tx_slots_for_channel_switch();
 
     deinit_mac();
 
@@ -1717,6 +1923,7 @@ pub unsafe fn change_channel_to_ex(primary_channel: u8, bw: rs_chan_bw_t) {
 
     S_CURRENT_CHANNEL.store(primary_channel, Ordering::Relaxed);
     S_CURRENT_BW.store(bw as u8, Ordering::Relaxed);
+    S_TX_PAUSED.store(false, Ordering::Release);
     platform::coex_on_channel_change(primary_channel);
 }
 
@@ -1747,8 +1954,6 @@ unsafe fn release_and_report_tx_slot(snap: &TxHardwareSlot, acked: bool, retry_c
     }
 }
 
-static PWCTRL_CTR: AtomicU8 = AtomicU8::new(0);
-
 pub unsafe fn process_tx_complete() {
     loop {
         let mask = mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK;
@@ -1756,13 +1961,15 @@ pub unsafe fn process_tx_complete() {
             break;
         }
         let slot = mask.trailing_zeros();
-        mmio::set_bits32(WIFI_TXQ_CLR_STATE_COMPLETE, 1u32 << slot);
+        // WIFI_TXQ_CLR_STATE_COMPLETE is write-1-to-clear; never RMW.
+        clear_tx_complete_w1c(1u32 << slot);
 
         let err = mmio::read32(WIFI_TXQ_GET_STATE_ERROR);
         let slot_err_mask = tx_slot_err_mask(slot);
         let slot_had_err = (err & slot_err_mask) != 0;
+        let slot_dma_err = (err & (1u32 << (16 + slot))) != 0;
         if slot_had_err {
-            mmio::write32(WIFI_TXQ_CLR_STATE_ERROR, slot_err_mask);
+            clear_tx_error_w1c(slot_err_mask);
         }
 
         if (slot as usize) < TX_SLOT_CNT {
@@ -1779,8 +1986,7 @@ pub unsafe fn process_tx_complete() {
             let sl = &mut (*TX_SLOTS.get())[slot as usize];
             if sl.in_use && sl.hw_armed {
                 let no_ack = (sl.flags & (RS_TX_FLAG_NO_ACK as u8)) != 0;
-                let is_ampdu_slot =
-                    sl.frame_count > 1 || (sl.flags & (RS_TX_FLAG_AMPDU as u8)) != 0;
+                let is_ampdu_slot = sl.last_tx_was_ampdu;
                 let mut tx_failed = slot_had_err || (!no_ack && pmd_status != 0);
 
                 let mut ba_partial_retry = false;
@@ -1791,7 +1997,10 @@ pub unsafe fn process_tx_complete() {
                     let ba_bm = ((ba_bm1 as u64) << 32) | (ba_bm0 as u64);
                     let ba_ssn = (ba_hdr & 0x0fff) as u16;
 
-                    if ba_bm != 0 {
+                    if ba_bm == 0 {
+                        // Zero bits set in Block Ack bitmap means 0 subframes were ACKed.
+                        tx_failed = true;
+                    } else {
                         let mut keep_cnt: usize = 0;
                         let mut keep_frames =
                             [ptr::null_mut::<rs_smart_frame_t>(); AMPDU_MAX_SUBFRAMES];
@@ -1842,26 +2051,65 @@ pub unsafe fn process_tx_complete() {
                     }
                 }
 
-                if (tx_failed && !slot_had_err && !no_ack && sl.retries_done < sl.retries_limit)
+                if (tx_failed && !slot_dma_err && !no_ack && sl.retries_done < sl.retries_limit)
                     || ba_partial_retry
                 {
                     sl.retries_done += 1;
+                    // Set IEEE 802.11 FC.Retry bit on all remaining frames.
+                    let n_rem = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
+                    for i in 0..n_rem {
+                        let f = sl.frames[i];
+                        if !f.is_null() && !(*f).payload.is_null() && (*f).payload_length >= 2 {
+                            *(*f).payload.add(1) |= 0x08;
+                        }
+                    }
+
                     let cw_exp = ((sl.retries_done as u32) + 3).min(8);
                     let cw_mask = (1u32 << cw_exp) - 1;
                     let backoff = ((platform::time_us() as u32)
                         ^ (slot * 37)
                         ^ ((sl.retries_done as u32) * 13))
                         & cw_mask;
-                    if ba_partial_retry {
-                        S_TX_BA_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
+
+                    let need_reprogram = ba_partial_retry
+                        || sl.last_tx_was_ampdu
+                        || (sl.frame_count == 1 && (sl.flags & (RS_TX_FLAG_AMPDU as u8)) != 0);
+                    if need_reprogram {
+                        if ba_partial_retry {
+                            S_TX_BA_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
+                        }
                         program_tx_slot_hw(slot, backoff);
+                        let f0 = sl.frames[0];
+                        if !f0.is_null() && !(*f0).payload.is_null() {
+                            let mut dummy_evt = 0u8;
+                            let evt_ptr = if sl.coex_req_event == 0 {
+                                &mut sl.coex_req_event as *mut u8
+                            } else {
+                                &mut dummy_evt as *mut u8
+                            };
+                            platform::coex_tx_prepare(
+                                slot,
+                                (*f0).payload,
+                                (*f0).payload_length,
+                                evt_ptr,
+                            );
+                        }
                     } else {
+                        let desc_n = (sl.dma_desc_count as usize)
+                            .max(n_rem)
+                            .min(sl.dma.len());
+                        for i in 0..desc_n {
+                            sl.dma[i].set_owner(1);
+                        }
                         let cfg = mmio::read32(tx_config_addr(slot));
                         let cfg = (cfg & !WIFI_TX_CONFIG_BACKOFF_MASK)
                             | ((backoff & 0x3ff) << WIFI_TX_CONFIG_BACKOFF_SHIFT);
                         mmio::write32(tx_config_addr(slot), cfg);
                     }
+                    clear_tx_error_w1c(slot_err_mask);
+                    clear_tx_complete_w1c(1u32 << slot);
                     sl.tx_start_us = platform::time_us();
+                    tx_dma_memory_barrier();
                     mmio::set_bits32(tx_plcp0_addr(slot), 0xc000_0000);
                     retrying = true;
                 } else {
@@ -1876,6 +2124,8 @@ pub unsafe fn process_tx_complete() {
                     sl.coex_req_event = 0;
                     sl.report_status = false;
                     sl.tx_ctx = ptr::null_mut();
+                    sl.last_tx_was_ampdu = false;
+                    sl.dma_desc_count = 0;
                 }
             }
             TX_SLOTS_MUX.exit();
@@ -1892,30 +2142,30 @@ pub unsafe fn process_tx_complete() {
 
             if had_frame {
                 TX_COMPLETE_COUNT.fetch_add(1, Ordering::Relaxed);
-                let no_ack = (snap.flags & (RS_TX_FLAG_NO_ACK as u8)) != 0;
-                let acked = !ack_failed && !no_ack;
+                let acked = !ack_failed;
                 release_and_report_tx_slot(&snap, acked, snap.retries_done);
             }
         }
 
-        let ctr = PWCTRL_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        if (ctr & 0x3) == 0 {
+        let now_us = platform::time_us();
+        let mut run_pwctrl = false;
+        TX_SLOTS_MUX.enter();
+        let last_pw = *LAST_PWCTRL_US.get();
+        if last_pw == 0 || now_us.saturating_sub(last_pw) >= 500_000 {
+            *LAST_PWCTRL_US.get() = now_us;
+            run_pwctrl = true;
+        }
+        TX_SLOTS_MUX.exit();
+        if run_pwctrl {
             platform::tx_pwctrl_background(1, 0);
         }
     }
 }
 
 pub unsafe fn reclaim_tx_errors_and_timeouts(_force_err_check: bool) {
-    let err = mmio::read32(WIFI_TXQ_GET_STATE_ERROR);
-    let complete_mask = mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK;
-    let now_us = platform::time_us();
-
     for slot in 0..(TX_SLOT_CNT as u32) {
         let slot_bit = 1u32 << slot;
         let slot_err_mask = tx_slot_err_mask(slot);
-        if (complete_mask & slot_bit) != 0 {
-            continue;
-        }
 
         let mut snap = TxHardwareSlot::zeroed();
         let mut timed_out = false;
@@ -1923,35 +2173,44 @@ pub unsafe fn reclaim_tx_errors_and_timeouts(_force_err_check: bool) {
         let mut had_frame = false;
 
         TX_SLOTS_MUX.enter();
-        let sl = &mut (*TX_SLOTS.get())[slot as usize];
-        if sl.in_use && sl.hw_armed {
-            let age_us = now_us - sl.tx_start_us;
-            let plcp_idle = (mmio::read32(tx_plcp0_addr(slot)) & 0xc000_0000) == 0;
+        let complete_mask = mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK;
+        let err = mmio::read32(WIFI_TXQ_GET_STATE_ERROR);
+        if (complete_mask & slot_bit) == 0 {
+            let sl = &mut (*TX_SLOTS.get())[slot as usize];
+            if sl.in_use && sl.hw_armed {
+                let now_us = platform::time_us();
+                let age_us = now_us - sl.tx_start_us;
+                let plcp_idle = (mmio::read32(tx_plcp0_addr(slot)) & 0xc000_0000) == 0;
 
-            if ((err & slot_err_mask) != 0 && (plcp_idle || (err & (1u32 << (16 + slot))) != 0))
-                || (err != 0 && age_us > 10_000 && plcp_idle)
-            {
-                hw_err_idle = true;
-            } else if age_us > TX_SLOT_TIMEOUT_US {
-                timed_out = true;
-            }
+                if ((err & slot_err_mask) != 0 && (plcp_idle || (err & (1u32 << (16 + slot))) != 0))
+                    || (err != 0 && age_us > 10_000 && plcp_idle)
+                {
+                    hw_err_idle = true;
+                } else if age_us > TX_SLOT_TIMEOUT_US {
+                    timed_out = true;
+                }
 
-            if timed_out || hw_err_idle {
-                mmio::clear_bits32(tx_plcp0_addr(slot), 0xc000_0000);
-                mmio::write32(WIFI_TXQ_CLR_STATE_ERROR, slot_err_mask);
-                snap = *sl;
-                had_frame = snap.frame_count > 0;
-                sl.in_use = false;
-                sl.hw_armed = false;
-                sl.frame_count = 0;
-                sl.frames = [ptr::null_mut(); AMPDU_MAX_SUBFRAMES];
-                sl.tx_start_us = 0;
-                sl.coex_req_event = 0;
-                sl.report_status = false;
-                sl.tx_ctx = ptr::null_mut();
+                if timed_out || hw_err_idle {
+                    mmio::clear_bits32(tx_config_addr(slot), WIFI_TX_CONFIG_TX_EN_BIT);
+                    mmio::clear_bits32(tx_plcp0_addr(slot), 0xc000_0000);
+                    clear_tx_error_w1c(slot_err_mask);
+                    clear_tx_complete_w1c(slot_bit);
+                    snap = *sl;
+                    had_frame = snap.frame_count > 0;
+                    sl.in_use = false;
+                    sl.hw_armed = false;
+                    sl.frame_count = 0;
+                    sl.frames = [ptr::null_mut(); AMPDU_MAX_SUBFRAMES];
+                    sl.tx_start_us = 0;
+                    sl.coex_req_event = 0;
+                    sl.report_status = false;
+                    sl.tx_ctx = ptr::null_mut();
+                    sl.last_tx_was_ampdu = false;
+                    sl.dma_desc_count = 0;
+                }
+            } else if !sl.in_use && (err & slot_err_mask) != 0 {
+                clear_tx_error_w1c(slot_err_mask);
             }
-        } else if !sl.in_use && (err & slot_err_mask) != 0 {
-            mmio::write32(WIFI_TXQ_CLR_STATE_ERROR, slot_err_mask);
         }
         TX_SLOTS_MUX.exit();
 
@@ -1991,7 +2250,7 @@ pub unsafe extern "C" fn wifi_interrupt_handler(_args: *mut c_void) {
     if cause == 0 {
         return;
     }
-    mmio::write32(WIFI_DMA_INT_CLR, cause);
+    clear_dma_int_w1c(cause);
 
     if IS_ESP32S3 && (cause & (1 << 3)) != 0 {
         platform::csi_isr_latch_rx_gain();
@@ -2002,7 +2261,8 @@ pub unsafe extern "C" fn wifi_interrupt_handler(_args: *mut c_void) {
     }
 
     let rx_sem = *RX_QUEUE_RESOURCES.get();
-    if platform::sem_take_from_isr(rx_sem, ptr::null_mut()) {
+    let mut queued = false;
+    if !rx_sem.is_null() && platform::sem_take_from_isr(rx_sem, ptr::null_mut()) {
         let queue_entry = HardwareQueueEntry {
             entry_type: HardwareQueueEntryType::Rx,
             content: HardwareQueueContent {
@@ -2013,14 +2273,19 @@ pub unsafe extern "C" fn wifi_interrupt_handler(_args: *mut c_void) {
         };
         let mut hptw: i32 = 0;
         let q = *HARDWARE_EVENT_QUEUE.get();
-        if !platform::queue_send_from_isr(
+        if platform::queue_send_from_isr(
             q,
             &queue_entry as *const HardwareQueueEntry as *const c_void,
             &mut hptw,
         ) {
+            queued = true;
+        } else {
             let _ = platform::sem_give_from_isr(rx_sem, &mut hptw);
         }
         platform::yield_from_isr(hptw);
+    }
+    if !queued {
+        PENDING_DMA_INT_CAUSE.fetch_or(cause, Ordering::Release);
     }
 }
 
@@ -2393,10 +2658,6 @@ pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
     assert!(!rx_sem.is_null());
     *RX_QUEUE_RESOURCES.get() = rx_sem;
 
-    let tx_sem = platform::sem_create_counting(16, 16);
-    assert!(!tx_sem.is_null());
-    *TX_QUEUE_RESOURCES.get() = tx_sem;
-
     setup_tx_ampdu_stage();
 
     hwinit();
@@ -2419,8 +2680,10 @@ pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
     platform::start_mac_task();
 
     let mut last_stats_us = platform::time_us();
+    let mut last_reclaim_us = last_stats_us;
 
     loop {
+        let mut pending_cause = PENDING_DMA_INT_CAUSE.swap(0, Ordering::Acquire);
         let mut queue_entry = HardwareQueueEntry::zeroed(HardwareQueueEntryType::Rx);
         if platform::queue_receive(
             q,
@@ -2429,25 +2692,10 @@ pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
         ) {
             match queue_entry.entry_type {
                 HardwareQueueEntryType::Rx => {
-                    let cause = queue_entry.content.rx.interrupt_received;
-                    if (cause & 0x60_0000) != 0 {
-                        platform::log_msg(1, "fatal MAC DMA error, recovering RX chain");
-                        recover_rx_chain();
-                    }
-                    if (cause & 0x0100_4024) != 0 {
-                        handle_rx_messages();
-                    }
-                    if (cause & (0x80 | 0x8_0000 | 0x100)) != 0 {
-                        process_tx_complete();
-                    }
-                    if (cause & (0x8_0000 | 0x100)) != 0 {
-                        reclaim_tx_errors_and_timeouts(true);
-                    }
+                    pending_cause |= queue_entry.content.rx.interrupt_received;
                     let _ = platform::sem_give(rx_sem);
                 }
-                HardwareQueueEntryType::Tx => {
-                    let _ = platform::sem_give(tx_sem);
-                }
+                HardwareQueueEntryType::Tx => {}
                 HardwareQueueEntryType::ChangeChannel => {
                     let cc = queue_entry.content.change_channel;
                     change_channel_to_ex(cc.channel, cc.bw);
@@ -2468,14 +2716,29 @@ pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
                     platform::coex_handle_status_event(queue_entry.content.coex_status.connected);
                 }
             }
-        } else {
-            if (mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK) != 0 {
-                process_tx_complete();
-            }
-            reclaim_tx_errors_and_timeouts(false);
         }
 
+        // Also absorb any ISR causes latched while the queue receive returned.
+        pending_cause |= PENDING_DMA_INT_CAUSE.swap(0, Ordering::Acquire);
+
+        if (pending_cause & 0x60_0000) != 0 {
+            platform::log_msg(1, "fatal MAC DMA error, recovering RX chain");
+            recover_rx_chain();
+        }
+        if (pending_cause & 0x0100_4024) != 0 {
+            handle_rx_messages();
+        }
+
+        // Always drain completed TX slots on every iteration to prevent missed TX IRQs.
+        process_tx_complete();
+
         let now_us = platform::time_us();
+        if (pending_cause & (0x8_0000 | 0x100)) != 0 || now_us.saturating_sub(last_reclaim_us) >= 5_000
+        {
+            reclaim_tx_errors_and_timeouts((pending_cause & (0x8_0000 | 0x100)) != 0);
+            last_reclaim_us = now_us;
+        }
+
         platform::coex_watchdog_tick(now_us);
         if now_us - last_stats_us >= 5_000_000 {
             last_stats_us = now_us;
@@ -2494,6 +2757,9 @@ pub mod host_test {
     pub unsafe fn init_event_queue(cap: u32) {
         let q = platform::queue_create(cap, core::mem::size_of::<HardwareQueueEntry>() as u32);
         *HARDWARE_EVENT_QUEUE.get() = q;
+        let rx_sem = platform::sem_create_counting(cap, cap);
+        *RX_QUEUE_RESOURCES.get() = rx_sem;
+        PENDING_DMA_INT_CAUSE.store(0, Ordering::SeqCst);
     }
 
     pub unsafe fn pop_event_queue() -> Option<HardwareQueueEntry> {
@@ -2504,6 +2770,50 @@ pub mod host_test {
         } else {
             None
         }
+    }
+
+    pub fn take_pending_dma_int_cause() -> u32 {
+        PENDING_DMA_INT_CAUSE.swap(0, Ordering::AcqRel)
+    }
+
+    pub unsafe fn reset_tx_state() {
+        TX_SLOTS_MUX.enter();
+        *TX_SLOTS.get() = [TxHardwareSlot::zeroed(); TX_SLOT_CNT];
+        *LAST_PWCTRL_US.get() = 0;
+        S_TX_PAUSED.store(false, Ordering::SeqCst);
+        TX_SLOTS_MUX.exit();
+    }
+
+    pub fn set_tx_paused(paused: bool) {
+        S_TX_PAUSED.store(paused, Ordering::SeqCst);
+    }
+
+    pub unsafe fn tx_slot_in_use(slot: usize) -> bool {
+        (*TX_SLOTS.get())[slot].in_use
+    }
+
+    pub unsafe fn tx_slot_last_was_ampdu(slot: usize) -> bool {
+        (*TX_SLOTS.get())[slot].last_tx_was_ampdu
+    }
+
+    pub unsafe fn tx_slot_rate(slot: usize) -> u32 {
+        (*TX_SLOTS.get())[slot].rate
+    }
+
+    pub unsafe fn tx_slot_retries_done(slot: usize) -> u8 {
+        (*TX_SLOTS.get())[slot].retries_done
+    }
+
+    pub unsafe fn tx_slot_dma_owner(slot: usize, idx: usize) -> u8 {
+        (*TX_SLOTS.get())[slot].dma[idx].owner()
+    }
+
+    pub unsafe fn tx_slot_dma_size(slot: usize, idx: usize) -> u16 {
+        (*TX_SLOTS.get())[slot].dma[idx].size()
+    }
+
+    pub unsafe fn tx_slot_clear_dma_owner(slot: usize, idx: usize) {
+        (*TX_SLOTS.get())[slot].dma[idx].set_owner(0);
     }
 
     pub unsafe fn reset_crypto_state() {

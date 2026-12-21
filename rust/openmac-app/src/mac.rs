@@ -29,7 +29,7 @@ pub mod device {
             interface: bindings::rs_mac_interface_type_t,
             frame: *mut c_void,
             len: usize,
-        );
+        ) -> bool;
         fn c_recycle_mac_rx_frame(buffer: *mut c_void);
         fn openmac_coex_set_mesh_connected(connected: bool);
     }
@@ -610,11 +610,20 @@ pub mod device {
         if driver.is_null() {
             return bindings::APP_ESP_FAIL;
         }
+        if buffer.is_null() || len == 0 || len > 1536 {
+            return bindings::APP_ESP_ERR_INVALID_ARG;
+        }
         let slot = iface_to_slot((*driver).interface_type);
         let drivers = &*S_NETIF_DRIVERS.get();
         if slot >= 0 && drivers[slot as usize] == driver {
-            c_transmit_data_frame((*driver).interface_type, buffer, len);
-            return bindings::APP_ESP_OK;
+            if !(*driver).started {
+                return bindings::APP_ESP_ERR_INVALID_STATE;
+            }
+            return if c_transmit_data_frame((*driver).interface_type, buffer, len) {
+                bindings::APP_ESP_OK
+            } else {
+                bindings::APP_ESP_ERR_NO_MEM
+            };
         }
         bindings::esp_log_write(
             bindings::esp_log_level_t_ESP_LOG_ERROR,

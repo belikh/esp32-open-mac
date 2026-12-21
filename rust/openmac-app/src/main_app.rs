@@ -589,7 +589,7 @@ pub mod device {
         matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
     }
 
-    unsafe fn split_args(line: *mut c_char, argv: &mut [*mut c_char; 8]) -> usize {
+    unsafe fn split_args(line: *mut c_char, argv: &mut [*mut c_char; 12]) -> usize {
         let mut argc = 0usize;
         let mut p = line;
         while *p != 0 && argc < argv.len() {
@@ -648,8 +648,9 @@ pub mod device {
   ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on|off|list\n\
   sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0\n\
   sdr cap [n] [0|1|6] | spec [n] [0|1|6] | lte <mhz> | ctdo [apply] | vco\n\
-  sdr probe regs | lanes | ctrl | coex | deep | tx permit <e>  <a> <k> <p> | tx cw <mhz> <tone> <amp> [gain] [rate] | tx twotone <mhz> <t1> <t2> <amp> [gain] [rate]\n\
-  lte status | bands | netif status|init | sim status|save|load [kv]|clear | mib <mhz> [ms] | sib <mhz> [ms] | loopback\n\
+  sdr probe regs | lanes | ctrl | coex | deep\n\
+  sdr tx status | stop | permit show|revoke|<e> <s> <a> <k> [p] | cw <mhz> <tone> <amp> [step] [rate] | twotone <mhz> <t1> <t2> <amp> [step] [rate]\n\
+  lte scan [band|all] | mib <mhz> [ms] | sib <mhz> [ms] | attach <mhz|loopback> [apn] | detach | loopback [netif] | status | bands | netif status|init | sim status|save|load [kv]|clear\n\
   elrs status | bands | scan <mhz> [ms]\n\
   rc status | scan <mhz> [ms]\n\
   ism status | esb <mhz> [1|2] [ms] | ant [ch] [ms]\n\
@@ -718,12 +719,12 @@ pub mod device {
     }
 
     #[inline(never)]
-    unsafe fn cli_handle_ble(argc: usize, argv: &[*mut c_char; 8]) {
+    unsafe fn cli_handle_ble(argc: usize, argv: &[*mut c_char]) {
         if strcmp(argv[1], c"status".as_ptr()) == 0 {
             let mut st = openmac_ble::OpenmacBleStatus::default();
             openmac_ble::openmac_ble_get_status(&mut st);
             printf(
-                c"ble: inited=%d ver=0x%08lx mac=%02x:%02x:%02x:%02x:%02x:%02x adv=%d scan=%d conn=%d conn_cnt=%lu conn_evt=%lu conn_rx=%lu conn_tx=%lu gatt_rx=%lu gatt_tx=%lu events=%lu scan_pkts=%lu scan_devs=%lu tx_irq=%lu rx_irq=%lu end_irq=%lu skip_irq=%lu err_irq=%lu err_stat=0x%08lx fsm_err=0x%08lx\n"
+                c"ble: inited=%d ver=0x%08lx mac=%02x:%02x:%02x:%02x:%02x:%02x adv=%d scan=%d connectable=%d conn=%d conn_cnt=%lu conn_evt=%lu conn_rx=%lu conn_tx=%lu gatt_rx=%lu gatt_tx=%lu events=%lu scan_pkts=%lu scan_devs=%lu tx_irq=%lu rx_irq=%lu end_irq=%lu skip_irq=%lu err_irq=%lu err_stat=0x%08lx fsm_err=0x%08lx\n"
                     .as_ptr(),
                 if st.inited { 1 } else { 0 } as c_int,
                 st.rwble_version as c_ulong,
@@ -735,6 +736,7 @@ pub mod device {
                 st.bd_addr[5] as c_uint,
                 if st.adv_active { 1 } else { 0 } as c_int,
                 if st.scan_active { 1 } else { 0 } as c_int,
+                if st.connectable { 1 } else { 0 } as c_int,
                 if st.connected { 1 } else { 0 } as c_int,
                 st.conn_count as c_ulong,
                 st.conn_events as c_ulong,
@@ -825,7 +827,7 @@ pub mod device {
     }
 
     #[inline(never)]
-    unsafe fn cli_handle_sdr(argc: usize, argv: &[*mut c_char; 8]) {
+    unsafe fn cli_handle_sdr(argc: usize, argv: &[*mut c_char]) {
         #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
         {
             use openmac_sdr::runtime;
@@ -882,36 +884,54 @@ pub mod device {
             } else if strcmp(argv[1], c"tx".as_ptr()) == 0 && argc >= 3 {
                 #[cfg(feature = "tx-lab")]
                 {
-                    if strcmp(argv[2], c"permit".as_ptr()) == 0 && argc >= 7 {
-                        let e = atoi(argv[3]) != 0;
-                        let s = atoi(argv[4]) != 0;
-                        let a = atoi(argv[5]) != 0;
-                        let k = atoi(argv[6]) != 0;
-                        let p = if argc >= 8 { atoi(argv[7]) != 0 } else { false };
-                        let _ = runtime::openmac_sdr_tx_permit(e as c_int, s as c_int, a as c_int, k as c_int, p as c_int);
+                    if strcmp(argv[2], c"status".as_ptr()) == 0 {
+                        runtime::openmac_sdr_tx_status();
+                    } else if strcmp(argv[2], c"stop".as_ptr()) == 0 {
+                        let _ = runtime::openmac_sdr_tx_abort();
+                    } else if strcmp(argv[2], c"permit".as_ptr()) == 0 {
+                        if argc == 3 || (argc >= 4 && strcmp(argv[3], c"show".as_ptr()) == 0) {
+                            runtime::openmac_sdr_tx_permit_show();
+                        } else if argc >= 4 && strcmp(argv[3], c"revoke".as_ptr()) == 0 {
+                            let _ = runtime::openmac_sdr_tx_permit(0, 0, 0, 0, 0);
+                        } else if argc >= 7 {
+                            let e = atoi(argv[3]) != 0;
+                            let s = atoi(argv[4]) != 0;
+                            let a = atoi(argv[5]) != 0;
+                            let k = atoi(argv[6]) != 0;
+                            let p = if argc >= 8 { atoi(argv[7]) != 0 } else { false };
+                            let _ = runtime::openmac_sdr_tx_permit(
+                                e as c_int,
+                                s as c_int,
+                                a as c_int,
+                                k as c_int,
+                                p as c_int,
+                            );
+                        } else {
+                            printf(c"usage: sdr tx permit show | revoke | <explicit> <shielded> <authorised> <ack> [allow_power]\n".as_ptr());
+                        }
                     } else if strcmp(argv[2], c"cw".as_ptr()) == 0 && argc >= 6 {
-                        let f = atoi(argv[3]).max(1) as u32;
+                        let f = atoi(argv[3]).max(0) as u32;
                         let t = atoi(argv[4]) as i32;
                         let a = atoi(argv[5]).clamp(0, 511) as i16;
-                        let g = if argc >= 7 { atoi(argv[6]).clamp(0, 82) as u8 } else { 40 };
+                        let step = if argc >= 7 { atoi(argv[6]).clamp(0, 17) as u8 } else { 0 };
                         let r = if argc >= 8 { atoi(argv[7]).max(0) as u8 } else { 0 };
-                        let _ = runtime::openmac_sdr_tx_cw(f, t, a, g, r);
+                        let _ = runtime::openmac_sdr_tx_cw(f, t, a, step, r);
                     } else if strcmp(argv[2], c"twotone".as_ptr()) == 0 && argc >= 7 {
-                        let f = atoi(argv[3]).max(1) as u32;
+                        let f = atoi(argv[3]).max(0) as u32;
                         let t1 = atoi(argv[4]) as i32;
                         let t2 = atoi(argv[5]) as i32;
                         let a = atoi(argv[6]).clamp(0, 511) as i16;
-                        let g = if argc >= 8 { atoi(argv[7]).clamp(0, 82) as u8 } else { 40 };
+                        let step = if argc >= 8 { atoi(argv[7]).clamp(0, 17) as u8 } else { 0 };
                         let r = if argc >= 9 { atoi(argv[8]).max(0) as u8 } else { 0 };
-                        let _ = runtime::openmac_sdr_tx_twotone(f, t1, t2, a, g, r);
+                        let _ = runtime::openmac_sdr_tx_twotone(f, t1, t2, a, step, r);
                     } else {
-                        printf(c"usage: sdr tx permit <explicit> <shielded> <authorised> <ack> <allow_power> | tx cw <mhz> <tone_hz> <amp> [gain] [rate] | tx twotone <mhz> <t1> <t2> <amp> [gain] [rate]\n".as_ptr());
+                        printf(c"usage: sdr tx status | stop | permit show|revoke|<e> <s> <a> <k> [p] | cw <mhz> <tone_hz> <amp> [step 0..17] [rate 0=80M|1=40M] | twotone <mhz> <t1> <t2> <amp> [step 0..17] [rate 0=80M|1=40M]\n".as_ptr());
                     }
                 }
                 #[cfg(not(feature = "tx-lab"))]
                 {
                     let _ = (argc, argv);
-                    printf(c"sdr tx: rebuild openmac-app with openmac-sdr/tx-lab feature\n".as_ptr());
+                    printf(c"sdr tx: disabled (rebuild openmac-app with feature tx-lab)\n".as_ptr());
                 }
             } else if strcmp(argv[1], c"probe".as_ptr()) == 0 && argc >= 3 {
                 if strcmp(argv[2], c"regs".as_ptr()) == 0 {
@@ -928,7 +948,7 @@ pub mod device {
                     printf(c"usage: sdr probe regs | lanes | ctrl | coex | deep\n".as_ptr());
                 }
             } else {
-                printf(c"usage: sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0 | cap [n] [rate] | spec [n] [rate] | lte <mhz> | ctdo [apply] | vco | probe regs|lanes|ctrl|coex | tx permit <e> <s> <a> <k> <p> | tx cw <mhz> <tone> <amp> [gain] [rate] | tx twotone <mhz> <t1> <t2> <amp> [gain] [rate]\n".as_ptr());
+                printf(c"usage: sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0 | cap [n] [rate] | spec [n] [rate] | lte <mhz> | ctdo [apply] | vco | probe regs|lanes|ctrl|coex|deep | tx status|stop|permit show|revoke|<e> <s> <a> <k> [p] | tx cw <mhz> <tone> <amp> [step] [rate] | tx twotone <mhz> <t1> <t2> <amp> [step] [rate]\n".as_ptr());
             }
         }
         #[cfg(not(all(target_arch = "xtensa", openmac_target_esp32s3)))]
@@ -939,7 +959,7 @@ pub mod device {
     }
 
     #[inline(never)]
-    unsafe fn cli_handle_scan(argc: usize, argv: &[*mut c_char; 8]) {
+    unsafe fn cli_handle_scan(argc: usize, argv: &[*mut c_char]) {
         let mut sc: bindings::wifi_scan_config_t = mem::zeroed();
         sc.scan_type = bindings::wifi_scan_type_t_WIFI_SCAN_TYPE_ACTIVE;
         if argc >= 2 {
@@ -984,11 +1004,14 @@ pub mod device {
     }
 
     unsafe fn cli_handle_line(line: *mut c_char) {
-        let mut argv = [ptr::null_mut(); 8];
+        let mut argv = [ptr::null_mut(); 12];
         let argc = split_args(line, &mut argv);
         if argc == 0 {
             return;
         }
+        let mut argv8 = [ptr::null_mut(); 8];
+        argv8.copy_from_slice(&argv[..8]);
+        let argc8 = argc.min(8);
 
         if strcmp(argv[0], c"help".as_ptr()) == 0 {
             cli_print_help();
@@ -1364,17 +1387,17 @@ pub mod device {
         } else if strcmp(argv[0], c"lte".as_ptr()) == 0 {
             crate::lte_cli::device::cli_handle_lte(argc, &argv);
         } else if strcmp(argv[0], c"elrs".as_ptr()) == 0 {
-            crate::radio_cli::device::cli_handle_elrs(argc, &argv);
+            crate::radio_cli::device::cli_handle_elrs(argc8, &argv8);
         } else if strcmp(argv[0], c"rc".as_ptr()) == 0 {
-            crate::radio_cli::device::cli_handle_rc(argc, &argv);
+            crate::radio_cli::device::cli_handle_rc(argc8, &argv8);
         } else if strcmp(argv[0], c"ism".as_ptr()) == 0 {
-            crate::radio_cli::device::cli_handle_ism(argc, &argv);
+            crate::radio_cli::device::cli_handle_ism(argc8, &argv8);
         } else if strcmp(argv[0], c"dect".as_ptr()) == 0 {
-            crate::radio_cli::device::cli_handle_dect(argc, &argv);
+            crate::radio_cli::device::cli_handle_dect(argc8, &argv8);
         } else if strcmp(argv[0], c"ntn".as_ptr()) == 0 {
-            crate::radio_cli::device::cli_handle_ntn(argc, &argv);
+            crate::radio_cli::device::cli_handle_ntn(argc8, &argv8);
         } else if strcmp(argv[0], c"dvbt".as_ptr()) == 0 {
-            crate::radio_cli::device::cli_handle_dvbt(argc, &argv);
+            crate::radio_cli::device::cli_handle_dvbt(argc8, &argv8);
         } else if strcmp(argv[0], c"reboot".as_ptr()) == 0 {
             printf(c"rebooting...\n".as_ptr());
             bindings::vTaskDelay(pd_ms_to_ticks(100));

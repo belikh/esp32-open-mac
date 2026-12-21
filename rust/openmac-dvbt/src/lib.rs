@@ -44,8 +44,8 @@ pub use band::{
     Hierarchy,
 };
 pub use cofdm::{
-    invert_q, invert_q_slice, CpSyncResult, DvbtDemod, PilotEstimator, CONTINUAL_PILOTS_2K,
-    CONTINUAL_PILOTS_8K, TPS_CARRIERS_2K, TPS_CARRIERS_8K,
+    invert_q, invert_q_slice, scale_to_iq16_dac10, CpSyncResult, DvbtDemod, PilotEstimator,
+    CONTINUAL_PILOTS_2K, CONTINUAL_PILOTS_8K, TPS_CARRIERS_2K, TPS_CARRIERS_8K,
 };
 #[cfg(any(test, feature = "tx-lab"))]
 pub use cofdm::DvbtMod;

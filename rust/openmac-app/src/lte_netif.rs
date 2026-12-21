@@ -301,6 +301,21 @@ impl LteNetifSink {
         }
         self.dl_ring.pop_into(out)
     }
+
+    /// Validates a downlink IPv4 packet against the active bearer and increments `dl_packets`
+    /// without pushing a copy into `dl_ring` (used when injecting directly into a started netif).
+    pub fn accept_dl_direct(&mut self, packet: &[u8]) -> LteResult<()> {
+        let Some(bearer) = self.state.bearer else {
+            self.state.dl_drops = self.state.dl_drops.saturating_add(1);
+            return Err(LteError::InvalidState);
+        };
+        if let Err(e) = validate_ipv4_packet(packet, bearer.mtu) {
+            self.state.dl_drops = self.state.dl_drops.saturating_add(1);
+            return Err(e);
+        }
+        self.state.dl_packets = self.state.dl_packets.saturating_add(1);
+        Ok(())
+    }
 }
 
 impl IpSink for LteNetifSink {
@@ -338,6 +353,8 @@ pub mod device {
     use core::mem;
     use core::ptr;
     use core::slice;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use openmac_idf_sys::rtos::Spinlock;
     use openmac_lte::stack::traits::{BearerInfo, IpSink};
     use openmac_lte::{LteError, LteResult};
 
@@ -346,6 +363,12 @@ pub mod device {
 
     extern "C" {
         fn heap_caps_calloc(nmemb: usize, size: usize, caps: u32) -> *mut c_void;
+        fn esp_netif_destroy(esp_netif: *mut bindings::esp_netif_t);
+        fn esp_netif_set_dns_info(
+            esp_netif: *mut bindings::esp_netif_t,
+            type_: bindings::esp_netif_dns_type_t,
+            dns: *mut bindings::esp_netif_dns_info_t,
+        ) -> bindings::esp_err_t;
     }
 
     #[repr(C)]
@@ -361,12 +384,16 @@ pub mod device {
         stack: *const bindings::esp_netif_netstack_config_t,
     }
 
+    // Guards shared LTE netif state, `S_LTE_SINK`, and `S_LTE_TX_SCRATCH` across tasks.
+    static S_LTE_LOCK: Spinlock = Spinlock::new();
     static S_LTE_NETIF: SyncCell<*mut bindings::esp_netif_t> = SyncCell::new(ptr::null_mut());
+    static S_LWIP_NETIF: SyncCell<*mut bindings::netif> = SyncCell::new(ptr::null_mut());
     static S_LTE_DRIVER: SyncCell<*mut LteNetifDriver> = SyncCell::new(ptr::null_mut());
     // Allocated once in PSRAM on ESP32-S3 so the 12 KiB RX/TX rings consume zero internal DRAM.
     static S_LTE_SINK: SyncCell<*mut LteNetifSink> = SyncCell::new(ptr::null_mut());
     // 1500 B PSRAM scratch buffer used by `lte_lwip_output` to linearise chained pbufs without stack bloat.
     static S_LTE_TX_SCRATCH: SyncCell<*mut u8> = SyncCell::new(ptr::null_mut());
+    static S_LTE_TX_SCRATCH_BUSY: AtomicBool = AtomicBool::new(false);
 
     // Raw L3 IPv4 lwIP vanilla netstack (`no PPP`, `no Ethernet/ARP`).
     // Must stay `'static` because `esp_netif_new` retains the pointer.
@@ -403,6 +430,37 @@ pub mod device {
         (netif as *mut u8).add(offset) as *mut T
     }
 
+    unsafe fn ensure_tx_scratch() -> *mut u8 {
+        S_LTE_LOCK.enter();
+        let cur = *S_LTE_TX_SCRATCH.get();
+        S_LTE_LOCK.exit();
+        if !cur.is_null() {
+            return cur;
+        }
+        let mut alloc =
+            heap_caps_calloc(1, super::LTE_NETIF_MTU_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+                as *mut u8;
+        if alloc.is_null() {
+            alloc = calloc(1, super::LTE_NETIF_MTU_MAX) as *mut u8;
+        }
+        if alloc.is_null() {
+            return ptr::null_mut();
+        }
+        S_LTE_LOCK.enter();
+        let existing = *S_LTE_TX_SCRATCH.get();
+        let winner = if existing.is_null() {
+            *S_LTE_TX_SCRATCH.get() = alloc;
+            alloc
+        } else {
+            existing
+        };
+        S_LTE_LOCK.exit();
+        if winner != alloc {
+            crate::util::free(alloc as *mut c_void);
+        }
+        winner
+    }
+
     unsafe extern "C" fn lte_lwip_output(
         netif: *mut bindings::netif,
         p: *mut bindings::pbuf,
@@ -421,37 +479,49 @@ pub mod device {
         if esp_netif.is_null() {
             return bindings::APP_ERR_IF as bindings::err_t;
         }
-        let mut scratch = *S_LTE_TX_SCRATCH.get();
+        let scratch = ensure_tx_scratch();
         if scratch.is_null() {
-            scratch = heap_caps_calloc(1, super::LTE_NETIF_MTU_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-                as *mut u8;
-            if scratch.is_null() {
-                scratch = calloc(1, super::LTE_NETIF_MTU_MAX) as *mut u8;
+            return bindings::APP_ERR_MEM as bindings::err_t;
+        }
+        if S_LTE_TX_SCRATCH_BUSY
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return bindings::APP_ERR_MEM as bindings::err_t;
+        }
+        let copied =
+            bindings::pbuf_copy_partial(p, scratch as *mut c_void, tot_len as u16, 0) as usize;
+        let rc = if copied != tot_len {
+            bindings::APP_ERR_IF as bindings::err_t
+        } else {
+            match bindings::esp_netif_transmit(esp_netif, scratch as *mut c_void, tot_len) {
+                bindings::APP_ESP_OK => bindings::APP_ERR_OK as bindings::err_t,
+                bindings::APP_ESP_ERR_NO_MEM => bindings::APP_ERR_MEM as bindings::err_t,
+                _ => bindings::APP_ERR_IF as bindings::err_t,
             }
-            if scratch.is_null() {
-                return bindings::APP_ERR_MEM as bindings::err_t;
-            }
-            *S_LTE_TX_SCRATCH.get() = scratch;
-        }
-        let copied = bindings::pbuf_copy_partial(p, scratch as *mut c_void, tot_len as u16, 0) as usize;
-        if copied != tot_len {
-            return bindings::APP_ERR_IF as bindings::err_t;
-        }
-        match bindings::esp_netif_transmit(esp_netif, scratch as *mut c_void, tot_len) {
-            bindings::APP_ESP_OK => bindings::APP_ERR_OK as bindings::err_t,
-            bindings::APP_ESP_ERR_NO_MEM => bindings::APP_ERR_MEM as bindings::err_t,
-            _ => bindings::APP_ERR_IF as bindings::err_t,
-        }
+        };
+        S_LTE_TX_SCRATCH_BUSY.store(false, Ordering::Release);
+        rc
     }
 
     unsafe extern "C" fn lte_lwip_init(netif: *mut bindings::netif) -> bindings::err_t {
         if netif.is_null() {
             return bindings::APP_ERR_IF as bindings::err_t;
         }
+        S_LTE_LOCK.enter();
+        *S_LWIP_NETIF.get() = netif;
+        let sink = *S_LTE_SINK.get();
+        let mtu = if !sink.is_null() && (*sink).state.mtu() > 0 {
+            (*sink).state.mtu()
+        } else {
+            super::LTE_NETIF_MTU_MAX as u16
+        };
+        S_LTE_LOCK.exit();
+
         let name = netif_field_ptr::<[c_char; 2]>(netif, bindings::APP_NETIF_NAME_OFF);
         (*name)[0] = b'l' as c_char;
         (*name)[1] = b't' as c_char;
-        *netif_field_ptr::<u16>(netif, bindings::APP_NETIF_MTU_OFF) = super::LTE_NETIF_MTU_MAX as u16;
+        *netif_field_ptr::<u16>(netif, bindings::APP_NETIF_MTU_OFF) = mtu;
         *netif_field_ptr::<bindings::netif_output_fn>(netif, bindings::APP_NETIF_OUTPUT_OFF) =
             Some(lte_lwip_output);
         *netif_field_ptr::<bindings::netif_linkoutput_fn>(
@@ -534,7 +604,9 @@ pub mod device {
     }
 
     unsafe fn ensure_sink() -> *mut LteNetifSink {
+        S_LTE_LOCK.enter();
         let cur = *S_LTE_SINK.get();
+        S_LTE_LOCK.exit();
         if !cur.is_null() {
             return cur;
         }
@@ -551,8 +623,20 @@ pub mod device {
         (*sink).state = LteBearerState::new();
         (*sink).dl_ring.clear();
         (*sink).ul_ring.clear();
-        *S_LTE_SINK.get() = sink;
-        sink
+
+        S_LTE_LOCK.enter();
+        let existing = *S_LTE_SINK.get();
+        let winner = if existing.is_null() {
+            *S_LTE_SINK.get() = sink;
+            sink
+        } else {
+            existing
+        };
+        S_LTE_LOCK.exit();
+        if winner != sink {
+            crate::util::free(raw);
+        }
+        winner
     }
 
     unsafe extern "C" fn lte_driver_transmit(
@@ -560,23 +644,26 @@ pub mod device {
         buffer: *mut c_void,
         len: usize,
     ) -> bindings::esp_err_t {
+        S_LTE_LOCK.enter();
         let sink = *S_LTE_SINK.get();
-        if sink.is_null() {
-            return bindings::APP_ESP_ERR_INVALID_STATE;
-        }
-        if buffer.is_null() || len == 0 {
+        let rc = if sink.is_null() {
+            bindings::APP_ESP_ERR_INVALID_STATE
+        } else if buffer.is_null() || len == 0 {
             (*sink).state.ul_drops = (*sink).state.ul_drops.saturating_add(1);
-            return bindings::APP_ESP_ERR_INVALID_ARG;
-        }
-        // `_g_esp_netif_netstack` is raw L3 IPv4 (`lte_lwip_init`/`lte_lwip_output`);
-        // `queue_ul_ipv4` still enforces valid IPv4 header + MTU bounds.
-        let pkt = slice::from_raw_parts(buffer as *const u8, len);
-        match (*sink).queue_ul_ipv4(pkt) {
-            Ok(()) => bindings::APP_ESP_OK,
-            Err(LteError::InvalidState) => bindings::APP_ESP_ERR_INVALID_STATE,
-            Err(LteError::InvalidArg) => bindings::APP_ESP_ERR_INVALID_ARG,
-            Err(_) => bindings::APP_ESP_ERR_NO_MEM,
-        }
+            bindings::APP_ESP_ERR_INVALID_ARG
+        } else {
+            // `_g_esp_netif_netstack` is raw L3 IPv4 (`lte_lwip_init`/`lte_lwip_output`);
+            // `queue_ul_ipv4` still enforces valid IPv4 header + MTU bounds.
+            let pkt = slice::from_raw_parts(buffer as *const u8, len);
+            match (*sink).queue_ul_ipv4(pkt) {
+                Ok(()) => bindings::APP_ESP_OK,
+                Err(LteError::InvalidState) => bindings::APP_ESP_ERR_INVALID_STATE,
+                Err(LteError::InvalidArg) => bindings::APP_ESP_ERR_INVALID_ARG,
+                Err(_) => bindings::APP_ESP_ERR_NO_MEM,
+            }
+        };
+        S_LTE_LOCK.exit();
+        rc
     }
 
     unsafe extern "C" fn lte_driver_transmit_wrap(
@@ -616,13 +703,18 @@ pub mod device {
         if sink.is_null() {
             return bindings::APP_ESP_ERR_NO_MEM;
         }
-        if !(*S_LTE_NETIF.get()).is_null() {
+        S_LTE_LOCK.enter();
+        let already = !(*S_LTE_NETIF.get()).is_null();
+        S_LTE_LOCK.exit();
+        if already {
             return bindings::APP_ESP_OK;
         }
         let existing = bindings::esp_netif_get_handle_from_ifkey(c"OPENMAC_LTE".as_ptr());
         if !existing.is_null() {
+            S_LTE_LOCK.enter();
             *S_LTE_NETIF.get() = existing;
             (*sink).state.initialised = true;
+            S_LTE_LOCK.exit();
             return bindings::APP_ESP_OK;
         }
 
@@ -654,6 +746,7 @@ pub mod device {
 
         let driver = calloc(1, mem::size_of::<LteNetifDriver>()) as *mut LteNetifDriver;
         if driver.is_null() {
+            esp_netif_destroy(netif);
             return bindings::APP_ESP_ERR_NO_MEM;
         }
         (*driver).base.post_attach = Some(lte_driver_post_attach);
@@ -662,43 +755,62 @@ pub mod device {
         let err = bindings::esp_netif_attach(netif, driver as *mut c_void);
         if err != bindings::APP_ESP_OK {
             crate::util::free(driver as *mut c_void);
+            esp_netif_destroy(netif);
             return err;
         }
 
         let zero_ip: bindings::esp_netif_ip_info_t = mem::zeroed();
         let _ = bindings::esp_netif_set_ip_info(netif, &zero_ip);
 
+        S_LTE_LOCK.enter();
         *S_LTE_NETIF.get() = netif;
         *S_LTE_DRIVER.get() = driver;
         (*sink).state.initialised = true;
+        S_LTE_LOCK.exit();
         bindings::APP_ESP_OK
     }
 
     /// Returns whether `lte0` has been initialised.
     pub unsafe fn lte_netif_is_inited() -> bool {
-        !(*S_LTE_NETIF.get()).is_null()
+        S_LTE_LOCK.enter();
+        let res = !(*S_LTE_NETIF.get()).is_null();
+        S_LTE_LOCK.exit();
+        res
     }
 
     /// Returns whether a real EPS bearer is currently attached to `lte0`.
     pub unsafe fn lte_netif_has_bearer() -> bool {
+        S_LTE_LOCK.enter();
         let sink = *S_LTE_SINK.get();
-        !sink.is_null() && (*sink).state.is_up()
+        let up = !sink.is_null() && (*sink).state.is_up();
+        S_LTE_LOCK.exit();
+        up
     }
 
-    /// Attaches a real EPS bearer to `lte0`, updates `esp_netif` IPv4 info, and starts the link.
+    /// Attaches a real EPS bearer to `lte0`, updates `esp_netif` IPv4/DNS/MTU info, and starts the link.
     pub unsafe fn lte_netif_attach_bearer(bearer: BearerInfo) -> bindings::esp_err_t {
         let init_err = lte_netif_init();
         if init_err != bindings::APP_ESP_OK {
             return init_err;
         }
+        S_LTE_LOCK.enter();
         let sink = *S_LTE_SINK.get();
+        let netif = *S_LTE_NETIF.get();
+        let drv = *S_LTE_DRIVER.get();
+        let attach_res = if sink.is_null() {
+            Err(LteError::BufferTooSmall)
+        } else {
+            (*sink).attach_bearer(bearer)
+        };
+        let was_started = !drv.is_null() && (*drv).started;
+        S_LTE_LOCK.exit();
+
         if sink.is_null() {
             return bindings::APP_ESP_ERR_NO_MEM;
         }
-        if (*sink).attach_bearer(bearer).is_err() {
+        if attach_res.is_err() {
             return bindings::APP_ESP_ERR_INVALID_ARG;
         }
-        let netif = *S_LTE_NETIF.get();
         if !netif.is_null() {
             let mut ip_info: bindings::esp_netif_ip_info_t = mem::zeroed();
             ip_info.ip.addr = u32::from_ne_bytes(bearer.ipv4);
@@ -706,11 +818,21 @@ pub mod device {
             ip_info.netmask.addr = u32::from_ne_bytes([255, 255, 255, 0]);
             let err = bindings::esp_netif_set_ip_info(netif, &ip_info);
             if err != bindings::APP_ESP_OK {
+                S_LTE_LOCK.enter();
                 (*sink).detach_bearer();
+                S_LTE_LOCK.exit();
                 return err;
             }
-            let drv = *S_LTE_DRIVER.get();
-            if !drv.is_null() && !(*drv).started {
+            if bearer.dns1 != [0, 0, 0, 0] {
+                let mut dns_info: bindings::esp_netif_dns_info_t = mem::zeroed();
+                dns_info.ip.u_addr.ip4.addr = u32::from_ne_bytes(bearer.dns1);
+                let _ = esp_netif_set_dns_info(
+                    netif,
+                    bindings::esp_netif_dns_type_t_ESP_NETIF_DNS_MAIN,
+                    &mut dns_info,
+                );
+            }
+            if !drv.is_null() && !was_started {
                 bindings::esp_netif_action_start(
                     netif as *mut c_void,
                     ptr::null(),
@@ -723,23 +845,42 @@ pub mod device {
                     0,
                     ptr::null_mut(),
                 );
+                S_LTE_LOCK.enter();
                 (*drv).started = true;
+                S_LTE_LOCK.exit();
+            }
+            S_LTE_LOCK.enter();
+            let lwip_netif = *S_LWIP_NETIF.get();
+            S_LTE_LOCK.exit();
+            if !lwip_netif.is_null() {
+                *netif_field_ptr::<u16>(lwip_netif, bindings::APP_NETIF_MTU_OFF) = bearer.mtu;
             }
         }
         bindings::APP_ESP_OK
     }
 
-    /// Validates, queues, and injects a downlink raw IPv4 packet straight into the `lte0` lwIP
-    /// raw L3 netstack when a bearer is attached and started (returns `Err` when detached).
+    /// Validates and delivers a downlink raw IPv4 packet straight into the `lte0` lwIP
+    /// raw L3 netstack when a bearer is attached and started (or buffers into `dl_ring`
+    /// when queued-only / not yet started). Returns `Err` when detached or invalid.
     pub unsafe fn lte_netif_deliver_dl_ipv4(packet: &[u8]) -> LteResult<()> {
+        S_LTE_LOCK.enter();
         let sink = *S_LTE_SINK.get();
         if sink.is_null() {
+            S_LTE_LOCK.exit();
             return Err(LteError::InvalidState);
         }
-        (*sink).on_dl_ipv4(packet)?;
         let netif = *S_LTE_NETIF.get();
         let drv = *S_LTE_DRIVER.get();
-        if !netif.is_null() && !drv.is_null() && (*drv).started {
+        let direct = !netif.is_null() && !drv.is_null() && (*drv).started;
+        let res = if direct {
+            (*sink).accept_dl_direct(packet)
+        } else {
+            (*sink).on_dl_ipv4(packet)
+        };
+        S_LTE_LOCK.exit();
+
+        res?;
+        if direct {
             let _ = bindings::esp_netif_receive(
                 netif,
                 packet.as_ptr() as *mut c_void,
@@ -752,34 +893,46 @@ pub mod device {
 
     /// Drains the oldest queued downlink raw IPv4 packet into `out`.
     pub unsafe fn lte_netif_poll_dl_ipv4(out: &mut [u8]) -> LteResult<Option<usize>> {
+        S_LTE_LOCK.enter();
         let sink = *S_LTE_SINK.get();
-        if sink.is_null() {
-            return Ok(None);
-        }
-        (*sink).pop_dl_ipv4(out)
+        let res = if sink.is_null() {
+            Ok(None)
+        } else {
+            (*sink).pop_dl_ipv4(out)
+        };
+        S_LTE_LOCK.exit();
+        res
     }
 
     /// Polls an uplink IPv4 packet queued by `lte_driver_transmit` (`Ok(None)` when detached/empty).
     pub unsafe fn lte_netif_poll_ul_ipv4(out: &mut [u8]) -> LteResult<Option<usize>> {
+        S_LTE_LOCK.enter();
         let sink = *S_LTE_SINK.get();
-        if sink.is_null() {
-            return Ok(None);
-        }
-        (*sink).poll_ul_ipv4(out)
+        let res = if sink.is_null() {
+            Ok(None)
+        } else {
+            (*sink).poll_ul_ipv4(out)
+        };
+        S_LTE_LOCK.exit();
+        res
     }
 
     /// Detaches any active bearer, flushes both rings, and resets `lte0` to `down` / `0.0.0.0`.
     pub unsafe fn lte_netif_detach_bearer() {
+        S_LTE_LOCK.enter();
         let sink = *S_LTE_SINK.get();
         if !sink.is_null() {
             (*sink).detach_bearer();
         }
         let netif = *S_LTE_NETIF.get();
+        let drv = *S_LTE_DRIVER.get();
+        let was_started = !drv.is_null() && (*drv).started;
+        S_LTE_LOCK.exit();
+
         if !netif.is_null() {
             let zero_ip: bindings::esp_netif_ip_info_t = mem::zeroed();
             let _ = bindings::esp_netif_set_ip_info(netif, &zero_ip);
-            let drv = *S_LTE_DRIVER.get();
-            if !drv.is_null() && (*drv).started {
+            if !drv.is_null() && was_started {
                 bindings::esp_netif_action_disconnected(
                     netif as *mut c_void,
                     ptr::null(),
@@ -792,29 +945,40 @@ pub mod device {
                     0,
                     ptr::null_mut(),
                 );
+                S_LTE_LOCK.enter();
                 (*drv).started = false;
+                *S_LWIP_NETIF.get() = ptr::null_mut();
+                S_LTE_LOCK.exit();
             }
         }
     }
 
     /// Prints honest `lte0` link, bearer, IP, queue depth, and drop-counter status.
     pub unsafe fn lte_netif_print_status() {
+        S_LTE_LOCK.enter();
         let netif = *S_LTE_NETIF.get();
         let sink = *S_LTE_SINK.get();
-        if netif.is_null() || sink.is_null() {
+        let snap = if netif.is_null() || sink.is_null() {
+            None
+        } else {
+            let sink_ref = &*sink;
+            Some((sink_ref.state, sink_ref.dl_queued(), sink_ref.ul_queued()))
+        };
+        S_LTE_LOCK.exit();
+
+        let Some((state, dl_q, ul_q)) = snap else {
             printf(
                 c"lte netif: if=lte0 inited=0 state=down bearer=none ip=0.0.0.0 gw=0.0.0.0 (no bearer attached; rx-only)\n"
                     .as_ptr(),
             );
             return;
-        }
-        let sink_ref = &*sink;
+        };
         let mut ip: bindings::esp_netif_ip_info_t = mem::zeroed();
         let _ = bindings::esp_netif_get_ip_info(netif, &mut ip);
         let (i0, i1, i2, i3) = ip4_octets(ip.ip.addr);
         let (g0, g1, g2, g3) = ip4_octets(ip.gw.addr);
-        let up = bindings::esp_netif_is_netif_up(netif) && sink_ref.state.is_up();
-        let bearer_id: c_int = match sink_ref.state.bearer {
+        let up = bindings::esp_netif_is_netif_up(netif) && state.is_up();
+        let bearer_id: c_int = match state.bearer {
             Some(BearerInfo { eps_bearer_id, .. }) => eps_bearer_id as c_int,
             None => -1,
         };
@@ -823,15 +987,15 @@ pub mod device {
                 .as_ptr(),
             if up { c"up".as_ptr() } else { c"down".as_ptr() },
             bearer_id,
-            sink_ref.state.mtu() as c_uint,
+            state.mtu() as c_uint,
             i0, i1, i2, i3,
             g0, g1, g2, g3,
-            sink_ref.state.dl_packets as c_ulong,
-            sink_ref.state.ul_packets as c_ulong,
-            sink_ref.dl_queued() as c_ulong,
-            sink_ref.ul_queued() as c_ulong,
-            sink_ref.state.dl_drops as c_ulong,
-            sink_ref.state.ul_drops as c_ulong,
+            state.dl_packets as c_ulong,
+            state.ul_packets as c_ulong,
+            dl_q as c_ulong,
+            ul_q as c_ulong,
+            state.dl_drops as c_ulong,
+            state.ul_drops as c_ulong,
         );
     }
 
@@ -1034,5 +1198,31 @@ mod tests {
         sink.on_dl_ipv4(&overflow).unwrap();
         let wn = sink.pop_dl_ipv4(&mut buf).unwrap().expect("wrapped dl");
         assert_eq!(&buf[..wn], overflow.as_slice());
+    }
+
+    #[test]
+    fn direct_dl_delivery_does_not_leak_dl_ring() {
+        let mut sink = LteNetifSink::new();
+        let pkt = make_ipv4_pkt(64, 0x33);
+
+        // Detached direct delivery must fail and bump dl_drops.
+        assert_eq!(sink.accept_dl_direct(&pkt), Err(LteError::InvalidState));
+        assert_eq!(sink.state.dl_drops, 1);
+
+        sink.attach_bearer(test_bearer(1400)).unwrap();
+
+        // Oversized packet must fail without incrementing dl_packets.
+        let oversized = make_ipv4_pkt(1401, 0x11);
+        assert_eq!(sink.accept_dl_direct(&oversized), Err(LteError::InvalidArg));
+        assert_eq!(sink.state.dl_packets, 0);
+        assert_eq!(sink.state.dl_drops, 2);
+
+        // Delivering well past LTE_NETIF_RING_CAP directly must never wedge dl_ring.
+        for i in 0..(LTE_NETIF_RING_CAP * 5) {
+            let p = make_ipv4_pkt(40 + (i % 16), i as u8);
+            sink.accept_dl_direct(&p).unwrap();
+        }
+        assert_eq!(sink.state.dl_packets, (LTE_NETIF_RING_CAP * 5) as u32);
+        assert_eq!(sink.dl_queued(), 0);
     }
 }

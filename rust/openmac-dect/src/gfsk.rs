@@ -23,8 +23,10 @@ pub const DECT_BT_X10: u8 = 5;
 /// Errors returned by DECT GFSK routines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DectGfskError {
-    /// Sample rate is below `2 * 1_152_000` Hz.
+    /// Sample rate is zero or below `2 * 1_152_000` Hz.
     SampleRateTooLow,
+    /// Modulation amplitude must be strictly positive (`> 0`).
+    InvalidAmplitude,
     /// Input IQ slice is too short for discrimination.
     InputTooShort,
     /// Output buffer is too small.
@@ -43,13 +45,20 @@ pub struct DectGfskConfig {
 impl DectGfskConfig {
     /// Validate and construct a DECT GFSK configuration.
     pub fn new(sample_rate_hz: u32, invert_q: bool) -> Result<Self, DectGfskError> {
-        if sample_rate_hz < DECT_BIT_RATE_BPS.saturating_mul(2) {
-            return Err(DectGfskError::SampleRateTooLow);
-        }
-        Ok(Self {
+        let cfg = Self {
             sample_rate_hz,
             invert_q,
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate that `sample_rate_hz` is non-zero and meets the minimum `2 * 1.152 Mbit/s` rate.
+    pub fn validate(&self) -> Result<(), DectGfskError> {
+        if self.sample_rate_hz == 0 || self.sample_rate_hz < DECT_BIT_RATE_BPS.saturating_mul(2) {
+            return Err(DectGfskError::SampleRateTooLow);
+        }
+        Ok(())
     }
 
     /// Samples per bit (`sample_rate_hz / 1_152_000`).
@@ -218,6 +227,7 @@ impl DectGfskDemodulator {
         use_gardner: bool,
         out_bits: &mut [u8],
     ) -> Result<DectDemodStats, DectGfskError> {
+        self.cfg.validate()?;
         let sps = self.cfg.samples_per_bit();
         if iq.len() < (sps * 2.0) as usize + 2 || out_bits.is_empty() {
             return Err(DectGfskError::InputTooShort);
@@ -335,6 +345,10 @@ pub fn modulate_bits_scaled(
     out: &mut [IqSample],
 ) -> Result<usize, DectGfskError> {
     let _ = token;
+    cfg.validate()?;
+    if amplitude <= 0 {
+        return Err(DectGfskError::InvalidAmplitude);
+    }
     if bits.is_empty() {
         return Ok(0);
     }
@@ -354,7 +368,8 @@ pub fn modulate_bits_scaled(
     for (idx, dst) in out[..total].iter_mut().enumerate() {
         let u = (idx as f32 + 0.5) * inv_fs * bit_rate;
         let center = u as isize;
-        let mut freq_norm = 0.0f32;
+        let mut freq_sum = 0.0f32;
+        let mut tap_sum = 0.0f32;
         for d in -2..=2 {
             let bi = center + d;
             let sym = if bi < 0 {
@@ -367,8 +382,11 @@ pub fn modulate_bits_scaled(
                 -1.0
             };
             let t = u - (bi as f32 + 0.5);
-            freq_norm += sym * 0.5 * (erf_f32(alpha * (t + 0.5)) - erf_f32(alpha * (t - 0.5)));
+            let g = 0.5 * (erf_f32(alpha * (t + 0.5)) - erf_f32(alpha * (t - 0.5)));
+            freq_sum += sym * g;
+            tap_sum += g;
         }
+        let freq_norm = if tap_sum > 1e-6 { freq_sum / tap_sum } else { freq_sum };
         phase += dphase_scale * freq_norm;
         if phase > PI {
             phase -= TAU;

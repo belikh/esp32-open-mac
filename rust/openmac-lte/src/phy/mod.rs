@@ -7,7 +7,8 @@
 //! - [`viterbi`]: CRC-16, rate-1/3 `TBCC` (`K = 7`), sub-block interleaver, circular rate matcher & Viterbi.
 //! - [`turbo`]: CRC-24A/B, QPP interleaver, rate-1/3 Turbo encoder, windowed Max-Log-MAP decoder.
 //! - [`pbch`]: `PBCH/MIB` encoder, direct `1.0 ms` subframe-0 decoder, and multi-ms stream scanner.
-//! - [`pdcch_pdsch`]: `PCFICH`, `PHICH` REG avoidance, `PDCCH` (`DCI 1A/1C`), `PDSCH` QPSK/16QAM -> TB.
+//! - [`pdcch_pdsch`]: `PCFICH`, `PHICH` REG avoidance, `PDCCH` (`DCI 0/1A/1C`, FDD & TDD),
+//!   `PDSCH` QPSK/16QAM/64QAM multi-CB Turbo -> TB, TS 36.213 MCS/TBS tables, and TDD DwPTS.
 
 pub mod crs;
 pub mod fft;
@@ -38,12 +39,19 @@ pub use pbch::{
     SUBFRAME_SAMPLES_1P92M,
 };
 pub use pdcch_pdsch::{
-    blind_decode_pdcch, blind_decode_pdcch_with_regs, ceil_log2, cfi_to_ctrl_symbols, dci_1a_len_fdd,
-    dci_1c_len, decode_dl_subframe_tb, decode_pcfich, decode_pdsch_from_llrs, decode_riv,
-    demap_16qam_soft, demap_pdsch_llrs, demap_qpsk_soft, encode_dci_bits, encode_dl_sib_subframe,
-    encode_pcfich_symbols, encode_riv, num_phich_groups, parse_dci_bits, pcfich_c_init,
-    pcfich_reg_starts, DciFormat, DciGrant, Modulation, PdcchRegCoord, TransportBlockMeta,
+    blind_decode_pdcch, blind_decode_pdcch_with_regs, ceil_log2, cfi_to_ctrl_symbols, dci_0_1a_len,
+    dci_1a_len_fdd, dci_1c_len, decode_dci_0, decode_dl_data_subframe, decode_dl_subframe_tb,
+    decode_pcfich, decode_pdcch_grants, decode_pdsch_from_llrs, decode_pdsch_tb, decode_riv,
+    demap_16qam_soft, demap_64qam_soft, demap_pdsch_llrs, demap_pdsch_llrs_4port,
+    demap_pdsch_llrs_4port_with_syms, demap_pdsch_llrs_with_syms, demap_qpsk_soft,
+    dl_code_block_geometry, encode_dci_0, encode_dci_1a_duplex, encode_dci_bits,
+    encode_dl_data_subframe, encode_dl_sib_subframe, encode_pcfich_symbols, encode_pdcch_dci,
+    encode_riv, lookup_tbs_bits, map_64qam_symbol, map_bits_to_symbols, mcs_to_mod_itbs_dl,
+    mcs_to_mod_itbs_ul, num_phich_groups, parse_dci_1a_duplex, parse_dci_bits, pcfich_c_init,
+    pcfich_reg_starts, tdd_subframe_kind, Dci0Grant, DciFormat, DciGrant, DecodedDci,
+    DlCodeBlockGeometry, Modulation, PdcchRegCoord, TddSubframeKind, TransportBlockMeta,
     CFI_CODEWORDS, DCI_1C_TBS_TABLE, P_RNTI, SI_RNTI, TBS_NPRB6_TABLE,
+    TDD_DWPTS_SYMBOLS_NORMAL_CP,
 };
 pub use turbo::{
     crc24_bits, crc24_bytes, crc24a_bits, crc24a_bytes, crc24b_bits, crc24b_bytes,

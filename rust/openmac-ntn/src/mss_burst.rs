@@ -388,6 +388,68 @@ fn sample_lerp_iq(buf: &[Iq16], idx: f64, invert_q: bool) -> (f32, f32) {
     (re0 + (re1 - re0) * frac, im0 + (im1 - im0) * frac)
 }
 
+/// Evaluate a Root-Raised-Cosine (RRC) impulse response with roll-off `alpha` at
+/// symbol-normalised time offset `u = t / T_sym`.
+#[inline]
+fn rrc_impulse(u: f32, alpha: f32) -> f32 {
+    use core::f32::consts::PI;
+    let au = if u < 0.0 { -u } else { u };
+    if au < 1e-6 {
+        return 1.0 - alpha + (4.0 * alpha / PI);
+    }
+    let four_au = 4.0 * alpha * au;
+    if (four_au - 1.0).abs() < 1e-4 {
+        let angle = PI / (4.0 * alpha);
+        let (s, c) = sin_cos_f32(angle);
+        return (alpha / sqrt_f32(2.0)) * ((1.0 + 2.0 / PI) * s + (1.0 - 2.0 / PI) * c);
+    }
+    let (s1, _) = sin_cos_f32(PI * u * (1.0 - alpha));
+    let (_, c2) = sin_cos_f32(PI * u * (1.0 + alpha));
+    let num = s1 + 4.0 * alpha * u * c2;
+    let den = PI * u * (1.0 - four_au * four_au);
+    num / den
+}
+
+/// RRC (`alpha = 0.4`, span `±2` symbols) Doppler-derotated matched-filter symbol sampler.
+#[allow(clippy::too_many_arguments)]
+fn sample_rrc_matched(
+    buf: &[Iq16],
+    center_idx: f64,
+    sps: f64,
+    ref_idx: f64,
+    inv_fs: f64,
+    f_hz: f64,
+    df_dt: f64,
+    invert_q: bool,
+) -> (f32, f32) {
+    const RRC_ALPHA: f32 = 0.4;
+    let half_w = (2.0 * sps) as isize;
+    let c_int = floor_f64(center_idx + 0.5) as isize;
+    let lo = (c_int - half_w).max(0) as usize;
+    let hi = ((c_int + half_w).min(buf.len() as isize - 1)).max(0) as usize;
+    let inv_sps = 1.0 / sps;
+    let mut acc_r = 0.0f32;
+    let mut acc_i = 0.0f32;
+    let mut w_sum = 0.0f32;
+    for n in lo..=hi {
+        let u = ((n as f64 - center_idx) * inv_sps) as f32;
+        let h = rrc_impulse(u, RRC_ALPHA);
+        let (re, im) = read_iq_norm(buf[n], invert_q);
+        let ph = phase_at(n as f64, ref_idx, inv_fs, f_hz, df_dt);
+        let (dr, di) = derotate(re, im, ph);
+        acc_r += dr * h;
+        acc_i += di * h;
+        w_sum += h;
+    }
+    if w_sum > 1e-6 {
+        (acc_r / w_sum, acc_i / w_sum)
+    } else {
+        let (re, im) = sample_lerp_iq(buf, center_idx, invert_q);
+        let ph = phase_at(center_idx, ref_idx, inv_fs, f_hz, df_dt);
+        derotate(re, im, ph)
+    }
+}
+
 #[inline]
 fn derotate(re: f32, im: f32, phase_rad: f32) -> (f32, f32) {
     let (s, c) = sin_cos_f32(-phase_rad);
@@ -549,7 +611,7 @@ pub fn demodulate_ira_burst(samples: &[Iq16], cfg: &MssModemConfig) -> NtnResult
     let est_uw_start = best_win_start as f64 + (pre_syms.saturating_sub(1)) as f64 * sps;
     let search_span = (8.0 * sps) as isize;
     let min_uw = (est_uw_start as isize - search_span).max(0) as usize;
-    let payload_end_margin = ((MSS_UW_SYMS + MSS_PAYLOAD_SYMS) as f64 * sps) as usize;
+    let payload_end_margin = ((MSS_UW_SYMS + MSS_PAYLOAD_SYMS - 1) as f64 * sps) as usize + 1;
     if samples.len() <= payload_end_margin {
         return Err(NtnError::SyncNotFound);
     }
@@ -568,9 +630,16 @@ pub fn demodulate_ira_burst(samples: &[Iq16], cfg: &MssModemConfig) -> NtnResult
         let mut energy = 0.0f32;
         for (k, &uw_bit) in MSS_UW_BPSK.iter().enumerate() {
             let idx = uw_start + k as f64 * sps;
-            let (re, im) = sample_lerp_iq(samples, idx, cfg.invert_q);
-            let ph = phase_at(idx, ref_idx, inv_fs, f_hz, df_dt);
-            let (dr, di) = derotate(re, im, ph);
+            let (dr, di) = sample_rrc_matched(
+                samples,
+                idx,
+                sps,
+                ref_idx,
+                inv_fs,
+                f_hz,
+                df_dt,
+                cfg.invert_q,
+            );
             energy += dr * dr + di * di;
             let s = uw_bit as f32;
             if k < MSS_UW_SYMS / 2 {
@@ -634,9 +703,16 @@ pub fn demodulate_ira_burst(samples: &[Iq16], cfg: &MssModemConfig) -> NtnResult
     // Step 3: Differential QPSK demodulation with decision-directed 2nd-order frequency loop.
     // Anchor prev_sym on the last UW symbol normalised by its known BPSK sign (+1).
     let last_uw_idx = best_uw_idx + (MSS_UW_SYMS - 1) as f64 * sps;
-    let (ur, ui) = sample_lerp_iq(samples, last_uw_idx, cfg.invert_q);
-    let uph = phase_at(last_uw_idx, ref_idx, inv_fs, f_est, drift_est);
-    let (mut prev_re, mut prev_im) = derotate(ur, ui, uph);
+    let (mut prev_re, mut prev_im) = sample_rrc_matched(
+        samples,
+        last_uw_idx,
+        sps,
+        ref_idx,
+        inv_fs,
+        f_est,
+        drift_est,
+        cfg.invert_q,
+    );
     let last_sign = MSS_UW_BPSK[MSS_UW_SYMS - 1] as f32;
     prev_re *= last_sign;
     prev_im *= last_sign;
@@ -656,9 +732,16 @@ pub fn demodulate_ira_burst(samples: &[Iq16], cfg: &MssModemConfig) -> NtnResult
         if idx >= samples.len() as f64 {
             return Err(NtnError::SyncNotFound);
         }
-        let (sr, si) = sample_lerp_iq(samples, idx, cfg.invert_q);
-        let ph = phase_at(idx, ref_idx, inv_fs, f_est, drift_est);
-        let (cr, ci) = derotate(sr, si, ph);
+        let (cr, ci) = sample_rrc_matched(
+            samples,
+            idx,
+            sps,
+            ref_idx,
+            inv_fs,
+            f_est,
+            drift_est,
+            cfg.invert_q,
+        );
 
         // Differential product: d = curr * conj(prev).
         let dr = cr * prev_re + ci * prev_im;
@@ -722,7 +805,8 @@ pub fn demodulate_ira_burst(samples: &[Iq16], cfg: &MssModemConfig) -> NtnResult
     })
 }
 
-/// Modulate a `RingAlertPayload` into an Iridium-style `25 ksym/s` DQPSK/QPSK simplex burst.
+/// Modulate a `RingAlertPayload` into an Iridium-style `25 ksym/s` DQPSK/QPSK simplex burst
+/// with Root-Raised-Cosine (`alpha = 0.4`) pulse shaping.
 ///
 /// Strictly gated behind `tx-lab` (or unit/integration tests) and requires a [`TxPermitToken`].
 #[cfg(any(test, feature = "tx-lab"))]
@@ -752,58 +836,32 @@ pub fn modulate_ira_burst(
         codewords[i] = bch31_21_encode(w)?;
     }
 
-    let amp = amplitude as f32;
-    let mut cur_phase = 0.0f32;
-    let mut prev_phase = 0.0f32;
-    let mut sym_idx = 0usize;
+    const MAX_BURST_SYMS: usize = PreambleLen::Long64.total_burst_symbols();
+    const RRC_ALPHA: f32 = 0.4;
+    const RRC_HALF_SPAN: isize = 4;
 
-    let emit_symbol = |target_phase: f32, start_phase: f32, s_idx: usize, dst: &mut [Iq16]| {
-        let n0 = crate::math::round_i64(s_idx as f64 * sps) as usize;
-        let n1 = crate::math::round_i64((s_idx + 1) as f64 * sps) as usize;
-        let span = n1.saturating_sub(n0).max(1);
-        let ramp = (span / 6).max(1);
-        // Shortest-arc phase ramp at the start of the symbol preserves constant envelope & zero ISI at centre.
-        let mut dp = target_phase - start_phase;
-        while dp > core::f32::consts::PI {
-            dp -= core::f32::consts::TAU;
-        }
-        while dp < -core::f32::consts::PI {
-            dp += core::f32::consts::TAU;
-        }
-        for (k, slot) in dst[n0..n1.min(out_len)].iter_mut().enumerate() {
-            let ph = if k < ramp && dp != 0.0 {
-                // Smooth half-cosine transition across the leading edge.
-                let t = (k as f32 + 0.5) / ramp as f32;
-                let w = 0.5 - 0.5 * sin_cos_f32(t * core::f32::consts::PI).1;
-                start_phase + dp * w
-            } else {
-                target_phase
-            };
-            let (s, c) = sin_cos_f32(ph);
-            let i_val = clamp_i16(amp * c);
-            let q_val = clamp_i16(if cfg.invert_q { -amp * s } else { amp * s });
-            *slot = Iq16::new(i_val, q_val);
-        }
-    };
+    // Build complex symbol stream on the stack (<= 200 symbols = 1.6 KiB, zero heap).
+    let mut syms = [(0.0f32, 0.0f32); MAX_BURST_SYMS];
+    let mut sym_idx = 0usize;
 
     // Tone preamble: unmodulated +1 (phase = 0).
     for _ in 0..pre_syms {
-        emit_symbol(0.0, prev_phase, sym_idx, output);
-        prev_phase = 0.0;
+        syms[sym_idx] = (1.0, 0.0);
         sym_idx += 1;
     }
 
     // BPSK Unique Word: +1 -> phase 0, -1 -> phase pi.
+    let mut cur_phase = 0.0f32;
     for &uw in &MSS_UW_BPSK {
         let ph = if uw > 0 { 0.0 } else { core::f32::consts::PI };
-        emit_symbol(ph, prev_phase, sym_idx, output);
-        prev_phase = ph;
+        let (s, c) = sin_cos_f32(ph);
+        syms[sym_idx] = (c, s);
         cur_phase = ph;
         sym_idx += 1;
     }
 
     // Differential QPSK payload: anchor symbol 0 on normalised UW reference (+1 phase = 0).
-    // Because the last UW symbol is +1 (phase 0), cur_phase is already aligned.
+    // Wrap `cur_phase` into `[-pi, pi]` on every symbol to prevent unbounded float growth.
     for sym_k in 0..MSS_PAYLOAD_SYMS {
         let bit_idx0 = sym_k * 2;
         let col0 = bit_idx0 / MSS_BCH_BLOCKS;
@@ -822,9 +880,48 @@ pub fn modulate_ira_burst(
             _ => -core::f32::consts::FRAC_PI_2,
         };
         cur_phase += step;
-        emit_symbol(cur_phase, prev_phase, sym_idx, output);
-        prev_phase = cur_phase;
+        while cur_phase > core::f32::consts::PI {
+            cur_phase -= core::f32::consts::TAU;
+        }
+        while cur_phase < -core::f32::consts::PI {
+            cur_phase += core::f32::consts::TAU;
+        }
+        let (s, c) = sin_cos_f32(cur_phase);
+        syms[sym_idx] = (c, s);
         sym_idx += 1;
+    }
+
+    // Normalise RRC taps so a continuous +1 preamble has steady-state amplitude `amplitude`.
+    let mut dc_gain = 0.0f32;
+    let mut k_dc = -RRC_HALF_SPAN;
+    while k_dc <= RRC_HALF_SPAN {
+        dc_gain += rrc_impulse(k_dc as f32, RRC_ALPHA);
+        k_dc += 1;
+    }
+    let scale = (amplitude as f32) / dc_gain;
+    let inv_sps = 1.0 / sps;
+
+    // Convolve symbols with truncated RRC (`alpha = 0.4`, span `±4` symbols).
+    for (n, slot) in output[..out_len].iter_mut().enumerate() {
+        let t_sym = (n as f64 + 0.5) * inv_sps - 0.5;
+        let center = floor_f64(t_sym + 0.5) as isize;
+        let lo = (center - RRC_HALF_SPAN).max(0);
+        let hi = (center + RRC_HALF_SPAN).min(total_syms as isize - 1);
+
+        let mut acc_i = 0.0f32;
+        let mut acc_q = 0.0f32;
+        let mut s = lo;
+        while s <= hi {
+            let u = (t_sym - s as f64) as f32;
+            let h = rrc_impulse(u, RRC_ALPHA);
+            let (si, sq) = syms[s as usize];
+            acc_i += si * h;
+            acc_q += sq * h;
+            s += 1;
+        }
+        let i_val = clamp_i16(acc_i * scale);
+        let q_val = clamp_i16(if cfg.invert_q { -acc_q * scale } else { acc_q * scale });
+        *slot = Iq16::new(i_val, q_val);
     }
 
     Ok(out_len)

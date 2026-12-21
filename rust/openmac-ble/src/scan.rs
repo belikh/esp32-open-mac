@@ -9,10 +9,10 @@ use openmac_idf_sys::rtos::Spinlock;
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 use crate::adv::{ensure_ble_task_started, BLE_ADV_ACCESS_ADDRESS, BLE_ADV_CRC_INIT};
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
-use crate::em::{CS_CNTL_RXBCN, CS_FORMAT_PASSIVE_SCAN};
+use crate::em::{BLE_PTI_SCAN, CS_CNTL_RXBCN, CS_FORMAT_PASSIVE_SCAN};
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 use crate::hw::{bd_addr_ref, ble_schedule_et, em_pools};
-use crate::hw::ble_hw_init;
+use crate::hw::{ble_hw_init, ble_notify_sched_task};
 
 pub const MAX_SCAN_DEVICES: usize = 16;
 pub const MAX_SCAN_NAME_LEN: usize = 28;
@@ -155,6 +155,8 @@ unsafe impl Sync for SyncTable {}
 static S_SCAN_LOCK: Spinlock = Spinlock::new();
 static S_SCAN_TABLE: SyncTable = SyncTable(UnsafeCell::new(ScanTable::new()));
 pub(crate) static S_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
+pub(crate) static S_SCAN_RECONFIG_PENDING: AtomicBool = AtomicBool::new(false);
 pub(crate) static S_SCAN_PKTS: AtomicU32 = AtomicU32::new(0);
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 static S_SCAN_CH_IDX: AtomicU8 = AtomicU8::new(0);
@@ -202,6 +204,8 @@ pub(crate) fn ingest_scan_rx(rxphadv: u16, rxchass: u16, raw: &[u8]) {
     }
 }
 
+/// Schedule one passive scan window on `CS[1]` from `ble_sched_task` on Core 0.
+/// Applies any staged `CS[1]` reconfiguration cleanly between scan events.
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 pub(crate) unsafe fn ble_scan_schedule_window(et_idx: usize, start_hs: u32) {
     const CH_HOP: [u16; 3] = [0x8025, 0x8026, 0x8027]; // ch 37, 38, 39
@@ -209,10 +213,13 @@ pub(crate) unsafe fn ble_scan_schedule_window(et_idx: usize, start_hs: u32) {
     if !pools.is_allocated() {
         return;
     }
+    if S_SCAN_RECONFIG_PENDING.swap(false, Ordering::AcqRel) {
+        configure_scan_cs(BLE_SCAN_WIN_HS);
+    }
     let ch_slot = (S_SCAN_CH_IDX.fetch_add(1, Ordering::Relaxed) as usize) % 3;
     let cs = &mut *pools.cs_mut(1);
     cs.set_hopcntl(CH_HOP[ch_slot]);
-    ble_schedule_et(et_idx, 1, start_hs, 0, BLE_SCAN_WIN_HS, 12);
+    ble_schedule_et(et_idx, 1, start_hs, 0, BLE_SCAN_WIN_HS, BLE_PTI_SCAN);
 }
 
 #[no_mangle]
@@ -229,11 +236,13 @@ pub unsafe extern "C" fn openmac_ble_scan_start() -> i32 {
         S_SCAN_LOCK.exit();
         S_SCAN_PKTS.store(0, Ordering::Release);
 
-        configure_scan_cs(BLE_SCAN_WIN_HS);
+        // Stage CS[1] setup for Core 0; never mutate live CS[1] from Core 1.
+        S_SCAN_RECONFIG_PENDING.store(true, Ordering::Release);
         if ensure_ble_task_started() != 0 {
             return -1;
         }
         S_SCAN_ACTIVE.store(true, Ordering::Release);
+        ble_notify_sched_task();
         0
     }
 
@@ -246,6 +255,7 @@ pub unsafe extern "C" fn openmac_ble_scan_start() -> i32 {
 #[no_mangle]
 pub extern "C" fn openmac_ble_scan_stop() {
     S_SCAN_ACTIVE.store(false, Ordering::Release);
+    ble_notify_sched_task();
 }
 
 #[no_mangle]

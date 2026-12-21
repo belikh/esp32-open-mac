@@ -443,7 +443,7 @@ fn viterbi_all_five_rates_with_errors() {
         let mut coded = vec![0u8; (n_info + 6) * 2];
         let mut enc_st = 0u8;
         let mut punc = 0usize;
-        let n_coded = conv_encode_punctured(rate, &info, 6, &mut enc_st, &mut punc, &mut coded);
+        let n_coded = conv_encode_punctured(rate, &info, 6, &mut enc_st, &mut punc, &mut coded).unwrap();
 
         let mut llrs: Vec<i16> =
             coded[..n_coded].iter().map(|&b| if b == 0 { 100 } else { -100 }).collect();
@@ -518,7 +518,8 @@ fn run_2k_cofdm_e2e(constellation: Constellation, rate: CodeRate, noise_std: f32
     let mut conv_state = 0u8;
     let mut punc_pos = 0usize;
     let n_coded =
-        conv_encode_punctured(rate, &info_bits, 0, &mut conv_state, &mut punc_pos, &mut coded_bits);
+        conv_encode_punctured(rate, &info_bits, 0, &mut conv_state, &mut punc_pos, &mut coded_bits)
+            .unwrap();
     assert!(n_coded >= 68 * coded_per_sym);
 
     // TPS frame encoded across all 68 symbols.
@@ -546,7 +547,7 @@ fn run_2k_cofdm_e2e(constellation: Constellation, rate: CodeRate, noise_std: f32
         let slice = &coded_bits[l * coded_per_sym..(l + 1) * coded_per_sym];
         bit_interleave(constellation, slice, &mut bit_int).unwrap();
         for q in 0..mode.data_carriers() {
-            mapped_syms[q] = qam_map(constellation, &bit_int[q * v..(q + 1) * v]);
+            mapped_syms[q] = qam_map(constellation, &bit_int[q * v..(q + 1) * v]).unwrap();
         }
         symbol_interleave(mode, l, &mapped_syms, &mut int_syms).unwrap();
         tx_mod
@@ -711,4 +712,53 @@ fn e2e_2k_cofdm_16qam_r2_3() {
 #[test]
 fn e2e_2k_cofdm_64qam_r3_4() {
     run_2k_cofdm_e2e(Constellation::Qam64, CodeRate::R3_4, 0.0012);
+}
+
+#[cfg(feature = "tx-lab")]
+#[test]
+fn dvbt_unit_rms_dac10_bounds_and_short_slice_guards() {
+    use openmac_dvbt::cofdm::{demap_carrier_llrs, scale_to_iq16_dac10};
+
+    // 1. qam_map and demap_carrier_llrs return InvalidArg on short slices (no panic).
+    assert_eq!(qam_map(Constellation::Qam64, &[0, 1, 0]), Err(DvbtError::InvalidArg));
+    let mut short_llr = [0.0f32; 2];
+    assert_eq!(
+        demap_carrier_llrs(Constellation::Qam16, IqF32::new(1.0, 0.0), IqF32::new(1.0, 0.0), &mut short_llr),
+        Err(DvbtError::InvalidArg)
+    );
+
+    // 2. conv_encode_punctured rejects short output WITHOUT mutating state or punc_pos.
+    let mut st = 0x15u8;
+    let mut pp = 1usize;
+    let mut tiny = [0u8; 4];
+    assert_eq!(
+        conv_encode_punctured(CodeRate::R3_4, &[1, 0, 1, 1, 0, 0, 1, 0], 0, &mut st, &mut pp, &mut tiny),
+        Err(DvbtError::InvalidArg)
+    );
+    assert_eq!(st, 0x15);
+    assert_eq!(pp, 1);
+
+    // 3. DvbtMod unitary 1/sqrt(N_fft) scaling yields ~unit RMS and scale_to_iq16_dac10 stays in -511..=511.
+    let params = DvbtParams {
+        band: DvbtBand::UhfAu,
+        bandwidth: DvbtBandwidth::Bw7M,
+        mode: DvbtMode::Mode2k,
+        guard_interval: GuardInterval::Gi1_8,
+        constellation: Constellation::Qpsk,
+        code_rate: CodeRate::R1_2,
+    };
+    let tx_mod = DvbtMod::new(params, TxPermitToken::new_lab_loopback());
+    let data = vec![IqF32::new(0.7071, 0.7071); DvbtMode::Mode2k.data_carriers()];
+    let mut fft_buf = vec![IqF32::ZERO; 2048];
+    let mut time_sym = vec![IqF32::ZERO; 2048 + 256];
+    tx_mod.modulate_symbol(0, &data, 1.0, &mut fft_buf, &mut time_sym).unwrap();
+    let rms = (time_sym.iter().map(|s| s.norm_sq()).sum::<f32>() / time_sym.len() as f32).sqrt();
+    assert!((0.75..=1.25).contains(&rms), "expected ~unit RMS, got {rms}");
+
+    let mut dac = vec![[0i16; 2]; time_sym.len()];
+    let written = scale_to_iq16_dac10(&time_sym, &mut dac, 140.0);
+    assert_eq!(written, time_sym.len());
+    for &[i, q] in &dac {
+        assert!((-511..=511).contains(&i) && (-511..=511).contains(&q));
+    }
 }

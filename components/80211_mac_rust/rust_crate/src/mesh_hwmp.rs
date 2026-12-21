@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use crate::crypto::ccmp_encrypt_frame;
+use crate::crypto::{ccmp_encrypt_frame, next_ccmp_pn};
 use crate::frame::{
     BufWriter, MacHeader, MeshActionFrame, PerrDest, PerrIe, PrepIe, PreqIe, PreqTarget, RannIe,
     ACTION_MESH_HWMP_PATH_SEL, PERR_MAX_DESTS, PREQ_FLAG_PROACTIVE_PREP, PREQ_MAX_TARGETS,
@@ -499,6 +499,9 @@ impl MeshHwmp {
         plain: &[u8],
         io: &mut IO,
     ) -> bool {
+        if plain.len() < 24 {
+            return false;
+        }
         let is_bcast = ra == BROADCAST_MAC;
         let rate_dec = if is_bcast { bcast_rate() } else { mgmt_rate() };
         let flags = if is_bcast {
@@ -509,8 +512,9 @@ impl MeshHwmp {
 
         if peering.cfg.sae_enabled {
             if is_bcast {
-                peering.own_mgtk_tx_pn = peering.own_mgtk_tx_pn.saturating_add(1);
-                let pn = peering.own_mgtk_tx_pn;
+                let Some(pn) = next_ccmp_pn(&mut peering.own_mgtk_tx_pn) else {
+                    return false;
+                };
                 let mut enc = [0u8; 512];
                 let Ok(enc_len) = ccmp_encrypt_frame(
                     &peering.own_mgtk,
@@ -541,8 +545,9 @@ impl MeshHwmp {
             if peer.mpm_state != crate::mesh_peering::MpmState::Estab || !peer.has_mtk {
                 return false;
             }
-            peer.mgmt_tx_pn = peer.mgmt_tx_pn.saturating_add(1);
-            let pn = peer.mgmt_tx_pn;
+            let Some(pn) = next_ccmp_pn(&mut peer.mgmt_tx_pn) else {
+                return false;
+            };
             let mut enc = [0u8; 512];
             let Ok(enc_len) =
                 ccmp_encrypt_frame(&peer.mtk, pn, 0, &plain[..24], &plain[24..], &mut enc)

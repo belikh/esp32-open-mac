@@ -269,15 +269,16 @@ pub fn plan_lo(freq_mhz: u32, fofs_khz: i32, corr_ppb: i32) -> Result<LoPlan, Sd
     let use_div_5_6 = uses_lo_div_5_6(freq_mhz);
 
     let sdm = compute_rfpll_sdm_with_div(rf_hz, DEFAULT_XTAL_HZ, corr_ppb, use_div_5_6);
-    let base_pll_khz: u64 = if use_div_5_6 {
-        (freq_mhz as u64) * 1_200
-    } else {
-        (freq_mhz as u64) * 1_000
-    };
-    let pll_mhz = (base_pll_khz / 1_000) as u32;
-    let base_pll_hz = (pll_mhz as i128) * 1_000_000;
     let target_pll_hz = sdm.target_pll_hz as i128;
-    let pll_offset_khz = div_round_i128(target_pll_hz - base_pll_hz, 1_000) as i32;
+    // Fold whole MHz of `target_pll_hz` into `pll_mhz` so `pll_offset_khz` stays
+    // in `0..=999` (never truncating when narrowed to `i16` for `set_rf_freq_offset`).
+    let target_pll_khz = div_round_i128(target_pll_hz, 1_000);
+    if target_pll_khz <= 0 || target_pll_khz / 1_000 > (u16::MAX as i128) {
+        return Err(SdrError::InvalidArg);
+    }
+    let pll_mhz = (target_pll_khz / 1_000) as u32;
+    let base_pll_hz = (pll_mhz as i128) * 1_000_000;
+    let pll_offset_khz = (target_pll_khz - (pll_mhz as i128) * 1_000) as i32;
 
     let pll_err_hz = base_pll_hz + (pll_offset_khz as i128) * 1_000 - target_pll_hz;
     let rf_err_hz = if use_div_5_6 {
@@ -963,21 +964,28 @@ impl RadioLo {
             );
         }
 
+        // Key the fast-lock cache on the VCO target `plan.pll_mhz` so tunes with
+        // different `fofs_khz` or 5/6 divider states never reuse stale cap codes.
+        let cache_key = plan.pll_mhz;
         let used_fast_lock = self.fast_lock.is_enabled()
-            && self.fast_lock.restore_cap_and_sdm(freq_mhz, plan.sdm.bytes, &mut i2c);
+            && self
+                .fast_lock
+                .restore_cap_and_sdm(cache_key, plan.sdm.bytes, &mut i2c);
         if !used_fast_lock {
             let cal_mhz = if plan.is_wifi_channel {
                 freq_mhz as u16
             } else {
                 CAL_CHANNEL_MHZ as u16
             };
+            let pll_off_i16 = i16::try_from(plan.pll_offset_khz).map_err(|_| SdrError::InvalidArg)?;
+            let pll_mhz_u16 = u16::try_from(plan.pll_mhz).map_err(|_| SdrError::InvalidArg)?;
             unsafe {
                 openmac_phy::esp32s3::rfpll_freq::set_chanfreq(cal_mhz, 0);
                 if !plan.is_wifi_channel {
                     openmac_phy::esp32s3::rfpll_freq::set_rf_freq_offset(
                         0,
-                        plan.pll_mhz as u16,
-                        plan.pll_offset_khz as i16,
+                        pll_mhz_u16,
+                        pll_off_i16,
                     );
                 }
             }
@@ -1007,11 +1015,11 @@ impl RadioLo {
 
         self.last_plan = Some(plan);
         if !self.pll_in_window()? {
-            self.fast_lock.invalidate(freq_mhz);
+            self.fast_lock.invalidate(cache_key);
             return Err(SdrError::PllOutOfWindow);
         }
         if !used_fast_lock && self.fast_lock.is_enabled() {
-            self.fast_lock.save_from_i2c(freq_mhz, &mut i2c);
+            self.fast_lock.save_from_i2c(cache_key, &mut i2c);
         }
         Ok(plan)
     }
@@ -1023,19 +1031,47 @@ impl RadioLo {
         xtal_hz: u32,
         corr_ppb: i32,
     ) -> Result<SdmTuning, SdrError> {
+        let min_hz = (FREQ_MIN_MHZ as u64) * 1_000_000;
+        let max_hz = (FREQ_MAX_MHZ as u64) * 1_000_000;
+        if !(min_hz..=max_hz).contains(&rf_hz) || !(-MAX_CORR_PPB..=MAX_CORR_PPB).contains(&corr_ppb)
+        {
+            return Err(SdrError::InvalidArg);
+        }
         let funcs = Self::rom_funcs()?;
         let sdm = compute_rfpll_sdm(rf_hz, xtal_hz, corr_ppb);
-        unsafe {
+
+        // Disengage the 5/6 LO divider during VCO calibration, matching `tune()`.
+        self.select_lo_div_5_6(false)?;
+        let cal_ok = unsafe {
             openmac_phy::esp32s3::rfpll_freq::write_rfpll_sdm(sdm.bytes.as_ptr());
             openmac_phy::esp32s3::rfpll_freq::restart_cal();
-            openmac_phy::esp32s3::rfpll_freq::wait_rfpll_cal_end();
-        }
+            openmac_phy::esp32s3::rfpll_freq::wait_rfpll_cal_end()
+        };
         self.select_lo_div_5_6(sdm.divided)?;
-        if !self.pll_in_window()? {
+        openmac_idf_sys::rtos::delay_us(FASTLOCK_DEFAULT_SETTLE_US as u32);
+        if !cal_ok || !self.pll_in_window()? {
             let mut i2c = PhyRomI2c { funcs };
             let _ = i2c.read_reg(RFPLL_CAP_BLOCK, RFPLL_HOST, RFPLL_STATUS_REG);
             return Err(SdrError::PllOutOfWindow);
         }
+
+        let rf_mhz = (rf_hz / 1_000_000) as u32;
+        let rf_fofs_khz = ((rf_hz % 1_000_000) / 1_000) as i32;
+        let target_pll_khz = div_round_i128(sdm.target_pll_hz as i128, 1_000);
+        let pll_mhz = (target_pll_khz / 1_000) as u32;
+        let pll_offset_khz = (target_pll_khz - (pll_mhz as i128) * 1_000) as i32;
+        self.last_plan = Some(LoPlan {
+            rf_mhz,
+            rf_fofs_khz,
+            corr_ppb,
+            use_div_5_6: sdm.divided,
+            target_pll_hz: sdm.target_pll_hz,
+            pll_mhz,
+            pll_offset_khz,
+            is_wifi_channel: false,
+            residual_hz: sdm.residual_hz,
+            sdm,
+        });
         Ok(sdm)
     }
 

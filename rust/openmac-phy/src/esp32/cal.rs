@@ -79,11 +79,13 @@ pub unsafe extern "C" fn phy_esp32_run_full_cal() {
     rom::rom_set_cal_rxdc(0, 0, 0);
 
     // TX DC offset & TX IQ imbalance calibration.
+    // Note: chipv7 `txiq_set_reg(val, sel)` writes gain when `sel == 1` (`txiq_mis[0]`)
+    // and phase when `sel == 0` (`txiq_mis[1]`), matching ESP32-S3 `txiq_cover`.
     rom::rom_txdc_cal_init(state.pbus_dco_tbl.as_mut_ptr(), 15, 32, 0);
     rom::rom_txdc_cal_v70(state.txdc_cal.as_mut_ptr());
     rom::rom_txiq_cover(0, 0, state.txiq_mis.as_mut_ptr());
-    let _ = rom::rom_txiq_set_reg(state.txiq_mis[0], 0);
-    let _ = rom::rom_txiq_set_reg(state.txiq_mis[1], 1);
+    let _ = rom::rom_txiq_set_reg(state.txiq_mis[0], 1);
+    let _ = rom::rom_txiq_set_reg(state.txiq_mis[1], 0);
     rom::rom_txcal_work_mode();
 
     // TX capacitor bank & power control calibration.
@@ -103,8 +105,8 @@ pub unsafe extern "C" fn phy_esp32_run_full_cal() {
 
     // RX IQ imbalance & noise floor calibration.
     rom::rom_rfcal_rxiq(0, 0, 0, state.rxiq_mis.as_mut_ptr(), 0);
-    let _ = rom::rom_rxiq_set_reg(state.rxiq_mis[0], 0);
-    let _ = rom::rom_rxiq_set_reg(state.rxiq_mis[1], 1);
+    let _ = rom::rom_rxiq_set_reg(state.rxiq_mis[0], 1);
+    let _ = rom::rom_rxiq_set_reg(state.rxiq_mis[1], 0);
 
     rom::rom_noise_floor_auto_set();
     state.noisefloor = rom::rom_check_noise_floor();
@@ -143,10 +145,10 @@ pub unsafe extern "C" fn phy_esp32_run_partial_cal() {
 pub unsafe extern "C" fn phy_esp32_apply_cal_state() {
     let state = &mut *core::ptr::addr_of_mut!(g_phy_esp32_state);
 
-    let _ = rom::rom_txiq_set_reg(state.txiq_mis[0], 0);
-    let _ = rom::rom_txiq_set_reg(state.txiq_mis[1], 1);
-    let _ = rom::rom_rxiq_set_reg(state.rxiq_mis[0], 0);
-    let _ = rom::rom_rxiq_set_reg(state.rxiq_mis[1], 1);
+    let _ = rom::rom_txiq_set_reg(state.txiq_mis[0], 1);
+    let _ = rom::rom_txiq_set_reg(state.txiq_mis[1], 0);
+    let _ = rom::rom_rxiq_set_reg(state.rxiq_mis[0], 1);
+    let _ = rom::rom_rxiq_set_reg(state.rxiq_mis[1], 0);
     rom::rom_set_txcap_reg(state.txcap_tbl.as_ptr(), state.cur_chan);
     let _ = rom::rom_set_noise_floor(state.noisefloor);
     state.cal_done = true;

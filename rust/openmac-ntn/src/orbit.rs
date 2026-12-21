@@ -514,6 +514,48 @@ pub fn apply_doppler_ramp(
     Ok(input.len())
 }
 
+/// Apply a linear-chirp Doppler frequency shift and drift rate to TX baseband `Iq16` samples.
+///
+/// Treats `input` as standard `I + jQ`, multiplies by
+/// `exp(j * 2*pi*(f_d_hz * t + 0.5 * df_dt_hz_s * t^2))`, and then applies optional output
+/// conjugation (`q -> -q`) AFTER rotation when `invert_output_q` is true so an ESP32-S3
+/// spectrally inverted TX mixer radiates the intended pre-compensated RF waveform.
+pub fn apply_doppler_ramp_tx(
+    input: &[Iq16],
+    sample_rate_hz: f64,
+    f_d_hz: f64,
+    df_dt_hz_s: f64,
+    invert_output_q: bool,
+    output: &mut [Iq16],
+) -> NtnResult<usize> {
+    if !sample_rate_hz.is_finite()
+        || sample_rate_hz <= 0.0
+        || !f_d_hz.is_finite()
+        || !df_dt_hz_s.is_finite()
+    {
+        return Err(NtnError::InvalidConfig);
+    }
+    if output.len() < input.len() {
+        return Err(NtnError::BufferTooSmall);
+    }
+
+    let inv_fs = 1.0 / sample_rate_hz;
+    for (n, (&s, dst)) in input.iter().zip(output.iter_mut()).enumerate() {
+        let t = n as f64 * inv_fs;
+        let cycles = f_d_hz * t + 0.5 * df_dt_hz_s * t * t;
+        let frac_cycles = cycles - crate::math::floor_f64(cycles);
+        let (sin_p, cos_p) = sin_cos_f32((frac_cycles * TAU_F64) as f32);
+
+        let re = s.i as f32;
+        let im = s.q as f32;
+        let out_i = re * cos_p - im * sin_p;
+        let out_q = re * sin_p + im * cos_p;
+        let final_q = if invert_output_q { -out_q } else { out_q };
+        *dst = Iq16::new(clamp_i16(out_i), clamp_i16(final_q));
+    }
+    Ok(input.len())
+}
+
 #[inline]
 fn clamp_i16(v: f32) -> i16 {
     if v >= i16::MAX as f32 {

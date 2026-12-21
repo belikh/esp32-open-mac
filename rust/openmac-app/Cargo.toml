@@ -6,6 +6,10 @@ edition = "2021"
 [lib]
 crate-type = ["rlib"]
 
+[features]
+default = ["tx-lab"]
+tx-lab = ["openmac-sdr/tx-lab", "openmac-lte/tx-lab"]
+
 [dependencies]
 openmac-idf-sys = { path = "../openmac-idf-sys" }
 openmac-coex = { path = "../openmac-coex" }
@@ -20,7 +24,7 @@ openmac-ism24 = { path = "../openmac-ism24" }
 openmac-lte = { path = "../openmac-lte" }
 openmac-ntn = { path = "../openmac-ntn" }
 openmac-rc = { path = "../openmac-rc" }
-openmac-sdr = { path = "../openmac-sdr", features = ["tx-lab"] }
+openmac-sdr = { path = "../openmac-sdr" }
 openmac-wifi = { path = "../openmac-wifi" }
 rust_crate = { path = "../../components/80211_mac_rust/rust_crate" }
 

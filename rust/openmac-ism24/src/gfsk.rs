@@ -35,6 +35,8 @@ pub enum GfskError {
     UnsupportedBitRate,
     /// Unsupported `BT` parameter (must be non-zero).
     InvalidBt,
+    /// Modulation amplitude must be strictly positive (`> 0`).
+    InvalidAmplitude,
     /// Input IQ buffer is too short to estimate frequency offset and slice symbols.
     InputTooShort,
     /// Output buffer is too small for the modulated samples.
@@ -65,25 +67,32 @@ impl GfskConfig {
         bt_x10: u8,
         invert_q: bool,
     ) -> Result<Self, GfskError> {
-        if bit_rate_bps != 1_000_000 && bit_rate_bps != 2_000_000 {
-            return Err(GfskError::UnsupportedBitRate);
-        }
-        if sample_rate_hz < bit_rate_bps.saturating_mul(2) {
-            return Err(GfskError::SampleRateTooLow);
-        }
-        if deviation_hz == 0 || deviation_hz >= sample_rate_hz / 2 {
-            return Err(GfskError::InvalidDeviation);
-        }
-        if bt_x10 == 0 {
-            return Err(GfskError::InvalidBt);
-        }
-        Ok(Self {
+        let cfg = Self {
             sample_rate_hz,
             bit_rate_bps,
             deviation_hz,
             bt_x10,
             invert_q,
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate bit rate, sample rate, frequency deviation, and `BT` parameter.
+    pub fn validate(&self) -> Result<(), GfskError> {
+        if self.bit_rate_bps != 1_000_000 && self.bit_rate_bps != 2_000_000 {
+            return Err(GfskError::UnsupportedBitRate);
+        }
+        if self.sample_rate_hz < self.bit_rate_bps.saturating_mul(2) {
+            return Err(GfskError::SampleRateTooLow);
+        }
+        if self.deviation_hz == 0 || self.deviation_hz >= self.sample_rate_hz / 2 {
+            return Err(GfskError::InvalidDeviation);
+        }
+        if self.bt_x10 == 0 {
+            return Err(GfskError::InvalidBt);
+        }
+        Ok(())
     }
 
     /// Construct a 1 Mbit/s Nordic ESB configuration (`160..=250 kHz` deviation, `BT = 0.5`).
@@ -311,6 +320,7 @@ impl GfskDemodulator {
         out_bits: &mut [u8],
         mut out_soft: Option<&mut [i16]>,
     ) -> Result<DemodStats, GfskError> {
+        self.cfg.validate()?;
         let sps = self.cfg.samples_per_bit();
         if iq.len() < (sps * 2.0) as usize + 2 || out_bits.is_empty() {
             return Err(GfskError::InputTooShort);
@@ -449,6 +459,10 @@ pub fn modulate_bits_scaled(
     out: &mut [IqSample],
 ) -> Result<usize, GfskError> {
     let _ = token;
+    cfg.validate()?;
+    if amplitude <= 0 {
+        return Err(GfskError::InvalidAmplitude);
+    }
     if bits.is_empty() {
         return Ok(0);
     }
@@ -468,7 +482,8 @@ pub fn modulate_bits_scaled(
     for (idx, dst) in out[..total_samples].iter_mut().enumerate() {
         let u = (idx as f32 + 0.5) * inv_fs * bit_rate;
         let center = u as isize;
-        let mut freq_norm = 0.0f32;
+        let mut freq_sum = 0.0f32;
+        let mut tap_sum = 0.0f32;
         for d in -2..=2 {
             let bi = center + d;
             let sym = if bi < 0 {
@@ -482,8 +497,10 @@ pub fn modulate_bits_scaled(
             };
             let t = u - (bi as f32 + 0.5);
             let g = 0.5 * (erf_f32(alpha * (t + 0.5)) - erf_f32(alpha * (t - 0.5)));
-            freq_norm += sym * g;
+            freq_sum += sym * g;
+            tap_sum += g;
         }
+        let freq_norm = if tap_sum > 1e-6 { freq_sum / tap_sum } else { freq_sum };
         phase += dphase_scale * freq_norm;
         if phase > PI {
             phase -= TAU;

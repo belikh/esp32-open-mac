@@ -282,6 +282,23 @@ fn plan_lo_divider_boundary_and_validation() {
     // Extreme accepted bounds (100..=6000 MHz).
     assert!(plan_lo(100, 0, 0).is_ok());
     assert!(plan_lo(6000, 0, 0).is_ok());
+
+    // Large frequency offsets fold whole MHz into `pll_mhz` so `pll_offset_khz` never overflows `i16`.
+    let big_pos = plan_lo(2412, 40_000, 0).unwrap();
+    assert_eq!(big_pos.pll_mhz, 2452);
+    assert_eq!(big_pos.pll_offset_khz, 0);
+    assert!(i16::try_from(big_pos.pll_offset_khz).is_ok());
+
+    let big_neg = plan_lo(2412, -40_000, 0).unwrap();
+    assert_eq!(big_neg.pll_mhz, 2372);
+    assert_eq!(big_neg.pll_offset_khz, 0);
+    assert!(i16::try_from(big_neg.pll_offset_khz).is_ok());
+
+    let big_div = plan_lo(2000, 40_000, 0).unwrap();
+    assert!(big_div.use_div_5_6);
+    assert_eq!(big_div.pll_mhz, 2448);
+    assert_eq!(big_div.pll_offset_khz, 0);
+    assert!(i16::try_from(big_div.pll_offset_khz).is_ok());
 }
 
 #[test]

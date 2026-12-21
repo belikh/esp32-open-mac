@@ -669,4 +669,69 @@ mod loopback {
         let quiet = vec![IqSample::new(1, -1); 8000];
         assert!(rx.process_iq(&quiet, fs, false).is_err());
     }
+
+    #[test]
+    fn dsss_msk_exact_chip_phase_and_gfsk_erf_unit_area() {
+        use openmac_rc::dsp::{dsss_modulate_pn64_words, gfsk_modulate_bytes, DsssConfig, GfskConfig};
+
+        let permit = lab_permit(2440);
+
+        // 1. Exact MSK +-pi/2 phase integration per chip across sps = 2, 4, 8.
+        let words = [u64::MAX; 4]; // 256 consecutive +1 chips
+        for sps in [2usize, 4, 8] {
+            let cfg = DsssConfig {
+                sample_rate_hz: (sps as u32) * 1_000_000,
+                chip_rate_hz: 1_000_000,
+                invert_q: false,
+            };
+            let mut iq = vec![IqSample::zero(); 256 * sps];
+            let n = dsss_modulate_pn64_words(&words, &cfg, 16_000, &permit, &mut iq).unwrap();
+            assert_eq!(n, 256 * sps);
+            let mut total_phase = 0.0f64;
+            for k in 1..n {
+                let a = iq[k - 1];
+                let b = iq[k];
+                let re = a.i as f64 * b.i as f64 + a.q as f64 * b.q as f64;
+                let im = a.i as f64 * b.q as f64 - a.q as f64 * b.i as f64;
+                total_phase += im.atan2(re);
+            }
+            let expected = (n - 1) as f64 * (PI * 0.5 / sps as f64);
+            let rel_err = ((total_phase - expected) / expected).abs();
+            assert!(
+                rel_err < 0.005,
+                "sps={sps}: MSK phase error {:.3}% (got {total_phase:.3}, expected {expected:.3})",
+                rel_err * 100.0
+            );
+        }
+
+        // 2. Rect-convolved erf GFSK pulse preserves exact steady-state deviation on constant 1s.
+        let bytes = [0xFFu8; 8]; // 64 consecutive '1' bits
+        let fs = 4_000_000u32;
+        let bit_rate = 500_000u32;
+        let dev_hz = 180_000u32;
+        let gcfg = GfskConfig {
+            sample_rate_hz: fs,
+            bit_rate_bps: bit_rate,
+            deviation_hz: dev_hz,
+            invert_q: false,
+        };
+        let mut gfsk_iq = vec![IqSample::zero(); 64 * 8];
+        let n = gfsk_modulate_bytes(&bytes, &gcfg, 16_000, 5, true, &permit, &mut gfsk_iq).unwrap();
+        // Measure average instantaneous frequency in the interior (skipping edge transient).
+        let mut dphi_sum = 0.0f64;
+        let mut count = 0usize;
+        for k in 32..(n - 32) {
+            let a = gfsk_iq[k - 1];
+            let b = gfsk_iq[k];
+            let re = a.i as f64 * b.i as f64 + a.q as f64 * b.q as f64;
+            let im = a.i as f64 * b.q as f64 - a.q as f64 * b.i as f64;
+            dphi_sum += im.atan2(re);
+            count += 1;
+        }
+        let est_hz = (dphi_sum / count as f64) * (fs as f64) / (2.0 * PI);
+        assert!(
+            (est_hz - dev_hz as f64).abs() < 2_500.0,
+            "GFSK steady-state deviation est={est_hz:.1} Hz vs {dev_hz} Hz"
+        );
+    }
 }

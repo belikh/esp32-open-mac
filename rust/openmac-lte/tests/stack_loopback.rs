@@ -334,6 +334,9 @@ fn uper_sib1_sib2_and_rrc_roundtrips() {
         freq_band_indicator: 3,
         si_window_length_ms: SiWindowLength::Ms40,
         si_periodicity_rf: SiPeriodicity::Rf64,
+        q_rx_lev_min: -64,
+        tdd_config: None,
+        system_info_value_tag: 7,
     };
     let mut buf = [0u8; 320];
     let len = sib1.encode(&mut buf).unwrap();
@@ -345,7 +348,9 @@ fn uper_sib1_sib2_and_rrc_roundtrips() {
         ul_bw_prb: 50,
         prach_config_index: 12,
         root_seq_index: 837,
+        high_speed_flag: false,
         zero_correlation_zone: 11,
+        prach_freq_offset: 6,
         t300_ms: 1000,
         t301_ms: 400,
         t310_ms: 2000,
@@ -802,7 +807,7 @@ fn nas_codecs_and_security_wrapper() {
         }),
         NasMessage::SecurityModeComplete,
         NasMessage::AttachAccept(AttachAccept {
-            guti,
+            guti: Some(guti),
             tai_plmn: plmn,
             tai_tac: 1,
             t3412: 0x20,
@@ -1072,4 +1077,159 @@ fn e2e_attach_with_sqn_resync_and_udp_tcp_roundtrip() {
         sfn: mib.sfn,
         num_ant_ports: mib.num_ant_ports,
     };
+}
+
+#[test]
+fn rlc_am_enqueue_refuses_wraparound_slot_overwrite() {
+    let mut tx = RlcAmEntity::new();
+    let mut rx = RlcAmEntity::new();
+    let mut seg = [0u8; 160];
+    let mut out = [0u8; 256];
+
+    // Enqueue 16 single-segment SDUs filling all 16 ring slots (SN 0..15).
+    for i in 0..16u8 {
+        assert_eq!(tx.enqueue_sdu(&[i, i.wrapping_add(1)], 100).unwrap(), 1);
+    }
+    // Transmit all 16, but drop SN 0 at RX so slot 0 remains un-ACKed (vt_a == 0).
+    for i in 0..16u8 {
+        let (sn, slen) = tx.poll_tx(&mut seg).unwrap().unwrap();
+        assert_eq!(sn, i as u16);
+        if i == 0 {
+            continue;
+        }
+        let _ = rx.receive_amd(&seg[..slen], &mut out).unwrap();
+    }
+    // Trying to enqueue another SDU must fail because slot (16 % 16) == 0 is still occupied!
+    let vt_s_before = tx.vt_s();
+    assert_eq!(tx.enqueue_sdu(b"overflow", 100), Err(LteError::BufferTooSmall));
+    assert_eq!(tx.vt_s(), vt_s_before);
+}
+
+#[test]
+fn ue_poll_ul_does_not_drop_ip_packet_when_rlc_window_full() {
+    let cfg = FakeEnodeBConfig::lab_default();
+    let mut enb = FakeEnodeB::new(cfg);
+    let sec = TestSec;
+    let mut usim = TestUsim {
+        imsi: b"001010123456789",
+        cfg,
+    };
+    let mut ue = LteUe::new(UeConfig::default().with_apn(b"internet").unwrap());
+    let mut sink = TestIpSink::new();
+
+    let mut s1 = [0u8; 64];
+    let mut s2 = [0u8; 64];
+    let (mib, l1, l2) = enb.broadcast_sibs(&mut s1, &mut s2).unwrap();
+    ue.select_cell(mib, &s1[..l1], &s2[..l2]).unwrap();
+    let mut mac_buf = [0u8; 128];
+    let mlen = ue.build_rrc_connection_request(&mut mac_buf).unwrap();
+    enb.on_ul_mac_pdu(&mac_buf[..mlen], &sec, &sec).unwrap();
+    let rar = enb.take_pending_rar().unwrap();
+    ue.on_rar(&rar, Some(7)).unwrap();
+    pump_until_quiet(&mut ue, &mut enb, &sec, &mut usim, &mut sink);
+    let bearer = ue.bearer().unwrap();
+
+    // Fill DRB1 RLC TX ring using direct send_ul_ipv4 without delivering STATUS ACKs from eNodeB.
+    let mut pkt = [0u8; MAX_IP_FRAME_LEN];
+    let udp_len = encode_ipv4_udp(bearer.ipv4, [10, 45, 0, 1], 40000, 5353, &[0xAB; 300], &mut pkt).unwrap();
+    let mut enqueued = 0usize;
+    while ue.send_ul_ipv4(&pkt[..udp_len], &sec, 100).is_ok() {
+        enqueued += 1;
+    }
+    assert!(enqueued > 0);
+
+    // Queue another IPv4 packet in IpSink; polling UL while RLC window is full must NOT dequeue it!
+    sink.ul_packets.push(pkt[..udp_len].to_vec());
+    let mut frame = [0u8; 256];
+    let _ = ue.poll_ul_mac_pdu(&sec, &mut sink, &mut frame, 100).unwrap();
+    assert_eq!(sink.ul_packets.len(), 1, "IPv4 packet must not be dequeued and dropped on full RLC window");
+}
+
+#[test]
+fn pdcp_and_e2e_attach_support_eea0_and_eia0() {
+    let sec = TestSec;
+    let k_enc = [0x11u8; 16];
+    let k_int = [0x22u8; 16];
+
+    // SRB with EEA0 + EIA0: plaintext passes unchanged and MAC-I is 4 zero bytes.
+    let mut srb_tx = PdcpSrbEntity::new(1);
+    let mut srb_rx = PdcpSrbEntity::new(1);
+    srb_tx.set_algorithms(CipherAlgo::Eea0, IntegrityAlgo::Eia0);
+    srb_rx.set_algorithms(CipherAlgo::Eea0, IntegrityAlgo::Eia0);
+    srb_tx.enable_integrity();
+    srb_tx.enable_cipher();
+    srb_rx.enable_integrity();
+    srb_rx.enable_cipher();
+    let msg = b"null-algo-srb";
+    let mut pdu = [0u8; 64];
+    let mut plain = [0u8; 64];
+    let plen = srb_tx.tx_protect(msg, Direction::Uplink, &k_enc, &k_int, &sec, &mut pdu).unwrap();
+    assert_eq!(&pdu[1..1 + msg.len()], msg);
+    assert_eq!(&pdu[plen - 4..plen], &[0, 0, 0, 0]);
+    let rlen = srb_rx.rx_unprotect(&pdu[..plen], Direction::Uplink, &k_enc, &k_int, &sec, &mut plain).unwrap();
+    assert_eq!(&plain[..rlen], msg);
+
+    // DRB with EEA0: payload stays plaintext on the wire.
+    let mut drb_tx = PdcpDrbEntity::new(1, DrbSnLen::Bits12);
+    let mut drb_rx = PdcpDrbEntity::new(1, DrbSnLen::Bits12);
+    drb_tx.set_cipher_algo(CipherAlgo::Eea0);
+    drb_rx.set_cipher_algo(CipherAlgo::Eea0);
+    drb_tx.enable_cipher();
+    drb_rx.enable_cipher();
+    let dlen = drb_tx.tx_protect(b"plain-ip", Direction::Uplink, &k_enc, &sec, &mut pdu).unwrap();
+    assert_eq!(&pdu[2..dlen], b"plain-ip");
+    let drlen = drb_rx.rx_unprotect(&pdu[..dlen], Direction::Uplink, &k_enc, &sec, &mut plain).unwrap();
+    assert_eq!(&plain[..drlen], b"plain-ip");
+
+    // Full UE <-> FakeEnodeB attach + UDP echo with EEA0 / EIA0 negotiated.
+    let mut cfg = FakeEnodeBConfig::lab_default();
+    cfg.cipher_algo = CipherAlgo::Eea0;
+    cfg.integrity_algo = IntegrityAlgo::Eia0;
+    let mut enb = FakeEnodeB::new(cfg);
+    let mut usim = TestUsim {
+        imsi: b"001010123456789",
+        cfg,
+    };
+    let mut ue = LteUe::new(UeConfig::default().with_apn(b"ims.mnc001.mcc001.gprs").unwrap());
+    let mut sink = TestIpSink::new();
+    let mut s1 = [0u8; 64];
+    let mut s2 = [0u8; 64];
+    let (mib, l1, l2) = enb.broadcast_sibs(&mut s1, &mut s2).unwrap();
+    ue.select_cell(mib, &s1[..l1], &s2[..l2]).unwrap();
+    let mut mac_buf = [0u8; 128];
+    let mlen = ue.build_rrc_connection_request(&mut mac_buf).unwrap();
+    enb.on_ul_mac_pdu(&mac_buf[..mlen], &sec, &sec).unwrap();
+    ue.on_rar(&enb.take_pending_rar().unwrap(), Some(7)).unwrap();
+    pump_until_quiet(&mut ue, &mut enb, &sec, &mut usim, &mut sink);
+    assert!(enb.is_attached());
+
+    let bearer = ue.bearer().unwrap();
+    let mut pkt = [0u8; MAX_IP_FRAME_LEN];
+    let ulen = encode_ipv4_udp(bearer.ipv4, [10, 45, 0, 1], 50001, 5353, b"eea0-ping", &mut pkt).unwrap();
+    sink.ul_packets.push(pkt[..ulen].to_vec());
+    pump_until_quiet(&mut ue, &mut enb, &sec, &mut usim, &mut sink);
+    assert_eq!(sink.dl_packets.len(), 1);
+    assert_eq!(decode_ipv4_udp(&sink.dl_packets[0]).unwrap().payload, b"eea0-ping");
+}
+
+#[test]
+fn nas_apn_dns_label_wire_format_ts23003() {
+    let mut buf = [0u8; 128];
+
+    // Single-label APN "internet" -> IEI 0x28, len 9, \x08internet
+    let req1 = PdnConnectivityRequest::with_apn(b"internet").unwrap();
+    let n1 = req1.encode(&mut buf).unwrap();
+    assert_eq!(&buf[n1 - 11..n1], b"\x28\x09\x08internet");
+    assert_eq!(PdnConnectivityRequest::decode(&buf[..n1]).unwrap(), req1);
+
+    // Multi-label dotted APN -> \x03ims\x06mnc001\x06mcc001\x04gprs
+    let req2 = PdnConnectivityRequest::with_apn(b"ims.mnc001.mcc001.gprs").unwrap();
+    let n2 = req2.encode(&mut buf).unwrap();
+    let expected = b"\x28\x17\x03ims\x06mnc001\x06mcc001\x04gprs";
+    assert_eq!(&buf[n2 - expected.len()..n2], expected);
+    assert_eq!(PdnConnectivityRequest::decode(&buf[..n2]).unwrap(), req2);
+
+    // Malformed leading/double dot APN rejected.
+    let bad = PdnConnectivityRequest::with_apn(b"a..b").unwrap();
+    assert_eq!(bad.encode(&mut buf), Err(LteError::InvalidArg));
 }

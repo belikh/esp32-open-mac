@@ -8,6 +8,7 @@
 //! - Timing Advance accumulation (`N_TA` in `0..=1282` steps of `16 * T_s`, plus `N_TA_offset`).
 //! - [`RetunePlan`] generation for Band 7 half-duplex FDD (`120 MHz` delta) versus TDD (`0 MHz`).
 
+use crate::phy::math::{clamp_f32, log10_f32, sqrt_f32, Complex32};
 use crate::ul::bands::{tdd_subframe_direction, DuplexMode, LteBandSpec, SubframeDirection};
 use crate::{LteError, LteResult};
 
@@ -119,7 +120,7 @@ const fn from_abs_sf(abs_sf: u32) -> (u16, u8) {
 }
 
 /// Uplink grant descriptor supplied by DCI `0` or a Random Access Response (`RAR`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UlGrant {
     pub prb_start: u8,
     pub prb_len: u8,
@@ -131,6 +132,8 @@ pub struct UlGrant {
     pub is_rar: bool,
     /// 2-bit TPC field.
     pub tpc: u8,
+    /// 2-bit TDD Config 0 `UL index` field (default `0`: primary `k_PUSCH`; `1`: LSB `k = 7` in sf 1/6).
+    pub ul_index: u8,
 }
 
 /// RF retune and timing-advance directive emitted for a scheduled uplink transmission.
@@ -156,11 +159,15 @@ pub struct UlHarqProcess {
     pub has_tx: bool,
     pub last_ndi: bool,
     pub rv_step: u8,
+    /// Persisted redundancy version selected for the currently scheduled transmission.
+    pub scheduled_rv: u8,
     pub retx_count: u8,
     pub max_retx: u8,
     pub last_tx_abs_sf: Option<u32>,
     pub pending_tx_abs_sf: Option<u32>,
     pub expected_phich_abs_sf: Option<u32>,
+    /// Expected `I_PHICH` (`0` or `1`) disambiguating TDD Config 0 PHICH collisions in sf 0/5.
+    pub expected_i_phich: u8,
     pub grant: Option<UlGrant>,
     pub last_phich_ack: Option<bool>,
 }
@@ -173,11 +180,13 @@ impl UlHarqProcess {
             has_tx: false,
             last_ndi: false,
             rv_step: 0,
+            scheduled_rv: 0,
             retx_count: 0,
             max_retx,
             last_tx_abs_sf: None,
             pending_tx_abs_sf: None,
             expected_phich_abs_sf: None,
+            expected_i_phich: 0,
             grant: None,
             last_phich_ack: None,
         }
@@ -211,6 +220,8 @@ pub struct UlHarqScheduler {
     proc_count: u8,
     n_ta_steps: u16,
     n_ta_offset_ts: u32,
+    /// Monotonic unwrapped subframe reference eliminating TDD Config 0/6 PID discontinuities at SFN wrap.
+    mono_abs_sf: Option<u64>,
     processes: [UlHarqProcess; MAX_HARQ_PROCESSES],
 }
 
@@ -229,6 +240,9 @@ impl UlHarqScheduler {
             (DuplexMode::Tdd, Some(cfg)) => (tdd_harq_process_count(cfg)?, N_TA_OFFSET_TDD),
             _ => return Err(LteError::InvalidArg),
         };
+        if band.duplex == DuplexMode::Tdd && dl_freq_mhz != ul_freq_mhz {
+            return Err(LteError::InvalidArg);
+        }
         if !band.contains_dl_mhz(dl_freq_mhz) || !band.contains_ul_mhz(ul_freq_mhz) {
             return Err(LteError::InvalidArg);
         }
@@ -251,6 +265,7 @@ impl UlHarqScheduler {
             proc_count,
             n_ta_steps: 0,
             n_ta_offset_ts,
+            mono_abs_sf: None,
             processes,
         })
     }
@@ -327,16 +342,36 @@ impl UlHarqScheduler {
         }
     }
 
-    /// Maps an uplink subframe to its synchronous HARQ process ID.
-    fn pid_for_tx_abs_sf(&self, tx_abs_sf: u32) -> LteResult<u8> {
+    /// Unwraps `(sfn, sf)` onto the scheduler's monotonic subframe timeline without SFN wrap jumps.
+    fn unwrap_abs_sf(&mut self, sfn: u16, sf: u8) -> u64 {
+        let cur_mod = to_abs_sf(sfn, sf) as u64;
+        let mod_u64 = ABS_SF_MOD as u64;
+        let unwrapped = match self.mono_abs_sf {
+            None => cur_mod,
+            Some(prev) => {
+                let prev_mod = prev % mod_u64;
+                let fwd = (cur_mod + mod_u64 - prev_mod) % mod_u64;
+                if fwd <= mod_u64 / 2 {
+                    prev + fwd
+                } else {
+                    prev.saturating_sub(mod_u64 - fwd)
+                }
+            }
+        };
+        self.mono_abs_sf = Some(unwrapped);
+        unwrapped
+    }
+
+    /// Maps a monotonic unwrapped uplink subframe to its synchronous HARQ process ID.
+    fn pid_for_tx_abs_u64(&self, tx_abs_u64: u64) -> LteResult<u8> {
         match self.tdd_config {
-            None => Ok((tx_abs_sf % (FDD_HARQ_PROCESSES as u32)) as u8),
+            None => Ok((tx_abs_u64 % (FDD_HARQ_PROCESSES as u64)) as u8),
             Some(cfg) => {
-                // Assign TDD UL subframes sequentially modulo the config's HARQ process count.
-                let mut ul_index = 0u32;
-                let frame = tx_abs_sf / 10;
-                let sf = (tx_abs_sf % 10) as u8;
-                let mut ul_per_frame = 0u32;
+                // Assign TDD UL subframes strictly monotonically modulo the config's HARQ process count.
+                let mut ul_index = 0u64;
+                let frame = tx_abs_u64 / 10;
+                let sf = (tx_abs_u64 % 10) as u8;
+                let mut ul_per_frame = 0u64;
                 for s in 0..10u8 {
                     if tdd_subframe_direction(cfg, s)? == SubframeDirection::Uplink {
                         if s < sf {
@@ -346,13 +381,13 @@ impl UlHarqScheduler {
                     }
                 }
                 let global_ul = frame * ul_per_frame + ul_index;
-                Ok((global_ul % (self.proc_count as u32)) as u8)
+                Ok((global_ul % (self.proc_count as u64)) as u8)
             }
         }
     }
 
     /// Computes grant-to-PUSCH offset `k_PUSCH` for a grant received in `rx_sf`.
-    fn k_pusch_for_rx_sf(&self, rx_sf: u8, is_rar: bool) -> LteResult<u8> {
+    fn k_pusch_for_rx_sf(&self, rx_sf: u8, is_rar: bool, ul_index: u8) -> LteResult<u8> {
         if rx_sf > 9 {
             return Err(LteError::InvalidArg);
         }
@@ -369,20 +404,48 @@ impl UlHarqScheduler {
                     }
                     Err(LteError::Unsupported)
                 } else {
+                    if cfg == 0 && matches!(rx_sf, 0 | 1 | 5 | 6) && (ul_index & 0x03) == 1 {
+                        return Ok(7);
+                    }
                     tdd_k_pusch(cfg, rx_sf)?.ok_or(LteError::InvalidState)
                 }
             }
         }
     }
 
-    /// Computes PUSCH-to-PHICH offset `k_PHICH` for an uplink transmission in `tx_sf`.
-    fn k_phich_for_tx_sf(&self, tx_sf: u8) -> LteResult<u8> {
+    /// Computes `k_PUSCH` for a synchronous PHICH NACK retransmission received in `rx_sf` with `i_phich`.
+    fn k_pusch_for_phich(&self, rx_sf: u8, i_phich: u8) -> LteResult<u8> {
+        if rx_sf > 9 {
+            return Err(LteError::InvalidArg);
+        }
+        match self.tdd_config {
+            None => Ok(FDD_K_PUSCH),
+            Some(0) => match rx_sf {
+                0 | 5 => Ok(if i_phich != 0 { 7 } else { 4 }),
+                1 | 6 => Ok(7),
+                _ => Err(LteError::InvalidState),
+            },
+            Some(cfg) => tdd_k_pusch(cfg, rx_sf)?.ok_or(LteError::InvalidState),
+        }
+    }
+
+    /// Computes `(k_PHICH, i_PHICH)` for an uplink transmission in `tx_sf`.
+    fn k_phich_for_tx_sf(&self, tx_sf: u8) -> LteResult<(u8, u8)> {
         if tx_sf > 9 {
             return Err(LteError::InvalidArg);
         }
         match self.tdd_config {
-            None => Ok(FDD_K_PHICH),
-            Some(cfg) => tdd_k_phich(cfg, tx_sf)?.ok_or(LteError::InvalidState),
+            None => Ok((FDD_K_PHICH, 0)),
+            Some(cfg) => {
+                let k = tdd_k_phich(cfg, tx_sf)?.ok_or(LteError::InvalidState)?;
+                // TS 36.213 §9.1.2: TDD Config 0 UL subframes 4 and 9 use I_PHICH = 1.
+                let i_phich = if cfg == 0 && (tx_sf == 4 || tx_sf == 9) {
+                    1
+                } else {
+                    0
+                };
+                Ok((k, i_phich))
+            }
         }
     }
 
@@ -420,13 +483,14 @@ impl UlHarqScheduler {
         if rx_sf > 9 {
             return Err(LteError::InvalidArg);
         }
-        let k_pusch = self.k_pusch_for_rx_sf(rx_sf, is_rar)?;
-        let rx_abs = to_abs_sf(rx_sfn, rx_sf);
-        let tx_abs = (rx_abs + u32::from(k_pusch)) % ABS_SF_MOD;
+        let k_pusch = self.k_pusch_for_rx_sf(rx_sf, is_rar, grant.ul_index)?;
+        let rx_abs_u64 = self.unwrap_abs_sf(rx_sfn, rx_sf);
+        let tx_abs_u64 = rx_abs_u64 + u64::from(k_pusch);
+        let tx_abs = (tx_abs_u64 % (ABS_SF_MOD as u64)) as u32;
         let (tx_sfn, tx_sf) = from_abs_sf(tx_abs);
-        let pid = self.pid_for_tx_abs_sf(tx_abs)?;
-        let k_phich = self.k_phich_for_tx_sf(tx_sf)?;
-        let phich_abs = (tx_abs + u32::from(k_phich)) % ABS_SF_MOD;
+        let pid = self.pid_for_tx_abs_u64(tx_abs_u64)?;
+        let (k_phich, i_phich) = self.k_phich_for_tx_sf(tx_sf)?;
+        let phich_abs = ((tx_abs_u64 + u64::from(k_phich)) % (ABS_SF_MOD as u64)) as u32;
 
         let proc_state = &mut self.processes[pid as usize];
         let is_new_tx = is_rar || !proc_state.has_tx || grant.ndi != proc_state.last_ndi;
@@ -448,8 +512,10 @@ impl UlHarqScheduler {
         };
 
         proc_state.active = true;
+        proc_state.scheduled_rv = rv_idx;
         proc_state.pending_tx_abs_sf = Some(tx_abs);
         proc_state.expected_phich_abs_sf = Some(phich_abs);
+        proc_state.expected_i_phich = i_phich;
         proc_state.grant = Some(grant);
         proc_state.last_phich_ack = None;
 
@@ -468,25 +534,43 @@ impl UlHarqScheduler {
         })
     }
 
-    /// Handles a `PHICH` `ACK` (`true`) or `NACK` (`false`) received in `(rx_sfn, rx_sf)`.
-    ///
-    /// Returns `Some(ScheduledUlTx)` when a `NACK` triggers a synchronous retransmission within
-    /// `max_retx`, or `None` on `ACK`, no matching process, or retry exhaustion.
+    /// Handles a `PHICH` `ACK` (`true`) or `NACK` (`false`) received in `(rx_sfn, rx_sf)`
+    /// with default `I_PHICH = 0`.
     pub fn on_phich(
         &mut self,
         rx_sfn: u16,
         rx_sf: u8,
         ack: bool,
     ) -> LteResult<Option<ScheduledUlTx>> {
-        if rx_sf > 9 {
+        self.on_phich_ex(rx_sfn, rx_sf, ack, 0)
+    }
+
+    /// Handles a `PHICH` `ACK` (`true`) or `NACK` (`false`) received in `(rx_sfn, rx_sf)`
+    /// with explicit `i_phich` (`0` or `1`, used by TDD Config 0 in DL subframes 0 and 5).
+    ///
+    /// Returns `Some(ScheduledUlTx)` when a `NACK` triggers a synchronous retransmission within
+    /// `max_retx`, or `None` on `ACK`, no matching process, or retry exhaustion.
+    pub fn on_phich_ex(
+        &mut self,
+        rx_sfn: u16,
+        rx_sf: u8,
+        ack: bool,
+        i_phich: u8,
+    ) -> LteResult<Option<ScheduledUlTx>> {
+        if rx_sf > 9 || i_phich > 1 {
             return Err(LteError::InvalidArg);
         }
-        let rx_abs = to_abs_sf(rx_sfn, rx_sf);
+        let rx_abs_u64 = self.unwrap_abs_sf(rx_sfn, rx_sf);
+        let rx_abs = (rx_abs_u64 % (ABS_SF_MOD as u64)) as u32;
         let match_pid = self
             .processes
             .iter()
             .take(self.proc_count as usize)
-            .find(|p| p.active && p.expected_phich_abs_sf == Some(rx_abs))
+            .find(|p| {
+                p.active
+                    && p.expected_phich_abs_sf == Some(rx_abs)
+                    && p.expected_i_phich == i_phich
+            })
             .map(|p| p.pid);
 
         let Some(pid) = match_pid else {
@@ -513,23 +597,26 @@ impl UlHarqScheduler {
             return Ok(None);
         }
 
-        let k_pusch = self.k_pusch_for_rx_sf(rx_sf, false)?;
-        let tx_abs = (rx_abs + u32::from(k_pusch)) % ABS_SF_MOD;
+        let k_pusch = self.k_pusch_for_phich(rx_sf, i_phich)?;
+        let tx_abs_u64 = rx_abs_u64 + u64::from(k_pusch);
+        let tx_abs = (tx_abs_u64 % (ABS_SF_MOD as u64)) as u32;
         let (tx_sfn, tx_sf) = from_abs_sf(tx_abs);
-        let k_phich = self.k_phich_for_tx_sf(tx_sf)?;
-        let next_phich_abs = (tx_abs + u32::from(k_phich)) % ABS_SF_MOD;
+        let (k_phich, next_i_phich) = self.k_phich_for_tx_sf(tx_sf)?;
+        let next_phich_abs = ((tx_abs_u64 + u64::from(k_phich)) % (ABS_SF_MOD as u64)) as u32;
 
         let p = &mut self.processes[pid as usize];
         let Some(grant) = p.grant else {
             return Ok(None);
         };
         let next_step = (p.rv_step + 1) & 3;
+        let rv_idx = RV_SEQUENCE[next_step as usize];
         p.rv_step = next_step;
+        p.scheduled_rv = rv_idx;
         p.retx_count = p.retx_count.saturating_add(1);
         p.pending_tx_abs_sf = Some(tx_abs);
         p.expected_phich_abs_sf = Some(next_phich_abs);
+        p.expected_i_phich = next_i_phich;
         p.last_phich_ack = Some(false);
-        let rv_idx = RV_SEQUENCE[next_step as usize];
 
         Ok(Some(ScheduledUlTx {
             abs_sf: tx_abs,
@@ -561,11 +648,7 @@ impl UlHarqScheduler {
 
         let p = &mut self.processes[match_pid as usize];
         let grant = p.grant?;
-        let rv_idx = if p.retx_count == 0 {
-            grant.rv_idx.map_or(RV_SEQUENCE[0], |v| v & 3)
-        } else {
-            RV_SEQUENCE[p.rv_step as usize]
-        };
+        let rv_idx = p.scheduled_rv;
         let is_retx = p.retx_count > 0;
         let is_rar_msg3 = grant.is_rar && p.retx_count == 0;
         p.pending_tx_abs_sf = None;
@@ -585,4 +668,130 @@ impl UlHarqScheduler {
             retune: self.plan_retune(target),
         })
     }
+}
+
+/// 3GPP TS 36.213 §5.1.1 PUSCH uplink power control (open-loop + closed-loop TPC `f(i)` + `P_CMAX`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UlPowerControl {
+    /// Configured maximum UE output power `P_CMAX` (dBm, typically `23.0` for Power Class 3).
+    pub p_cmax_dbm: f32,
+    /// Target received power `P_O_PUSCH` (dBm, e.g. `-85.0`).
+    pub p0_pusch_dbm: f32,
+    /// Fractional pathloss compensation factor `alpha` (`0.0..=1.0`).
+    pub alpha: f32,
+    /// Closed-loop TPC adjustment state `f(i)` (dB).
+    pub f_tpc_db: f32,
+    /// `true` for accumulated TPC commands (`-1, 0, +1, +3` dB), `false` for absolute (`-4, -1, +1, +4` dB).
+    pub accumulation_enabled: bool,
+}
+
+impl UlPowerControl {
+    /// TS 36.213 Table 5.1.1.1-2 accumulated TPC delta values (dB) for 2-bit DCI 0 `TPC` field.
+    pub const TPC_ACCUMULATED_DB: [f32; 4] = [-1.0, 0.0, 1.0, 3.0];
+    /// TS 36.213 Table 5.1.1.1-2 absolute TPC values (dB) for 2-bit DCI 0 `TPC` field.
+    pub const TPC_ABSOLUTE_DB: [f32; 4] = [-4.0, -1.0, 1.0, 4.0];
+
+    /// Constructs and validates a PUSCH uplink power controller.
+    pub fn new(
+        p_cmax_dbm: f32,
+        p0_pusch_dbm: f32,
+        alpha: f32,
+        accumulation_enabled: bool,
+    ) -> LteResult<Self> {
+        if !p_cmax_dbm.is_finite()
+            || !p0_pusch_dbm.is_finite()
+            || !alpha.is_finite()
+            || !(0.0..=1.0).contains(&alpha)
+        {
+            return Err(LteError::InvalidArg);
+        }
+        Ok(Self {
+            p_cmax_dbm,
+            p0_pusch_dbm,
+            alpha,
+            f_tpc_db: 0.0,
+            accumulation_enabled,
+        })
+    }
+
+    /// Applies a 2-bit DCI 0 TPC command (`0..=3`), updating and returning `f(i)` in dB.
+    pub fn apply_tpc(&mut self, tpc_2bit: u8) -> f32 {
+        let idx = (tpc_2bit & 0x03) as usize;
+        if self.accumulation_enabled {
+            self.f_tpc_db = clamp_f32(self.f_tpc_db + Self::TPC_ACCUMULATED_DB[idx], -60.0, 60.0);
+        } else {
+            self.f_tpc_db = Self::TPC_ABSOLUTE_DB[idx];
+        }
+        self.f_tpc_db
+    }
+
+    /// Resets the closed-loop TPC accumulator `f(i)` to `0.0` dB.
+    pub fn reset_tpc(&mut self) {
+        self.f_tpc_db = 0.0;
+    }
+
+    /// Computes unclamped target PUSCH transmit power (dBm):
+    /// `10*log10(M_PUSCH) + P_O_PUSCH + alpha * PL + delta_TF + f(i)`.
+    pub fn target_power_dbm(&self, m_pusch_rb: usize, pathloss_db: f32, delta_tf_db: f32) -> f32 {
+        let m_rb = m_pusch_rb.max(1) as f32;
+        10.0 * log10_f32(m_rb) + self.p0_pusch_dbm + self.alpha * pathloss_db + delta_tf_db
+            + self.f_tpc_db
+    }
+
+    /// Computes TS 36.213 §5.1.1.1 PUSCH transmit power clamped to `P_CMAX` (dBm).
+    pub fn pusch_tx_power_dbm(&self, m_pusch_rb: usize, pathloss_db: f32, delta_tf_db: f32) -> f32 {
+        let target = self.target_power_dbm(m_pusch_rb, pathloss_db, delta_tf_db);
+        if target > self.p_cmax_dbm {
+            self.p_cmax_dbm
+        } else {
+            target
+        }
+    }
+
+    /// Computes TS 36.213 §5.1.1.2 Power Headroom `PH = P_CMAX - P_target` (dB).
+    pub fn power_headroom_db(&self, m_pusch_rb: usize, pathloss_db: f32, delta_tf_db: f32) -> f32 {
+        self.p_cmax_dbm - self.target_power_dbm(m_pusch_rb, pathloss_db, delta_tf_db)
+    }
+}
+
+/// Scales complex baseband samples into signed 10-bit DAC IQ pairs (`-511..=511`) with
+/// phase-preserving radial peak limiting.
+///
+/// Writes `in_c.len().min(out_iq.len())` samples and returns the number written.
+pub fn scale_and_clip_to_dac10(
+    in_c: &[Complex32],
+    out_iq: &mut [[i16; 2]],
+    scale: f32,
+) -> usize {
+    const DAC10_MAX: f32 = 511.0;
+    let n = in_c.len().min(out_iq.len());
+    let g = if scale.is_finite() { scale } else { 0.0 };
+    for i in 0..n {
+        let mut re = in_c[i].re * g;
+        let mut im = in_c[i].im * g;
+        if !re.is_finite() || !im.is_finite() {
+            out_iq[i] = [0, 0];
+            continue;
+        }
+        let mag_sq = re * re + im * im;
+        if mag_sq > DAC10_MAX * DAC10_MAX {
+            let lim = DAC10_MAX / sqrt_f32(mag_sq);
+            re *= lim;
+            im *= lim;
+        }
+        let qi = if re >= 0.0 {
+            (re + 0.5) as i32
+        } else {
+            (re - 0.5) as i32
+        }
+        .clamp(-511, 511) as i16;
+        let qq = if im >= 0.0 {
+            (im + 0.5) as i32
+        } else {
+            (im - 0.5) as i32
+        }
+        .clamp(-511, 511) as i16;
+        out_iq[i] = [qi, qq];
+    }
+    n
 }

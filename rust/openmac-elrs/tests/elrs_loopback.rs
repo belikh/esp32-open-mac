@@ -293,17 +293,21 @@ mod loopback_tx_lab {
         ];
 
         for (i, &(bw, sf, cfo, frac, snr, inv_q)) in cases.iter().enumerate() {
-            let cfg = LoraConfig {
-                invert_q: inv_q,
+            let tx_cfg = LoraConfig {
+                invert_q: false,
                 ..LoraConfig::new_2g4(bw, sf, CodingRate::Cr4_8).unwrap()
             };
-            let need = LoraModulator::frame_samples(&cfg, frame.len()).unwrap();
+            let rx_cfg = LoraConfig {
+                invert_q: inv_q,
+                ..tx_cfg
+            };
+            let need = LoraModulator::frame_samples(&tx_cfg, frame.len()).unwrap();
             let mut tx = vec![Iq16::default(); need];
-            let n = LoraModulator::modulate(&permit, &frame, &cfg, &mut ws, &mut tx).unwrap();
-            let lead = cfg.symbol_samples() + 13;
+            let n = LoraModulator::modulate(&permit, &frame, &tx_cfg, &mut ws, &mut tx).unwrap();
+            let lead = tx_cfg.symbol_samples() + 13;
             let rx_iq = apply_channel(
                 &tx[..n],
-                cfg.sample_rate_hz() as f64,
+                tx_cfg.sample_rate_hz() as f64,
                 lead,
                 frac,
                 cfo,
@@ -312,13 +316,13 @@ mod loopback_tx_lab {
                 0xCAFE_0001 + i as u64,
             );
             let mut out = [0u8; 32];
-            let res = LoraDemodulator::demodulate(&rx_iq, &cfg, &mut ws, &mut out).unwrap();
+            let res = LoraDemodulator::demodulate(&rx_iq, &rx_cfg, &mut ws, &mut out).unwrap();
             assert_eq!(&out[..res.payload_len], &frame, "2.4G SF{sf} payload mismatch");
             assert!(res.crc_ok);
             assert_eq!(OtaPacket::decode(&out[..res.payload_len], uid_crc_init(&uid)), Ok(rc));
 
             // Wrong sync word must be rejected.
-            let mut wrong_sw = cfg;
+            let mut wrong_sw = rx_cfg;
             wrong_sw.sync_word = 0x34;
             assert!(LoraDemodulator::demodulate(&rx_iq, &wrong_sw, &mut ws, &mut out).is_err());
         }
@@ -342,17 +346,21 @@ mod loopback_tx_lab {
                 Err(ElrsError::HardwareBandUnsupported)
             );
 
-            let cfg = LoraConfig {
-                invert_q: inv_q,
+            let tx_cfg = LoraConfig {
+                invert_q: false,
                 ..LoraConfig::new_subghz(band, bw, sf, CodingRate::Cr4_7).unwrap()
             };
-            let need = LoraModulator::frame_samples(&cfg, payload.len()).unwrap();
+            let rx_cfg = LoraConfig {
+                invert_q: inv_q,
+                ..tx_cfg
+            };
+            let need = LoraModulator::frame_samples(&tx_cfg, payload.len()).unwrap();
             let mut tx = vec![Iq16::default(); need];
-            let n = LoraModulator::modulate(&permit, &payload, &cfg, &mut ws, &mut tx).unwrap();
+            let n = LoraModulator::modulate(&permit, &payload, &tx_cfg, &mut ws, &mut tx).unwrap();
             let rx_iq = apply_channel(
                 &tx[..n],
-                cfg.sample_rate_hz() as f64,
-                cfg.symbol_samples() + 9,
+                tx_cfg.sample_rate_hz() as f64,
+                tx_cfg.symbol_samples() + 9,
                 frac,
                 cfo,
                 5.0,
@@ -360,7 +368,7 @@ mod loopback_tx_lab {
                 0xBEEF_1000 + sf as u64,
             );
             let mut out = [0u8; 32];
-            let res = LoraDemodulator::demodulate(&rx_iq, &cfg, &mut ws, &mut out).unwrap();
+            let res = LoraDemodulator::demodulate(&rx_iq, &rx_cfg, &mut ws, &mut out).unwrap();
             assert_eq!(&out[..res.payload_len], &payload);
             assert!(res.crc_ok);
         }
@@ -378,16 +386,20 @@ mod loopback_tx_lab {
             (650_000u32, FlrcCodingRate::Cr1_2, -12_000.0f64, 0.25f64, 13.0f64, true),
             (650_000u32, FlrcCodingRate::Cr3_4, 15_000.0f64, 0.45f64, 16.0f64, true),
         ] {
-            let cfg = FlrcConfig {
-                invert_q: inv_q,
+            let tx_cfg = FlrcConfig {
+                invert_q: false,
                 ..FlrcConfig::new_2g4(bitrate, cr).unwrap()
             };
-            let need = FlrcModulator::frame_samples(&cfg, payload.len()).unwrap();
+            let rx_cfg = FlrcConfig {
+                invert_q: inv_q,
+                ..tx_cfg
+            };
+            let need = FlrcModulator::frame_samples(&tx_cfg, payload.len()).unwrap();
             let mut tx = vec![Iq16::default(); need];
-            let n = FlrcModulator::modulate(&permit, &payload, &cfg, &mut tx).unwrap();
+            let n = FlrcModulator::modulate(&permit, &payload, &tx_cfg, &mut tx).unwrap();
             let rx_iq = apply_channel(
                 &tx[..n],
-                cfg.sample_rate_hz() as f64,
+                tx_cfg.sample_rate_hz() as f64,
                 31,
                 frac,
                 cfo,
@@ -396,12 +408,12 @@ mod loopback_tx_lab {
                 0xF1FC_0000 + bitrate as u64,
             );
             let mut out = [0u8; 48];
-            let res = FlrcDemodulator::demodulate(&rx_iq, &cfg, &mut ws, &mut out).unwrap();
+            let res = FlrcDemodulator::demodulate(&rx_iq, &rx_cfg, &mut ws, &mut out).unwrap();
             assert_eq!(&out[..res.payload_len], &payload);
             assert!(res.sync_corr > 0.65);
 
             // Wrong sync word must fail.
-            let mut wrong = cfg;
+            let mut wrong = rx_cfg;
             wrong.sync_word ^= 0x00FF_00FF;
             assert!(FlrcDemodulator::demodulate(&rx_iq, &wrong, &mut ws, &mut out).is_err());
         }
@@ -414,9 +426,13 @@ mod loopback_tx_lab {
         let mut tx_link = ElrsLink::<80>::new_rx(uid, BandId::Band2G4, 80, 3).unwrap();
         let mut rx_link = ElrsLink::<80>::new_rx(uid, BandId::Band2G4, 80, 0).unwrap();
         let mut lora_ws = LoraWorkspaceSubGhz::new();
+        let tx_cfg = LoraConfig {
+            invert_q: false,
+            ..LoraConfig::new_2g4(500_000, 5, CodingRate::Cr4_8).unwrap()
+        };
         let cfg = LoraConfig {
             invert_q: true,
-            ..LoraConfig::new_2g4(500_000, 5, CodingRate::Cr4_8).unwrap()
+            ..tx_cfg
         };
 
         // Advance TX FHSS so Sync alignment is visibly verified.
@@ -432,14 +448,14 @@ mod loopback_tx_lab {
             rate_index: tx_link.rate_index(),
             uid_hash: uid_hash3(&uid),
         });
-        let mut tx_iq = vec![Iq16::default(); LoraModulator::frame_samples(&cfg, 8).unwrap()];
+        let mut tx_iq = vec![Iq16::default(); LoraModulator::frame_samples(&tx_cfg, 8).unwrap()];
         let n = tx_link
-            .modulate_lora_frame(&permit, &sync_pkt, &cfg, &mut lora_ws, &mut tx_iq)
+            .modulate_lora_frame(&permit, &sync_pkt, &tx_cfg, &mut lora_ws, &mut tx_iq)
             .unwrap();
         let ch_iq = apply_channel(
             &tx_iq[..n],
-            cfg.sample_rate_hz() as f64,
-            cfg.symbol_samples() + 5,
+            tx_cfg.sample_rate_hz() as f64,
+            tx_cfg.symbol_samples() + 5,
             0.31,
             5_000.0,
             10.0,
@@ -477,18 +493,22 @@ mod loopback_tx_lab {
             downlink_snr_db: 6,
             tx_power_mw: 250,
         });
-        let flrc_cfg = FlrcConfig {
-            invert_q: true,
+        let flrc_tx_cfg = FlrcConfig {
+            invert_q: false,
             ..FlrcConfig::new_2g4(1_300_000, FlrcCodingRate::Cr1_2).unwrap()
         };
+        let flrc_cfg = FlrcConfig {
+            invert_q: true,
+            ..flrc_tx_cfg
+        };
         let mut flrc_ws = FlrcWorkspace::new();
-        let mut ft = vec![Iq16::default(); FlrcModulator::frame_samples(&flrc_cfg, 11).unwrap()];
+        let mut ft = vec![Iq16::default(); FlrcModulator::frame_samples(&flrc_tx_cfg, 11).unwrap()];
         let fn_s = tx_link
-            .modulate_flrc_frame(&permit, &tlm, &flrc_cfg, &mut ft)
+            .modulate_flrc_frame(&permit, &tlm, &flrc_tx_cfg, &mut ft)
             .unwrap();
         let ch_flrc = apply_channel(
             &ft[..fn_s],
-            flrc_cfg.sample_rate_hz() as f64,
+            flrc_tx_cfg.sample_rate_hz() as f64,
             25,
             0.4,
             -14_000.0,
@@ -542,5 +562,68 @@ mod loopback_tx_lab {
             rx_link.advance_slot(false);
         }
         assert_eq!(rx_link.state(), LinkState::Disconnected);
+    }
+
+    #[test]
+    fn tx_invert_q_flrc_preamble_cap_and_dac10_scaling() {
+        let permit = TxPermitToken::acquire_lab_only();
+        let payload = [0x12u8, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+
+        // 1. FLRC preamble_bytes > 16 must be rejected cleanly (no stack panic).
+        let mut bad_flrc = FlrcConfig::new_2g4(1_300_000, FlrcCodingRate::Cr1_2).unwrap();
+        bad_flrc.preamble_bytes = 17;
+        assert_eq!(bad_flrc.validate(), Err(ElrsError::InvalidArg));
+        let mut dummy = [Iq16::default(); 64];
+        assert_eq!(
+            FlrcModulator::modulate(&permit, &payload, &bad_flrc, &mut dummy),
+            Err(ElrsError::InvalidArg)
+        );
+
+        // 2. LoRa and FLRC TX must honour cfg.invert_q directly (exact Q negation) and scale to 10-bit DAC.
+        let lora_norm = LoraConfig {
+            invert_q: false,
+            ..LoraConfig::new_2g4(500_000, 6, CodingRate::Cr4_8).unwrap()
+        };
+        let lora_inv = LoraConfig {
+            invert_q: true,
+            ..lora_norm
+        };
+        let mut lws = LoraWorkspaceSubGhz::new();
+        let lneed = LoraModulator::frame_samples(&lora_norm, payload.len()).unwrap();
+        let mut l_tx_n = vec![Iq16::default(); lneed];
+        let mut l_tx_i = vec![Iq16::default(); lneed];
+        LoraModulator::modulate_scaled(&permit, &payload, &lora_norm, 511, &mut lws, &mut l_tx_n).unwrap();
+        LoraModulator::modulate_scaled(&permit, &payload, &lora_inv, 511, &mut lws, &mut l_tx_i).unwrap();
+        for (&a, &b) in l_tx_n.iter().zip(l_tx_i.iter()) {
+            assert_eq!(a.i, b.i);
+            assert_eq!(a.q.saturating_neg(), b.q);
+            assert!((-511..=511).contains(&a.i) && (-511..=511).contains(&a.q));
+        }
+        // Direct demod of invert_q TX with invert_q RX succeeds with zero channel inversion.
+        let mut out = [0u8; 32];
+        let res = LoraDemodulator::demodulate(&l_tx_i, &lora_inv, &mut lws, &mut out).unwrap();
+        assert_eq!(&out[..res.payload_len], &payload);
+
+        let flrc_norm = FlrcConfig {
+            invert_q: false,
+            ..FlrcConfig::new_2g4(1_300_000, FlrcCodingRate::Cr1_2).unwrap()
+        };
+        let flrc_inv = FlrcConfig {
+            invert_q: true,
+            ..flrc_norm
+        };
+        let fneed = FlrcModulator::frame_samples(&flrc_norm, payload.len()).unwrap();
+        let mut f_tx_n = vec![Iq16::default(); fneed];
+        let mut f_tx_i = vec![Iq16::default(); fneed];
+        FlrcModulator::modulate_scaled(&permit, &payload, &flrc_norm, 511, &mut f_tx_n).unwrap();
+        FlrcModulator::modulate_scaled(&permit, &payload, &flrc_inv, 511, &mut f_tx_i).unwrap();
+        for (&a, &b) in f_tx_n.iter().zip(f_tx_i.iter()) {
+            assert_eq!(a.i, b.i);
+            assert_eq!(a.q.saturating_neg(), b.q);
+            assert!((-511..=511).contains(&a.i) && (-511..=511).contains(&a.q));
+        }
+        let mut fws = FlrcWorkspace::new();
+        let fres = FlrcDemodulator::demodulate(&f_tx_i, &flrc_inv, &mut fws, &mut out).unwrap();
+        assert_eq!(&out[..fres.payload_len], &payload);
     }
 }

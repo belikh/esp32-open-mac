@@ -655,4 +655,53 @@ fn tx_lab_esb_ack_payload_retry_fsm_and_ant_modulators() {
     let sn = encode_serial_msg(&smsg, &mut sbuf).unwrap();
     let (sp, _) = parse_serial_msg(&sbuf[..sn]).unwrap();
     assert_eq!(sp.data(), &[0x00, 0x39]);
+
+    // Regression: encode_serial_msg rejects len > MAX_SERIAL_DATA_LEN without panicking.
+    let bad_smsg = AntSerialMsg {
+        msg_id: openmac_ism24::ant::msg_id::CHANNEL_RF_FREQ,
+        data,
+        len: (MAX_SERIAL_DATA_LEN as u8) + 1,
+    };
+    assert!(encode_serial_msg(&bad_smsg, &mut sbuf).is_err());
+
+    // Regression: 0-byte ACK payload succeeds under PayloadMode::Fixed(8).
+    let fixed_cfg = EsbConfig {
+        payload_mode: PayloadMode::Fixed(8),
+        ..cfg
+    };
+    let mut fixed_tx = EsbTx::new(
+        fixed_cfg,
+        EsbTxConfig {
+            max_retries: 1,
+            retry_delay_us: 250,
+            pid_start: 2,
+        },
+    )
+    .unwrap();
+    let mut ack_bits = [0u8; openmac_ism24::esb::MAX_FRAME_BITS];
+    assert!(fixed_tx.build_ack_bits(2, &[], &tok, &mut ack_bits).is_ok());
+
+    // Regression: begin_tx does not mutate next_pid on invalid payload length or WaitAck error.
+    assert_eq!(
+        fixed_tx.begin_tx(b"BAD", false, &tok),
+        Err(EsbError::InvalidPayloadLen)
+    );
+    let f_ok = fixed_tx.begin_tx(b"12345678", false, &tok).unwrap();
+    assert_eq!(f_ok.pcf.pid, 2, "PID must remain 2 after failed begin_tx");
+    assert_eq!(
+        fixed_tx.begin_tx(b"12345678", false, &tok),
+        Err(EsbError::InvalidTxState)
+    );
+    let (_, ack_f) = fixed_tx.build_ack_bits(f_ok.pcf.pid, &[], &tok, &mut ack_bits).unwrap();
+    fixed_tx.on_ack_received(&ack_f).unwrap();
+    let f_next = fixed_tx.begin_tx(b"12345678", false, &tok).unwrap();
+    assert_eq!(f_next.pcf.pid, 3, "PID must advance only once after successful begin_tx");
+
+    // Regression: GfskConfig rejects zero rate and modulate_bits_scaled rejects amplitude <= 0.
+    assert!(GfskConfig::esb_1m(0, 160_000, false).is_err());
+    let mut small = [IqSample::default(); 32];
+    assert_eq!(
+        openmac_ism24::gfsk::modulate_bits_scaled(&gfsk, &[0, 1], 0, &tok, &mut small),
+        Err(openmac_ism24::gfsk::GfskError::InvalidAmplitude)
+    );
 }

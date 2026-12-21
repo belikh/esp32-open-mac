@@ -730,3 +730,69 @@ fn tx_lab_modulate_ira_and_ul_precompensation_loopback() {
         Err(NtnError::ValidityExpired)
     );
 }
+
+#[cfg(feature = "tx-lab")]
+#[test]
+fn tx_ul_precomp_invert_q_and_ira_rrc_loopback() {
+    use openmac_ntn::{modulate_ira_burst, TxPermitToken};
+
+    let permit = TxPermitToken::lab_loopback();
+    let leo = KeplerOrbit::from_profile(OrbitProfile::Leo600km, 153.02, -25.0).unwrap();
+    let sat = leo.propagate_ecef(0.0).unwrap();
+    let sib = Sib19 {
+        epoch_time: None,
+        ntn_ul_sync_validity_duration_s: 15,
+        k_offset_ms: 25,
+        k_mac_ms: None,
+        ephemeris_ecef: Some(Sib19Ephemeris::from_ecef_state(&sat).unwrap()),
+        ta_common_us: 1_000.0,
+        ta_common_drift_ppb_s: 0.0,
+        cell_specific_koffset: 25,
+        polarization_info: None,
+    };
+    let ue = GeodeticPos::new(-27.47, 153.02, 50.0).unwrap();
+    let mut mon = NtnLinkMonitor::new(sib, ue, 2.18e9, 10.0).unwrap();
+    let g = mon.step(0.0).unwrap();
+
+    // Verify TX invert_q conjugates OUTPUT Q after Doppler rotation:
+    // hardware TX conjugates (I - jQ -> I + jQ), then satellite channel applies +ul_doppler.
+    let fs = 200_000.0;
+    let ul_freq = 1.99e9;
+    let ul_doppler = g.doppler_hz * (ul_freq / 2.18e9);
+    let ul_drift = g.doppler_drift_hz_s * (ul_freq / 2.18e9);
+    let base = vec![Iq16::new(8_000, 6_000); 512];
+    let mut precomp_hw = vec![Iq16::default(); 512];
+    mon.precompensate_ul_iq(&permit, ul_freq, &base, fs, true, &mut precomp_hw)
+        .unwrap();
+    // Simulate ESP32-S3 TX hardware conjugation (Q -> -Q) followed by satellite +ul_doppler.
+    let radiated: Vec<Iq16> = precomp_hw
+        .iter()
+        .map(|s| Iq16::new(s.i, s.q.saturating_neg()))
+        .collect();
+    let mut at_sat = vec![Iq16::default(); 512];
+    apply_doppler_ramp(&radiated, fs, ul_doppler, ul_drift, false, &mut at_sat).unwrap();
+    let avg_i: f64 = at_sat.iter().map(|s| s.i as f64).sum::<f64>() / at_sat.len() as f64;
+    let avg_q: f64 = at_sat.iter().map(|s| s.q as f64).sum::<f64>() / at_sat.len() as f64;
+    assert!((avg_i - 8_000.0).abs() < 60.0, "avg_i={avg_i}");
+    assert!((avg_q - 6_000.0).abs() < 60.0, "avg_q={avg_q}");
+
+    // Verify RRC-shaped IRA burst with invert_q = true decodes directly with invert_q = true RX.
+    let payload = RingAlertPayload {
+        sat_id: 55,
+        beam_id: 12,
+        timestamp_ticks: 98_765,
+        paging_slot_count: 2,
+        tmsi_count: 2,
+        tmsi_list: [0xAABB_CCDD, 0x1122_3344, 0, 0],
+    };
+    let cfg = MssModemConfig {
+        sample_rate_hz: fs,
+        preamble_len: PreambleLen::Long64,
+        invert_q: true,
+        max_doppler_search_hz: 45_000.0,
+    };
+    let mut iq = vec![Iq16::default(); 1600];
+    let n = modulate_ira_burst(&permit, &payload, &cfg, 16_000, &mut iq).unwrap();
+    let res = demodulate_ira_burst(&iq[..n], &cfg).unwrap();
+    assert_eq!(res.payload, payload);
+}

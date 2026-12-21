@@ -608,16 +608,18 @@ impl LoraModulator {
         Ok(total_syms * m + sfd_samples)
     }
 
-    /// Modulates `payload` into `out_iq` (`I + jQ`). Requires an explicit [`TxPermitToken`].
-    pub fn modulate<const MAX_N: usize>(
+    /// Modulates `payload` into `out_iq` (`I + jQ`, or `I - jQ` when `cfg.invert_q` is set)
+    /// with explicit peak sample amplitude (`1..=i16::MAX`, e.g. `511` for a 10-bit DAC).
+    pub fn modulate_scaled<const MAX_N: usize>(
         _permit: &TxPermitToken,
         payload: &[u8],
         cfg: &LoraConfig,
+        amplitude: i16,
         ws: &mut LoraWorkspace<MAX_N>,
         out_iq: &mut [Iq16],
     ) -> ElrsResult<usize> {
         cfg.validate()?;
-        if payload.len() > LORA_MAX_PAYLOAD {
+        if payload.len() > LORA_MAX_PAYLOAD || amplitude <= 0 {
             return Err(ElrsError::InvalidArg);
         }
         let need = Self::frame_samples(cfg, payload.len())?;
@@ -692,17 +694,17 @@ impl LoraModulator {
         }
 
         // Synthesise complex CSS waveform into out_iq.
-        const AMP: f32 = 24_000.0;
+        let amp = amplitude as f32;
         let mut cursor = 0usize;
 
         for _ in 0..cfg.preamble_len {
-            write_chirp(&mut out_iq[cursor..cursor + m], 0, n_f, m_f, false, AMP);
+            write_chirp(&mut out_iq[cursor..cursor + m], 0, n_f, m_f, false, cfg.invert_q, amp);
             cursor += m;
         }
         let (sw0, sw1) = cfg.sync_symbols();
-        write_chirp(&mut out_iq[cursor..cursor + m], sw0, n_f, m_f, false, AMP);
+        write_chirp(&mut out_iq[cursor..cursor + m], sw0, n_f, m_f, false, cfg.invert_q, amp);
         cursor += m;
-        write_chirp(&mut out_iq[cursor..cursor + m], sw1, n_f, m_f, false, AMP);
+        write_chirp(&mut out_iq[cursor..cursor + m], sw1, n_f, m_f, false, cfg.invert_q, amp);
         cursor += m;
 
         // 2.25 base downchirps for the SFD.
@@ -710,18 +712,31 @@ impl LoraModulator {
             let u = (k as f32 / m_f) - floor_f32(k as f32 / m_f);
             let phi = -chirp_phase(u, n_f);
             let (s, c) = sin_cos_turns(phi);
-            out_iq[cursor + k] = Iq16::from_f32(c, s, AMP);
+            let q = if cfg.invert_q { -s } else { s };
+            out_iq[cursor + k] = Iq16::from_f32(c, q, amp);
         }
         cursor += sfd_samples;
 
         let total_data_syms = HEADER_SYMBOLS + payload_syms;
         for i in 0..total_data_syms {
             let sym = gray_to_bin(ws.symbols[i]) << shift_ldro;
-            write_chirp(&mut out_iq[cursor..cursor + m], sym, n_f, m_f, false, AMP);
+            write_chirp(&mut out_iq[cursor..cursor + m], sym, n_f, m_f, false, cfg.invert_q, amp);
             cursor += m;
         }
 
         Ok(cursor)
+    }
+
+    /// Modulates `payload` into `out_iq` (`I + jQ`, or `I - jQ` when `cfg.invert_q` is set)
+    /// at default amplitude `24_000`. Requires an explicit [`TxPermitToken`].
+    pub fn modulate<const MAX_N: usize>(
+        permit: &TxPermitToken,
+        payload: &[u8],
+        cfg: &LoraConfig,
+        ws: &mut LoraWorkspace<MAX_N>,
+        out_iq: &mut [Iq16],
+    ) -> ElrsResult<usize> {
+        Self::modulate_scaled(permit, payload, cfg, 24_000, ws, out_iq)
     }
 }
 
@@ -731,7 +746,15 @@ fn chirp_phase(u: f32, n_f: f32) -> f32 {
 }
 
 #[cfg(any(test, feature = "tx-lab"))]
-fn write_chirp(out: &mut [Iq16], sym: u16, n_f: f32, m_f: f32, down: bool, amp: f32) {
+fn write_chirp(
+    out: &mut [Iq16],
+    sym: u16,
+    n_f: f32,
+    m_f: f32,
+    down: bool,
+    invert_q: bool,
+    amp: f32,
+) {
     let shift = (sym as f32) / n_f;
     for (k, dst) in out.iter_mut().enumerate() {
         let u = (k as f32) / m_f + shift;
@@ -742,7 +765,8 @@ fn write_chirp(out: &mut [Iq16], sym: u16, n_f: f32, m_f: f32, down: bool, amp: 
             chirp_phase(v, n_f)
         };
         let (s, c) = sin_cos_turns(phi);
-        *dst = Iq16::from_f32(c, s, amp);
+        let q = if invert_q { -s } else { s };
+        *dst = Iq16::from_f32(c, q, amp);
     }
 }
 
@@ -1060,9 +1084,6 @@ mod tests {
             let lead = cfg.symbol_samples();
             let n_samp = LoraModulator::modulate(&permit, &payload, &cfg, &mut ws, &mut tx_iq[lead..]).unwrap();
             let total = lead + n_samp + cfg.symbol_samples() / 2;
-            if invert {
-                crate::math::invert_q_inplace(&mut tx_iq[..total]);
-            }
             let mut rx_buf = [0u8; 32];
             let res = LoraDemodulator::demodulate(&tx_iq[..total], &cfg, &mut ws, &mut rx_buf).unwrap();
             assert_eq!(&rx_buf[..res.payload_len], &payload);

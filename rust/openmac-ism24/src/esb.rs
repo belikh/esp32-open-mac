@@ -778,12 +778,14 @@ impl EsbTx {
         payload: &[u8],
         pid: u8,
         no_ack: bool,
+        allow_empty_ack: bool,
     ) -> Result<EsbFrame, EsbError> {
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(EsbError::InvalidPayloadLen);
         }
         if let PayloadMode::Fixed(fixed_len) = self.esb.payload_mode {
-            if payload.len() != fixed_len as usize {
+            let empty_ack_ok = allow_empty_ack && payload.is_empty();
+            if !empty_ack_ok && payload.len() != fixed_len as usize {
                 return Err(EsbError::InvalidPayloadLen);
             }
         }
@@ -809,6 +811,9 @@ impl EsbTx {
 
     /// Start transmitting a new packet, advancing the 2-bit PID and entering `WaitAck`
     /// unless `no_ack` is `true`.
+    ///
+    /// Rejects calls while an earlier packet is still awaiting ACK (`EsbTxState::WaitAck`)
+    /// or when `payload` length is invalid, without mutating `next_pid`.
     pub fn begin_tx(
         &mut self,
         payload: &[u8],
@@ -816,9 +821,12 @@ impl EsbTx {
         token: &TxPermitToken,
     ) -> Result<EsbFrame, EsbError> {
         let _ = token;
+        if matches!(self.state, EsbTxState::WaitAck { .. }) {
+            return Err(EsbError::InvalidTxState);
+        }
         let pid = self.next_pid;
+        let frame = self.construct_frame(payload, pid, no_ack, false)?;
         self.next_pid = (self.next_pid + 1) & 0x03;
-        let frame = self.construct_frame(payload, pid, no_ack)?;
         self.active_frame = Some(frame);
         self.state = if no_ack {
             EsbTxState::Idle
@@ -847,6 +855,8 @@ impl EsbTx {
     }
 
     /// Build an empty ACK or ACK-with-payload matching a received packet's `pid`.
+    ///
+    /// Empty (`0`-byte) ACKs are always permitted even when `PayloadMode::Fixed(n > 0)` is active.
     pub fn build_ack_bits(
         &self,
         pid: u8,
@@ -854,7 +864,7 @@ impl EsbTx {
         token: &TxPermitToken,
         out_bits: &mut [u8; MAX_FRAME_BITS],
     ) -> Result<(usize, EsbFrame), EsbError> {
-        let frame = self.construct_frame(ack_payload, pid & 0x03, false)?;
+        let frame = self.construct_frame(ack_payload, pid & 0x03, false, true)?;
         let n = encode_frame_bits(&frame, token, out_bits)?;
         Ok((n, frame))
     }

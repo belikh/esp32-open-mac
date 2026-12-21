@@ -280,7 +280,7 @@ void rs_mark_iface_up(rs_mac_interface_type_t interface);
 void rs_mark_iface_down(rs_mac_interface_type_t interface);
 void c_hand_rx_to_mac_stack(dma_list_item* item);
 
-void c_transmit_data_frame(rs_mac_interface_type_t interface, uint8_t* frame, size_t len);
+bool c_transmit_data_frame(rs_mac_interface_type_t interface, uint8_t* frame, size_t len);
 void rs_recycle_mac_tx_data(uint8_t* frame);
 uint8_t* rs_get_mac_rx_frame(size_t size_required);
 void c_recycle_mac_rx_frame(uint8_t* buffer);

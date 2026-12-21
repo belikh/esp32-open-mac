@@ -6,6 +6,8 @@
 use crate::error::{NtnError, NtnResult};
 use crate::mss_burst::MssDemodResult;
 use crate::orbit::{apply_doppler_ramp, GeodeticPos, LinkGeometry};
+#[cfg(any(test, feature = "tx-lab"))]
+use crate::orbit::apply_doppler_ramp_tx;
 use crate::sib19::Sib19;
 use crate::Iq16;
 #[cfg(any(test, feature = "tx-lab"))]
@@ -153,7 +155,9 @@ impl NtnLinkMonitor {
             return Err(NtnError::InvalidConfig);
         }
         let scale = ul_carrier_hz / self.dl_carrier_hz;
-        apply_doppler_ramp(
+        // Apply Doppler pre-compensation in standard I + jQ, then conjugate output Q if the TX
+        // front end is spectrally inverted (`I - jQ`).
+        apply_doppler_ramp_tx(
             input,
             sample_rate_hz,
             -self.tracked_doppler_hz * scale,

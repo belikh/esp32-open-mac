@@ -354,3 +354,163 @@ fn test_start_stop_connect_scan_channel_and_events() {
         assert_eq!(esp_wifi_deinit(), OPENMAC_ESP_OK);
     }
 }
+
+#[test]
+fn test_80211_tx_and_netif_backpressure() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_state_for_test();
+    reset_mocks();
+
+    unsafe {
+        let mut frame = [0u8; 32];
+        frame[0] = 0x80; // Management Beacon
+        frame[4..10].copy_from_slice(&[0xff; 6]); // Broadcast RA
+        frame[22] = 0x05; // Fragment number 5
+
+        // Rejected before init & start.
+        assert_eq!(
+            esp_wifi_80211_tx(
+                wifi_interface_t_WIFI_IF_STA,
+                frame.as_ptr() as *const c_void,
+                frame.len() as core::ffi::c_int,
+                true,
+            ),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+
+        let init_cfg = wifi_init_config_default();
+        assert_eq!(esp_wifi_init(&init_cfg), OPENMAC_ESP_OK);
+        assert_eq!(
+            esp_wifi_80211_tx(
+                wifi_interface_t_WIFI_IF_STA,
+                frame.as_ptr() as *const c_void,
+                frame.len() as core::ffi::c_int,
+                true,
+            ),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+
+        assert_eq!(esp_wifi_set_mode(wifi_mode_t_WIFI_MODE_STA), OPENMAC_ESP_OK);
+        assert_eq!(esp_wifi_start(), OPENMAC_ESP_OK);
+
+        // Rejects too-short frame and buffer larger than smart frame payload_size - 4.
+        assert_eq!(
+            esp_wifi_80211_tx(
+                wifi_interface_t_WIFI_IF_STA,
+                frame.as_ptr() as *const c_void,
+                23,
+                true,
+            ),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+        with_mock(|m| m.smart_frame_payload_size = 34); // 32 + 4 = 36 > 34
+        assert_eq!(
+            esp_wifi_80211_tx(
+                wifi_interface_t_WIFI_IF_STA,
+                frame.as_ptr() as *const c_void,
+                32,
+                true,
+            ),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+        assert_eq!(with_mock(|m| m.recycled_smart_frames), 1);
+        with_mock(|m| m.smart_frame_payload_size = 1600);
+
+        // Broadcast management frame: appends 4 zero FCS bytes, sets NO_ACK, assigns monotonic seq.
+        assert_eq!(
+            esp_wifi_80211_tx(
+                wifi_interface_t_WIFI_IF_STA,
+                frame.as_ptr() as *const c_void,
+                32,
+                true,
+            ),
+            OPENMAC_ESP_OK
+        );
+        with_mock(|m| {
+            assert_eq!(m.tx_80211_calls, 1);
+            assert_eq!(m.last_tx_80211_len, 36);
+            assert_eq!(m.last_tx_80211_flags, OPENMAC_RS_TX_FLAG_NO_ACK);
+            assert_eq!(&m.last_tx_80211_buf[32..36], &[0, 0, 0, 0]);
+            let sc = u16::from_le_bytes([m.last_tx_80211_buf[22], m.last_tx_80211_buf[23]]);
+            assert_eq!(sc & 0x0f, 5);
+            assert_eq!(sc >> 4, 0);
+        });
+
+        // Second unicast frame gets seq = 1 and RS_TX_FLAG_NONE.
+        frame[4..10].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(
+            esp_wifi_80211_tx(
+                wifi_interface_t_WIFI_IF_STA,
+                frame.as_ptr() as *const c_void,
+                32,
+                true,
+            ),
+            OPENMAC_ESP_OK
+        );
+        with_mock(|m| {
+            assert_eq!(m.last_tx_80211_flags, OPENMAC_RS_TX_FLAG_NONE);
+            let sc = u16::from_le_bytes([m.last_tx_80211_buf[22], m.last_tx_80211_buf[23]]);
+            assert_eq!(sc >> 4, 1);
+        });
+
+        // Control frame (ftype == 1) does NOT have bytes 22..24 overwritten even when en_sys_seq == true.
+        let mut ctrl = [0u8; 24];
+        ctrl[0] = 0x84; // BAR (control)
+        ctrl[4..10].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        ctrl[22] = 0xAB;
+        ctrl[23] = 0xCD;
+        assert_eq!(
+            esp_wifi_80211_tx(
+                wifi_interface_t_WIFI_IF_STA,
+                ctrl.as_ptr() as *const c_void,
+                24,
+                true,
+            ),
+            OPENMAC_ESP_OK
+        );
+        with_mock(|m| {
+            assert_eq!(m.last_tx_80211_buf[22], 0xAB);
+            assert_eq!(m.last_tx_80211_buf[23], 0xCD);
+        });
+
+        // TX submission failure recycles smart frame and returns OPENMAC_ESP_ERR_NO_MEM.
+        with_mock(|m| {
+            m.tx_80211_ok = false;
+            m.recycled_smart_frames = 0;
+        });
+        assert_eq!(
+            esp_wifi_80211_tx(
+                wifi_interface_t_WIFI_IF_STA,
+                frame.as_ptr() as *const c_void,
+                32,
+                false,
+            ),
+            OPENMAC_ESP_ERR_NO_MEM
+        );
+        assert_eq!(with_mock(|m| m.recycled_smart_frames), 1);
+
+        // Netif TX backpressure propagates OPENMAC_ESP_ERR_NO_MEM and rejects len > u16::MAX.
+        let mut eth = [0u8; 60];
+        with_mock(|m| m.tx_data_ok = false);
+        assert_eq!(
+            esp_wifi_internal_tx(
+                wifi_interface_t_WIFI_IF_STA,
+                eth.as_mut_ptr() as *mut c_void,
+                eth.len() as u16,
+            ),
+            OPENMAC_ESP_ERR_NO_MEM
+        );
+        assert_eq!(
+            esp_wifi_internal_tx_by_ref(
+                wifi_interface_t_WIFI_IF_STA,
+                eth.as_mut_ptr() as *mut c_void,
+                (u16::MAX as usize) + 1,
+                ptr::null_mut(),
+            ),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+
+        assert_eq!(esp_wifi_stop(), OPENMAC_ESP_OK);
+        assert_eq!(esp_wifi_deinit(), OPENMAC_ESP_OK);
+    }
+}

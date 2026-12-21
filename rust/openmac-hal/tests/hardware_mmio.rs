@@ -418,3 +418,325 @@ fn test_hwinit_s3_and_esp32() {
         assert_ne!(mmio::read32(0x3ff7_5028) & (1 << 31), 0);
     }
 }
+
+fn make_smart_frame(
+    buf: &mut [u8],
+    len: usize,
+    rate: u32,
+    flags: u8,
+    crypto_key_slot: u8,
+    retries: u8,
+) -> rust_crate::ffi::rs_smart_frame_t {
+    rust_crate::ffi::rs_smart_frame_t {
+        payload: buf.as_mut_ptr(),
+        payload_length: len,
+        payload_size: buf.len(),
+        rate,
+        flags,
+        crypto_key_slot,
+        tid: 0,
+        tx_retries_limit: retries,
+        tx_ctx: ptr::null_mut(),
+    }
+}
+
+#[test]
+fn test_tx_slot_reservation_crypto_slot_pti_and_dma_bounds() {
+    use rust_crate::ffi::{RS_TX_FLAG_HW_ENCRYPT, RS_TX_FLAG_REPORT_STATUS};
+
+    let _guard = TEST_LOCK.lock().unwrap();
+    mmio_reset();
+    host_reset_mock(32, 100_005);
+    unsafe {
+        host_test::reset_tx_state();
+
+        // Pre-seed PLCP2 PTI bits [31:4] on slot 1 to verify program_tx_slot_hw preserves them.
+        let plcp2_slot1 = MAC_TX_PLCP2_BASE - MAC_TX_SLOT_STRIDE * 1;
+        mmio::mock_set_reg(plcp2_slot1, 0xABCD_EF10);
+
+        // Submit bulk data frames -> must allocate slots 1..TX_SLOT_CNT, leaving slot 0 reserved!
+        let mut data_bufs = [[0u8; 64]; TX_SLOT_CNT];
+        let mut data_frames = Vec::new();
+        for b in &mut data_bufs {
+            b[0] = 0x88; // QoS Data
+            b[1] = 0x41; // Protected + ToDS
+            data_frames.push(make_smart_frame(
+                b,
+                60,
+                0x13,
+                RS_TX_FLAG_REPORT_STATUS as u8,
+                0,
+                5,
+            ));
+        }
+        for i in 0..(TX_SLOT_CNT - 1) {
+            assert!(transmit_80211_frame(&mut data_frames[i]));
+        }
+        // Slot 0 must remain free while all bulk data slots are occupied.
+        assert!(!host_test::tx_slot_in_use(0));
+        for s in 1..TX_SLOT_CNT {
+            assert!(host_test::tx_slot_in_use(s));
+        }
+        // Additional bulk data frame fails while data slots are full, never stealing slot 0.
+        assert!(!transmit_80211_frame(&mut data_frames[TX_SLOT_CNT - 1]));
+        assert!(!host_test::tx_slot_in_use(0));
+
+        // Software-encrypted frame (RS_TX_FLAG_HW_ENCRYPT == 0) must write hw_key_slot = 0x1f
+        // in PLCP1[21:17] so it never collides with an active key in slot 0.
+        let plcp1_slot1 = mmio::read32(MAC_TX_PLCP1_BASE - MAC_TX_SLOT_STRIDE * 1);
+        assert_eq!((plcp1_slot1 >> 17) & 0x1f, 0x1f);
+
+        // DMA descriptor size must be clamped to actual payload_size (64), never payload_length + 32 (92).
+        assert_eq!(host_test::tx_slot_dma_size(1, 0), 64);
+
+        // S3 PLCP2 PTI bits [31:4] preserved across program_tx_slot_hw.
+        assert_eq!(mmio::read32(plcp2_slot1) & 0xffff_fff0, 0xABCD_EF10);
+
+        // Management frame (Beacon / Auth) succeeds immediately on reserved slot 0!
+        let mut mgmt_buf = [0u8; 48];
+        mgmt_buf[0] = 0xB0; // Auth
+        let mut mgmt_frame = make_smart_frame(&mut mgmt_buf, 40, 0x0b, 0, 0, 7);
+        assert!(transmit_80211_frame(&mut mgmt_frame));
+        assert!(host_test::tx_slot_in_use(0));
+        assert!(HOST_MOCK.lock().unwrap().coex_tx_prepare_calls >= TX_SLOT_CNT as u32);
+
+        // Complete slot 1 and re-submit with HW_ENCRYPT on key slot 0 -> PLCP1[21:17] == 0.
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+        assert!(!host_test::tx_slot_in_use(1));
+
+        let mut hw_buf = [0u8; 64];
+        hw_buf[0] = 0x88;
+        hw_buf[1] = 0x41;
+        let mut hw_frame = make_smart_frame(
+            &mut hw_buf,
+            56,
+            0x14,
+            (RS_TX_FLAG_REPORT_STATUS | RS_TX_FLAG_HW_ENCRYPT) as u8,
+            0,
+            5,
+        );
+        assert!(transmit_80211_frame(&mut hw_frame));
+        let plcp1_hw = mmio::read32(MAC_TX_PLCP1_BASE - MAC_TX_SLOT_STRIDE * 1);
+        assert_eq!((plcp1_hw >> 17) & 0x1f, 0);
+    }
+}
+
+#[test]
+fn test_ampdu_zero_ba_bitmap_partial_retry_and_single_fallback() {
+    use rust_crate::ffi::{
+        rs_tx_ampdu_batch_t, RS_AMPDU_MAX_SUBFRAMES, RS_TX_FLAG_AMPDU, RS_TX_FLAG_REPORT_STATUS,
+    };
+
+    let _guard = TEST_LOCK.lock().unwrap();
+    mmio_reset();
+    host_reset_mock(32, 200_000);
+    unsafe {
+        host_test::reset_tx_state();
+
+        let mut b0 = [0u8; 64];
+        let mut b1 = [0u8; 64];
+        b0[0] = 0x88;
+        b0[1] = 0x01;
+        b0[22] = (10u16 << 4) as u8;
+        b0[23] = ((10u16 << 4) >> 8) as u8;
+        b1[0] = 0x88;
+        b1[1] = 0x01;
+        b1[22] = (11u16 << 4) as u8;
+        b1[23] = ((11u16 << 4) >> 8) as u8;
+
+        let mut f0 = make_smart_frame(&mut b0, 48, 0x0b, RS_TX_FLAG_REPORT_STATUS as u8, 0xff, 3);
+        let mut f1 = make_smart_frame(&mut b1, 48, 0x0b, RS_TX_FLAG_REPORT_STATUS as u8, 0xff, 3);
+
+        let mut frames = [ptr::null_mut(); RS_AMPDU_MAX_SUBFRAMES as usize];
+        frames[0] = &mut f0;
+        frames[1] = &mut f1;
+
+        let batch = rs_tx_ampdu_batch_t {
+            frames,
+            count: 2,
+            tid: 0,
+            flags: (RS_TX_FLAG_AMPDU | RS_TX_FLAG_REPORT_STATUS) as u8,
+            crypto_key_slot: 0xff,
+            rate: 0x0b, // Legacy 6M -> must be promoted to 0x10 (MCS0) in sl.rate!
+            tx_ctx: ptr::null_mut(),
+        };
+        assert!(openmac_hw_transmit_ampdu_batch(&batch));
+        assert!(host_test::tx_slot_in_use(1));
+        assert!(host_test::tx_slot_last_was_ampdu(1));
+        assert_eq!(host_test::tx_slot_rate(1), 0x10);
+
+        // 1. BA bitmap == 0 must treat 0 subframes as ACKed and trigger retry with FC.Retry set!
+        mmio::mock_set_reg(MAC_TX_BA_HDR_BASE - MAC_TX_SLOT_STRIDE * 1, 10);
+        mmio::mock_set_reg(MAC_TX_BA_BM0_BASE - MAC_TX_SLOT_STRIDE * 1, 0);
+        mmio::mock_set_reg(MAC_TX_BA_BM1_BASE - MAC_TX_SLOT_STRIDE * 1, 0);
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+
+        assert!(host_test::tx_slot_in_use(1));
+        assert_eq!(host_test::tx_slot_retries_done(1), 1);
+        assert_ne!(b0[1] & 0x08, 0, "FC.Retry must be set on subframe 0");
+        assert_ne!(b1[1] & 0x08, 0, "FC.Retry must be set on subframe 1");
+        assert!(HOST_MOCK.lock().unwrap().tx_statuses.is_empty());
+
+        // 2. Partial BA bitmap (only seq 10 ACKed, seq 11 missing) recycles f0 and falls back
+        //    to 1-subframe normal MPDU (last_tx_was_ampdu == false).
+        mmio::mock_set_reg(MAC_TX_BA_HDR_BASE - MAC_TX_SLOT_STRIDE * 1, 10);
+        mmio::mock_set_reg(MAC_TX_BA_BM0_BASE - MAC_TX_SLOT_STRIDE * 1, 0b01);
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+
+        assert!(host_test::tx_slot_in_use(1));
+        assert_eq!(host_test::tx_slot_retries_done(1), 2);
+        assert!(!host_test::tx_slot_last_was_ampdu(1));
+        assert_eq!(HOST_MOCK.lock().unwrap().recycled_frames.len(), 1);
+
+        // 3. Stale BA bitmap == 0 left in registers must NOT fail the 1-frame non-A-MPDU completion!
+        mmio::mock_set_reg(MAC_TX_BA_BM0_BASE - MAC_TX_SLOT_STRIDE * 1, 0);
+        mmio::mock_set_reg(MAC_TX_PMD_BASE - MAC_TX_SLOT_STRIDE * 1, 0);
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+
+        assert!(!host_test::tx_slot_in_use(1));
+        let st = HOST_MOCK.lock().unwrap();
+        assert_eq!(st.tx_statuses.len(), 1);
+        assert!(st.tx_statuses[0].acked);
+        assert_eq!(st.tx_statuses[0].rate, 0x10);
+        assert_eq!(st.recycled_frames.len(), 2);
+    }
+}
+
+#[test]
+fn test_tx_recoverable_err_retry_fatal_dma_err_no_ack_and_pwctrl_throttle() {
+    use rust_crate::ffi::{RS_TX_FLAG_NO_ACK, RS_TX_FLAG_REPORT_STATUS};
+
+    let _guard = TEST_LOCK.lock().unwrap();
+    mmio_reset();
+    host_reset_mock(32, 1_000_000);
+    unsafe {
+        host_test::reset_tx_state();
+
+        // 1. Recoverable TX error (bit `slot`) retries, resets DMA owner = 1, sets FC.Retry.
+        let mut buf = [0u8; 64];
+        buf[0] = 0x88;
+        buf[1] = 0x01;
+        let mut frame = make_smart_frame(&mut buf, 48, 0x13, RS_TX_FLAG_REPORT_STATUS as u8, 0xff, 3);
+        assert!(transmit_80211_frame(&mut frame));
+        host_test::tx_slot_clear_dma_owner(1, 0);
+        assert_eq!(host_test::tx_slot_dma_owner(1, 0), 0);
+
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << 1);
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+
+        assert!(host_test::tx_slot_in_use(1));
+        assert_eq!(host_test::tx_slot_retries_done(1), 1);
+        assert_eq!(host_test::tx_slot_dma_owner(1, 0), 1);
+        assert_ne!(buf[1] & 0x08, 0);
+
+        // 2. Fatal DMA error (bit `16 + slot`) must NOT retry and reports acked == false.
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << (16 + 1));
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+
+        assert!(!host_test::tx_slot_in_use(1));
+        assert_eq!(HOST_MOCK.lock().unwrap().tx_statuses.len(), 1);
+        assert!(!HOST_MOCK.lock().unwrap().tx_statuses[0].acked);
+        assert_eq!(HOST_MOCK.lock().unwrap().pwctrl_calls, 1);
+
+        // 3. NO_ACK + REPORT_STATUS with no HW error reports acked == true, and pwctrl is
+        //    throttled within 500 ms!
+        let mut mc_buf = [0u8; 64];
+        mc_buf[0] = 0x88;
+        mc_buf[4] = 0xff;
+        let mut mc_frame = make_smart_frame(
+            &mut mc_buf,
+            48,
+            0x00,
+            (RS_TX_FLAG_NO_ACK | RS_TX_FLAG_REPORT_STATUS) as u8,
+            0xff,
+            1,
+        );
+        HOST_MOCK.lock().unwrap().time_us = 1_100_000;
+        assert!(transmit_80211_frame(&mut mc_frame));
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+
+        {
+            let st = HOST_MOCK.lock().unwrap();
+            assert_eq!(st.tx_statuses.len(), 2);
+            assert!(st.tx_statuses[1].acked);
+            assert_eq!(st.pwctrl_calls, 1, "pwctrl must be throttled for 500 ms");
+        }
+
+        // Advance time by >= 500 ms -> next TX completion invokes pwctrl again.
+        HOST_MOCK.lock().unwrap().time_us = 1_600_000;
+        assert!(transmit_80211_frame(&mut mc_frame));
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+        assert_eq!(HOST_MOCK.lock().unwrap().pwctrl_calls, 2);
+    }
+}
+
+#[test]
+fn test_isr_overflow_pending_cause_quiesce_and_reclaim() {
+    use rust_crate::ffi::RS_TX_FLAG_REPORT_STATUS;
+
+    let _guard = TEST_LOCK.lock().unwrap();
+    mmio_reset();
+    host_reset_mock(4, 100_000);
+    unsafe {
+        host_test::init_event_queue(4);
+        host_test::reset_tx_state();
+
+        // When ISR semaphore take fails, DMA interrupt cause is latched in PENDING_DMA_INT_CAUSE.
+        HOST_MOCK.lock().unwrap().sem_take_fail = true;
+        mmio::mock_set_reg(WIFI_DMA_INT_STATUS, 0x0008_0080);
+        wifi_interrupt_handler(ptr::null_mut());
+        assert_eq!(host_test::take_pending_dma_int_cause(), 0x0008_0080);
+
+        // When queue send fails, DMA interrupt cause is also latched in PENDING_DMA_INT_CAUSE.
+        HOST_MOCK.lock().unwrap().sem_take_fail = false;
+        HOST_MOCK.lock().unwrap().queue_send_fail = true;
+        mmio::mock_set_reg(WIFI_DMA_INT_STATUS, 0x0000_0100);
+        wifi_interrupt_handler(ptr::null_mut());
+        assert_eq!(host_test::take_pending_dma_int_cause(), 0x0000_0100);
+        HOST_MOCK.lock().unwrap().queue_send_fail = false;
+
+        // Channel switch pauses TX, reclaims active slots, and unpauses afterwards.
+        let mut buf = [0u8; 64];
+        buf[0] = 0x88;
+        let mut frame = make_smart_frame(&mut buf, 48, 0x13, RS_TX_FLAG_REPORT_STATUS as u8, 0xff, 3);
+        host_test::set_tx_paused(true);
+        assert!(!transmit_80211_frame(&mut frame));
+        host_test::set_tx_paused(false);
+        assert!(transmit_80211_frame(&mut frame));
+        assert!(host_test::tx_slot_in_use(1));
+
+        change_channel_to_ex(6, rs_chan_bw_t::RS_BW_20);
+        assert!(!host_test::tx_slot_in_use(1));
+        assert_eq!(HOST_MOCK.lock().unwrap().recycled_frames.len(), 1);
+        // TX is unpaused after channel switch.
+        assert!(transmit_80211_frame(&mut frame));
+        assert!(host_test::tx_slot_in_use(1));
+
+        // Reclaim skips slot if COMPLETE bit is already set (no TOCTOU false reclaim).
+        HOST_MOCK.lock().unwrap().time_us = 100_000 + TX_SLOT_TIMEOUT_US + 50_000;
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        reclaim_tx_errors_and_timeouts(false);
+        assert!(host_test::tx_slot_in_use(1));
+
+        // Without COMPLETE bit, aged slot is reclaimed and TX_EN + PLCP0[31:30] are cleared.
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);
+        reclaim_tx_errors_and_timeouts(false);
+        assert!(!host_test::tx_slot_in_use(1));
+        assert_eq!(
+            mmio::read32(WIFI_TX_CONFIG_BASE - WIFI_TX_CONFIG_STRIDE * 1) & WIFI_TX_CONFIG_TX_EN_BIT,
+            0
+        );
+        assert_eq!(
+            mmio::read32(MAC_TX_PLCP0_BASE - MAC_TX_PLCP0_STRIDE * 1) & 0xc000_0000,
+            0
+        );
+    }
+}

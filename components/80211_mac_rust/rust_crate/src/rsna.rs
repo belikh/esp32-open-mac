@@ -960,6 +960,53 @@ impl ApRsna {
         Ok(m1)
     }
 
+    fn build_m3(&mut self) -> Result<EapolFrameBuf, RsnaError> {
+        // Build encrypted Key Data for M3: AP RSN IE + GTK KDE + optional IGTK KDE
+        let mut plain_kd = SecretBytes::<240>::zeroed();
+        let plain_len = {
+            let mut kw = BufWriter::new(&mut plain_kd.0);
+            kw.write_bytes(&self.ap_rsn_ie_raw[..self.ap_rsn_ie_len])?;
+            write_gtk_kde(&mut kw, &self.gtk)?;
+            if let Some(ref igtk) = self.igtk {
+                write_igtk_kde(&mut kw, igtk)?;
+            }
+            kw.len()
+        };
+        let mut wrapped_kd = [0u8; 256];
+        let wrapped_len =
+            pad_and_wrap_key_data(&self.ptk.kek, &plain_kd.0[..plain_len], &mut wrapped_kd)?;
+
+        self.replay_counter += 1;
+        let m3_info = self.akm.expected_desc_version()
+            | KEY_INFO_PAIRWISE
+            | KEY_INFO_INSTALL
+            | KEY_INFO_KEY_ACK
+            | KEY_INFO_KEY_MIC
+            | KEY_INFO_SECURE
+            | KEY_INFO_ENC_KEY_DATA;
+        build_eapol_key_frame(
+            &EapolKeyBuild {
+                protocol_version: EAPOL_PROTO_VER_2,
+                key_info: m3_info,
+                key_length: 16,
+                replay_counter: self.replay_counter,
+                key_nonce: self.anonce,
+                key_iv: [0u8; 16],
+                key_rsc: [0u8; 8],
+                key_data: &wrapped_kd[..wrapped_len],
+            },
+            Some((&self.ptk.kck, self.akm)),
+        )
+    }
+
+    /// Retransmits EAPOL-Key M3 with an incremented replay counter while in `SentM3`.
+    pub fn retransmit_m3(&mut self) -> Result<EapolFrameBuf, RsnaError> {
+        if self.state != ApRsnaState::SentM3 {
+            return Err(RsnaError::InvalidState);
+        }
+        self.build_m3()
+    }
+
     pub fn on_rx_eapol(&mut self, raw_eapol: &[u8]) -> Result<ApRsnaOutput, RsnaError> {
         let frame = EapolKeyFrame::parse(raw_eapol)?;
         if frame.desc_version() != self.akm.expected_desc_version()
@@ -1005,42 +1052,7 @@ impl ApRsna {
                 }
                 self.ptk = ptk;
 
-                // Build encrypted Key Data for M3: AP RSN IE + GTK KDE + optional IGTK KDE
-                let mut plain_kd = SecretBytes::<240>::zeroed();
-                let plain_len = {
-                    let mut kw = BufWriter::new(&mut plain_kd.0);
-                    kw.write_bytes(&self.ap_rsn_ie_raw[..self.ap_rsn_ie_len])?;
-                    write_gtk_kde(&mut kw, &self.gtk)?;
-                    if let Some(ref igtk) = self.igtk {
-                        write_igtk_kde(&mut kw, igtk)?;
-                    }
-                    kw.len()
-                };
-                let mut wrapped_kd = [0u8; 256];
-                let wrapped_len =
-                    pad_and_wrap_key_data(&self.ptk.kek, &plain_kd.0[..plain_len], &mut wrapped_kd)?;
-
-                self.replay_counter += 1;
-                let m3_info = self.akm.expected_desc_version()
-                    | KEY_INFO_PAIRWISE
-                    | KEY_INFO_INSTALL
-                    | KEY_INFO_KEY_ACK
-                    | KEY_INFO_KEY_MIC
-                    | KEY_INFO_SECURE
-                    | KEY_INFO_ENC_KEY_DATA;
-                let m3 = build_eapol_key_frame(
-                    &EapolKeyBuild {
-                        protocol_version: EAPOL_PROTO_VER_2,
-                        key_info: m3_info,
-                        key_length: 16,
-                        replay_counter: self.replay_counter,
-                        key_nonce: self.anonce,
-                        key_iv: [0u8; 16],
-                        key_rsc: [0u8; 8],
-                        key_data: &wrapped_kd[..wrapped_len],
-                    },
-                    Some((&self.ptk.kck, self.akm)),
-                )?;
+                let m3 = self.build_m3()?;
                 self.state = ApRsnaState::SentM3;
                 Ok(ApRsnaOutput::SendM3 { frame: m3 })
             }
@@ -1075,6 +1087,8 @@ pub struct Wpa3SaeSta {
     pub bssid: MacAddr,
     pub sae: SaeContext,
     pub rsna: Option<StaRsna>,
+    anti_clogging_token: [u8; 64],
+    anti_clogging_token_len: u8,
 }
 
 impl Wpa3SaeSta {
@@ -1084,6 +1098,8 @@ impl Wpa3SaeSta {
             bssid,
             sae: SaeContext::new(),
             rsna: None,
+            anti_clogging_token: [0u8; 64],
+            anti_clogging_token_len: 0,
         }
     }
 
@@ -1094,6 +1110,7 @@ impl Wpa3SaeSta {
         use_h2e: bool,
         rng: &mut dyn FnMut(&mut [u8]) -> Result<(), CryptoError>,
     ) -> Result<SaeCommitFrame, RsnaError> {
+        self.anti_clogging_token_len = 0;
         let cmt = self.sae.prepare_commit(
             &self.own_mac,
             &self.bssid,
@@ -1103,6 +1120,30 @@ impl Wpa3SaeSta {
             rng,
         )?;
         Ok(Self::to_wire_commit(&cmt))
+    }
+
+    /// Retransmits the current SAE Commit or SAE Confirm without discarding SAE state.
+    pub fn retry_auth_frame(&mut self) -> Result<AuthFrame, RsnaError> {
+        match self.sae.state {
+            SaeState::Confirmed => {
+                let cfm = self.sae.build_confirm(false)?;
+                Ok(AuthFrame::SaeConfirm(SaeConfirmFrame {
+                    status_code: cfm.status_code,
+                    send_confirm: cfm.send_confirm,
+                    confirm: cfm.confirm,
+                }))
+            }
+            SaeState::Committed => {
+                let tok = if self.anti_clogging_token_len > 0 {
+                    Some(&self.anti_clogging_token[..self.anti_clogging_token_len as usize])
+                } else {
+                    None
+                };
+                let cmt = self.sae.export_commit(tok)?;
+                Ok(AuthFrame::SaeCommit(Self::to_wire_commit(&cmt)))
+            }
+            _ => Err(RsnaError::InvalidState),
+        }
     }
 
     fn to_wire_commit(c: &SaeCommitData) -> SaeCommitFrame {
@@ -1138,7 +1179,10 @@ impl Wpa3SaeSta {
         match auth {
             AuthFrame::SaeCommit(c) => {
                 if c.status_code == STATUS_ANTI_CLOGGING_TOKEN_REQ && c.token_len > 0 {
-                    let retry = self.sae.export_commit(Some(&c.token[..c.token_len as usize]))?;
+                    let tlen = (c.token_len as usize).min(self.anti_clogging_token.len());
+                    self.anti_clogging_token[..tlen].copy_from_slice(&c.token[..tlen]);
+                    self.anti_clogging_token_len = tlen as u8;
+                    let retry = self.sae.export_commit(Some(&c.token[..tlen]))?;
                     return Ok(Wpa3AuthAction::SendSaeCommit(Self::to_wire_commit(&retry)));
                 }
                 if c.status_code == STATUS_UNSUPPORTED_GROUP
@@ -1512,5 +1556,132 @@ mod tests {
             sta_ctrl.on_rx_auth_body(&[0, 0, 1, 0, 0, 0]).unwrap_err(),
             RsnaError::DowngradeRejected
         );
+    }
+
+    #[test]
+    fn ap_retransmit_m3_and_sta_sae_retry_preserve_state() {
+        let ap_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0xAA];
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0xBB];
+        let ssid = b"retry-net";
+        let pass = b"strong-passphrase";
+
+        let mut seed_ap = 0x1111_2222_3333_4444u64;
+        let mut seed_sta = 0x5555_6666_7777_8888u64;
+
+        // 1. WPA3-SAE STA retry preserves Commit scalar/element and transitions cleanly to Confirm retry.
+        let mut sta_ctrl = Wpa3SaeSta::new(sta_mac, ap_mac);
+        let cmt1 = sta_ctrl
+            .start_sae(pass, ssid, true, &mut test_rng(&mut seed_sta))
+            .unwrap();
+        let retry_cmt = match sta_ctrl.retry_auth_frame().unwrap() {
+            AuthFrame::SaeCommit(c) => c,
+            _ => panic!("expected SAE Commit retry"),
+        };
+        assert_eq!(retry_cmt.scalar, cmt1.scalar);
+        assert_eq!(retry_cmt.element, cmt1.element);
+
+        // Feed AP Commit -> STA moves to Confirmed; retry_auth_frame must retransmit Confirm!
+        let mut ap_sae = SaeContext::new();
+        let ap_cmt = ap_sae
+            .prepare_commit(&ap_mac, &sta_mac, pass, ssid, true, &mut test_rng(&mut seed_ap))
+            .unwrap();
+        let mut wire = [0u8; 256];
+        let mut w = BufWriter::new(&mut wire);
+        AuthFrame::SaeCommit(SaeCommitFrame {
+            status_code: ap_cmt.status_code,
+            group: ap_cmt.group,
+            is_h2e: ap_cmt.is_h2e,
+            token_len: 0,
+            token: [0; 64],
+            has_scalar_elem: true,
+            scalar: ap_cmt.scalar,
+            element: ap_cmt.element,
+            rejected_groups_count: 0,
+            rejected_groups: [0; 8],
+        })
+        .build(&mut w, sta_mac, ap_mac, ap_mac, 1)
+        .unwrap();
+        let (_, hlen) = MacHeader::parse(w.written()).unwrap();
+        let cfm1 = match sta_ctrl.on_rx_auth_body(&w.written()[hlen..]).unwrap() {
+            Wpa3AuthAction::SendSaeConfirm(c) => c,
+            _ => panic!("expected SAE Confirm"),
+        };
+        let cfm2 = match sta_ctrl.retry_auth_frame().unwrap() {
+            AuthFrame::SaeConfirm(c) => c,
+            _ => panic!("expected SAE Confirm retry"),
+        };
+        assert_eq!(cfm2.send_confirm, cfm1.send_confirm + 1);
+
+        // 2. AP 4-way handshake retry in SentM3 retransmits M3 with incremented replay counter
+        //    and STA accepts the retransmitted M3 cleanly.
+        let pmk = derive_wpa2_pmk(pass, ssid).unwrap();
+        let (ap_rsn_raw, ap_rsn_len) = encode_rsn(&RsnIe::wpa2_psk(true, false));
+        let (sta_rsn_raw, sta_rsn_len) = encode_rsn(&RsnIe::wpa2_psk(true, false));
+        let gtk = GtkKey {
+            key_id: 1,
+            tx: false,
+            key: Key16::new([0x77; 16]),
+        };
+        let mut ap = ApRsna::new(
+            RsnaAkm::Wpa2Psk,
+            ap_mac,
+            sta_mac,
+            pmk.clone(),
+            &ap_rsn_raw[..ap_rsn_len],
+            gtk.clone(),
+            None,
+        )
+        .unwrap();
+        let mut sta = StaRsna::new(
+            RsnaAkm::Wpa2Psk,
+            sta_mac,
+            ap_mac,
+            pmk,
+            None,
+            &sta_rsn_raw[..sta_rsn_len],
+            false,
+        )
+        .unwrap();
+
+        let m1 = ap.start_4way(&mut test_rng(&mut seed_ap)).unwrap();
+        let m2 = match sta
+            .on_rx_eapol(m1.as_slice(), &mut test_rng(&mut seed_sta))
+            .unwrap()
+        {
+            StaRsnaOutput::SendM2 { frame } => frame,
+            _ => panic!("expected M2"),
+        };
+        let m3_first = match ap.on_rx_eapol(m2.as_slice()).unwrap() {
+            ApRsnaOutput::SendM3 { frame } => frame,
+            _ => panic!("expected M3"),
+        };
+        assert_eq!(ap.state, ApRsnaState::SentM3);
+
+        // Simulate lost M3 -> AP retransmits M3 with replay_counter + 1 (not M1!).
+        let m3_retry = ap.retransmit_m3().unwrap();
+        assert_eq!(ap.state, ApRsnaState::SentM3);
+        let parsed1 = EapolKeyFrame::parse(m3_first.as_slice()).unwrap();
+        let parsed2 = EapolKeyFrame::parse(m3_retry.as_slice()).unwrap();
+        assert_eq!(parsed2.replay_counter, parsed1.replay_counter + 1);
+        assert!(parsed2.is_install() && parsed2.is_secure());
+
+        let (m4, sta_ptk, sta_gtk, _) = match sta
+            .on_rx_eapol(m3_retry.as_slice(), &mut test_rng(&mut seed_sta))
+            .unwrap()
+        {
+            StaRsnaOutput::SendM4AndInstall {
+                frame,
+                ptk,
+                gtk,
+                igtk,
+            } => (frame, ptk, gtk, igtk),
+            _ => panic!("expected M4 on retransmitted M3"),
+        };
+        let ap_ptk = match ap.on_rx_eapol(m4.as_slice()).unwrap() {
+            ApRsnaOutput::Established { ptk } => ptk,
+            _ => panic!("expected Established"),
+        };
+        assert_eq!(sta_ptk, ap_ptk);
+        assert_eq!(sta_gtk, gtk);
     }
 }

@@ -30,6 +30,7 @@ use rust_crate::MacRuntime;
 #[derive(Clone)]
 struct AirFrame {
     payload: Vec<u8>,
+    rate: u32,
     flags: u8,
     crypto_key_slot: u8,
 }
@@ -107,6 +108,7 @@ impl MacBackendIo for TestIo {
     fn tx_80211(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
         self.tx_queue.push(AirFrame {
             payload: req.payload.to_vec(),
+            rate: req.rate,
             flags: req.flags,
             crypto_key_slot: req.crypto_key_slot,
         });
@@ -119,13 +121,14 @@ impl MacBackendIo for TestIo {
         _tid: u8,
         flags: u8,
         crypto_key_slot: u8,
-        _rate: u32,
+        rate: u32,
         _tx_ctx: usize,
     ) -> Result<(), ()> {
         self.ampdu_batches += 1;
         for req in requests {
             self.tx_queue.push(AirFrame {
                 payload: req.payload.to_vec(),
+                rate,
                 flags,
                 crypto_key_slot,
             });
@@ -1584,4 +1587,204 @@ fn replay_counter_rejection_and_key_zeroisation() {
     sae.clear();
     assert_eq!(sae.pmk, Key32::zeroed());
     assert_eq!(sae.kck, Key32::zeroed());
+}
+
+#[test]
+fn ccmp_pn_exhaustion_and_sta_multicast_rate_and_ap_reauth() {
+    use rust_crate::crypto::{next_ccmp_pn, CCMP_MAX_PN};
+    use rust_crate::frame::{AuthFrame, BufWriter, MacHeader, FC_STYPE_AUTH};
+    use rust_crate::rate::{is_ht_rate, PHY_RATE_1M_L};
+
+    // 1. 48-bit CCMP PN exhaustion limit refuses allocation at CCMP_MAX_PN.
+    let mut pn = CCMP_MAX_PN - 1;
+    assert_eq!(next_ccmp_pn(&mut pn), Some(CCMP_MAX_PN));
+    assert_eq!(next_ccmp_pn(&mut pn), None);
+    assert_eq!(pn, CCMP_MAX_PN);
+
+    // 2. STA->AP multicast Addr3 data frame uses unicast HT rate (not 1 Mbps bcast_rate).
+    let ap_mac = [0x02, 0xaa, 0x00, 0x00, 0x00, 0x01];
+    let sta_mac = [0x02, 0xbb, 0x00, 0x00, 0x00, 0x02];
+
+    let mut ap_cfg = OpenMacConfig::default();
+    ap_cfg.mode = OperatingMode::Ap;
+    ap_cfg.channel = 6;
+    ap_cfg.ht_enabled = true;
+    ap_cfg.ampdu_enabled = true;
+    ap_cfg.ap_ssid[..6].copy_from_slice(b"testap");
+    ap_cfg.ap_ssid_len = 6;
+    ap_cfg.ap_auth_mode = AuthMode::Open;
+
+    let mut sta_cfg = OpenMacConfig::default();
+    sta_cfg.mode = OperatingMode::Sta;
+    sta_cfg.channel = 6;
+    sta_cfg.ht_enabled = true;
+    sta_cfg.ampdu_enabled = true;
+    sta_cfg.sta_ssid[..6].copy_from_slice(b"testap");
+    sta_cfg.sta_ssid_len = 6;
+    sta_cfg.sta_auth_mode = AuthMode::Open;
+
+    let mut rts = [Box::new(MacRuntime::empty()), Box::new(MacRuntime::empty())];
+    let mut ios = [
+        TestIo::new(ap_mac, ap_mac, ap_mac, 10),
+        TestIo::new(sta_mac, sta_mac, sta_mac, 20),
+    ];
+    rts[0].init(ap_cfg, 1_000, &mut ios[0]);
+    rts[1].init(sta_cfg, 1_000, &mut ios[1]);
+    rts[0].start(1_000, &mut ios[0]);
+    rts[1].start(1_000, &mut ios[1]);
+
+    let mut t = 2_000i64;
+    rts[0].tick(t, &mut ios[0]);
+    step_runtimes(&mut rts, &mut ios, &[(0, 1)], t + 100, false);
+
+    let conn_cmd = MacCommand {
+        kind: MacCommandKind::StaConnect,
+        mode: OperatingMode::Sta,
+        channel: 0,
+        bw: ChannelBandwidth::Bw20,
+        mac: ZERO_MAC,
+        reason_code: 0,
+        active_scan: true,
+    };
+    rts[1].handle_command(&conn_cmd, None, t + 500, &mut ios[1]);
+    for _ in 0..8 {
+        t += 3_000;
+        rts[0].tick(t, &mut ios[0]);
+        rts[1].tick(t, &mut ios[1]);
+        step_runtimes(&mut rts, &mut ios, &[(0, 1)], t + 500, false);
+    }
+    assert_eq!(rts[1].sta().unwrap().state, StaState::Connected);
+    assert_eq!(rts[0].ap().unwrap().authorized_count(), 1);
+
+    // Transmit a broadcast Ethernet frame from STA -> AP: Addr1 is unicast AP MAC, so rate must be HT (not 1M).
+    ios[1].tx_queue.clear();
+    let bcast_eth = make_eth([0xff; 6], sta_mac, b"arp-who-has");
+    assert!(rts[1].on_tx_netif(
+        sys::rs_mac_interface_type_t::STA_1_MAC_INTERFACE_TYPE,
+        &bcast_eth,
+        t + 100,
+        &mut ios[1],
+    ));
+    rts[1].tick(t + 5_000, &mut ios[1]);
+    assert!(!ios[1].tx_queue.is_empty());
+    let tx_rate = ios[1].tx_queue[0].rate;
+    assert_ne!(tx_rate, PHY_RATE_1M_L);
+    assert!(is_ht_rate(tx_rate), "expected HT rate for STA->AP frame, got {tx_rate:#x}");
+
+    // 3. AP re-authentication of an existing client tears down stale BA & rate state, and
+    //    rejected Auth uses monotonic sequence numbers (not hardcoded 0).
+    let mut bad_auth1 = [0u8; 64];
+    let bad_len = {
+        let mut w = BufWriter::new(&mut bad_auth1);
+        AuthFrame::Open {
+            auth_seq: 3, // Unsupported auth seq -> rejected
+            status_code: 0,
+        }
+        .build(&mut w, ap_mac, sta_mac, ap_mac, 5)
+        .unwrap();
+        w.len()
+    };
+    ios[0].tx_queue.clear();
+    let meta = rx_meta(6, false);
+    rts[0].on_rx_frame(&bad_auth1[..bad_len], &meta, RxCryptoStatus::None, t + 6_000, &mut ios[0]);
+    rts[0].on_rx_frame(&bad_auth1[..bad_len], &meta, RxCryptoStatus::None, t + 6_500, &mut ios[0]);
+    assert_eq!(ios[0].tx_queue.len(), 2);
+    let (h1, _) = MacHeader::parse(&ios[0].tx_queue[0].payload).unwrap();
+    let (h2, _) = MacHeader::parse(&ios[0].tx_queue[1].payload).unwrap();
+    assert_eq!(h1.subtype, FC_STYPE_AUTH);
+    assert_eq!(h2.seq_num, (h1.seq_num + 1) & 0x0fff);
+
+    // Valid Open Auth(seq=1) from already-associated STA tears down BA and rate entries on AP.
+    assert!(rts[0].infra().unwrap().rates.get_peer(&sta_mac).is_some());
+    let mut reauth = [0u8; 64];
+    let reauth_len = {
+        let mut w = BufWriter::new(&mut reauth);
+        AuthFrame::Open {
+            auth_seq: 1,
+            status_code: 0,
+        }
+        .build(&mut w, ap_mac, sta_mac, ap_mac, 6)
+        .unwrap();
+        w.len()
+    };
+    rts[0].on_rx_frame(&reauth[..reauth_len], &meta, RxCryptoStatus::None, t + 7_000, &mut ios[0]);
+    assert!(rts[0].infra().unwrap().rates.get_peer(&sta_mac).is_none());
+    assert_eq!(
+        rts[0].infra().unwrap().ba.tx_state(&sta_mac, 0),
+        rust_crate::ampdu::TxBaState::Idle
+    );
+}
+
+#[test]
+fn mesh_csa_quiet_mutes_ampdu_flush_expired() {
+    let mac0 = [0x02, 0x10, 0x00, 0x00, 0x00, 0x01];
+    let mac1 = [0x02, 0x10, 0x00, 0x00, 0x00, 0x02];
+    let mut cfg = OpenMacConfig::default();
+    cfg.mode = OperatingMode::Mesh;
+    cfg.channel = 1;
+    cfg.ht_enabled = true;
+    cfg.ampdu_enabled = true;
+    cfg.mesh_sae_enable = false;
+    cfg.mesh_id[..8].copy_from_slice(b"csa-mute");
+    cfg.mesh_id_len = 8;
+
+    let mut rts = [Box::new(MacRuntime::empty()), Box::new(MacRuntime::empty())];
+    let mut ios = [
+        TestIo::new(mac0, mac0, mac0, 100),
+        TestIo::new(mac1, mac1, mac1, 200),
+    ];
+    rts[0].init(cfg.clone(), 1_000, &mut ios[0]);
+    rts[1].init(cfg, 1_000, &mut ios[1]);
+    rts[0].start(1_000, &mut ios[0]);
+    rts[1].start(1_000, &mut ios[1]);
+
+    let mut t = 2_000i64;
+    for _ in 0..12 {
+        t += 60_000;
+        rts[0].tick(t, &mut ios[0]);
+        rts[1].tick(t, &mut ios[1]);
+        step_runtimes(&mut rts, &mut ios, &[(0, 1)], t + 500, false);
+    }
+    assert_eq!(rts[0].mesh().unwrap().peering.estab_count(), 1);
+    assert!(rts[0].mesh().unwrap().ba.is_tx_ba_established(&mac1, 0));
+
+    // Warm up HWMP path from node 0 -> node 1 via PREQ/PREP.
+    let warmup = make_eth(mac1, mac0, b"hwmp-warmup");
+    assert!(rts[0].on_tx_netif(
+        sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
+        &warmup,
+        t + 100,
+        &mut ios[0],
+    ));
+    for _ in 0..4 {
+        t += 5_000;
+        rts[0].tick(t, &mut ios[0]);
+        rts[1].tick(t, &mut ios[1]);
+        step_runtimes(&mut rts, &mut ios, &[(0, 1)], t + 500, false);
+    }
+    assert_eq!(rts[0].mesh().unwrap().ampdu_tx.total_queued(), 0);
+
+    // Queue a unicast data frame into A-MPDU collector, then enter CSA quiet window (count=1).
+    let eth = make_eth(mac1, mac0, b"before-csa");
+    assert!(rts[0].on_tx_netif(
+        sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
+        &eth,
+        t + 100,
+        &mut ios[0],
+    ));
+    assert_eq!(rts[0].mesh().unwrap().ampdu_tx.total_queued(), 1);
+
+    assert!(rts[0].mesh_mut().unwrap().peering.request_channel_switch(
+        6,
+        ChannelBandwidth::Bw20,
+        1,
+        t + 200,
+        &mut ios[0],
+    ));
+    assert!(rts[0].mesh().unwrap().peering.is_data_tx_muted());
+
+    // Advance well past AMPDU flush age (2 ms): tick() must NOT flush A-MPDU while CSA muted!
+    ios[0].tx_queue.clear();
+    rts[0].tick(t + 10_000, &mut ios[0]);
+    assert_eq!(rts[0].mesh().unwrap().ampdu_tx.total_queued(), 1);
 }

@@ -948,7 +948,13 @@ pub unsafe extern "C" fn ram_chip_i2c_writeReg(block: u8, _host_id: u8, reg_addr
         | ((reg_addr as u32) << 8)
         | (block as u32);
     write32(reg_ptr, cmd);
-    while (read32(reg_ptr) & 0x0200_0000) != 0 {}
+    let mut spins = 0u32;
+    while (read32(reg_ptr) & 0x0200_0000) != 0 {
+        spins += 1;
+        if spins >= 100_000 {
+            break;
+        }
+    }
     call_phy_i2c_exit_critical();
     (f.exit_critical_phy.unwrap())(crit);
 }
@@ -1266,11 +1272,23 @@ pub unsafe extern "C" fn ram_i2c_master_reset() {
     call_phy_i2c_enter_critical();
     if (read32(0x6000_e000) & (1 << 25)) != 0 {
         write32(0x6000_e000, 0x0400_0000);
-        while (read32(0x6000_e000) & 0x0200_0000) != 0 {}
+        let mut spins = 0u32;
+        while (read32(0x6000_e000) & 0x0200_0000) != 0 {
+            spins += 1;
+            if spins >= 100_000 {
+                break;
+            }
+        }
     }
     if (read32(0x6000_e004) & (1 << 25)) != 0 {
         write32(0x6000_e004, 0x0400_0000);
-        while (read32(0x6000_e004) & 0x0200_0000) != 0 {}
+        let mut spins = 0u32;
+        while (read32(0x6000_e004) & 0x0200_0000) != 0 {
+            spins += 1;
+            if spins >= 100_000 {
+                break;
+            }
+        }
     }
     call_phy_i2c_exit_critical();
 }

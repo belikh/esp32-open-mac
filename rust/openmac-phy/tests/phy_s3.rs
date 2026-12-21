@@ -1412,3 +1412,68 @@ fn test_btbb_v2_init_and_coex_pti() {
         assert_eq!(mock_get_reg(0x6003_5098) & 0xffff_0000, 0x0640_0000);
     }
 }
+
+#[test]
+fn test_tx_gain_mem_param_order_chip_ver_and_pll_pause() {
+    let _g = TEST_LOCK.lock().unwrap();
+    unsafe {
+        reset_phy_param();
+        mmio_reset_s3();
+        init_mock_rom();
+        phy_get_romfunc_addr();
+
+        // Verify `rom_set_tx_gain_mem` reads DCO words from arg 5 (`dco_tbl`)
+        // and the TXIQ correction word from arg 6 (`txiq_word`).
+        let lvl: [u8; 2] = [0x55, 0x7f];
+        let bb: [u16; 2] = [0x000, 0x080];
+        let dco_tbl: [u16; 16] = [
+            0x111, 0x122, 0x133, 0x144,
+            0x155, 0x166, 0x177, 0x188,
+            0, 0, 0, 0,
+            0, 0, 0, 0,
+        ];
+        let txiq_word: [u16; 1] = [0x03ab];
+        mock_set_reg(0x6000_6000, 0);
+        rom_set_tx_gain_mem(
+            0,
+            1,
+            lvl.as_ptr(),
+            bb.as_ptr(),
+            dco_tbl.as_ptr(),
+            txiq_word.as_ptr(),
+        );
+        assert_eq!(st().last_gain_mem_idx, 0);
+        assert_eq!((st().last_gain_mem_hi >> 21) & 0x7ff, 0x03ab);
+        assert_eq!((st().last_gain_mem_hi >> 12) & 0x1ff, 0x111);
+        assert_eq!((st().last_gain_mem_hi >> 3) & 0x1ff, 0x122);
+
+        // Verify chip revision helper & V0/V1 TX power ladder selection.
+        let pf = &mut (*core::ptr::addr_of_mut!(phy_param)).fields;
+        pf.chip_ver_20d = 0;
+        assert_eq!(phy_s3_get_chip_ver(), 0);
+        assert_eq!(phy_s3_tx_power_step_params(0), (0x00, 0));
+        assert_eq!(phy_s3_tx_power_step_params(17), (0x7f, 0xa0));
+
+        pf.chip_ver_20d = 1;
+        assert_eq!(phy_s3_get_chip_ver(), 1);
+        assert_eq!(phy_s3_tx_power_step_params(0), (0x02, 0));
+        assert_eq!(phy_s3_tx_power_step_params(17), (0x7f, 0x20));
+
+        // Verify `wait_rfpll_cal_end` returns false on timeout (mock returns 0 for block 98).
+        assert!(!wait_rfpll_cal_end());
+
+        // Verify `phy_track_pll_pause` reference counting and saturating resume.
+        assert!(!openmac_phy::common::phy_track_pll_is_paused());
+        openmac_phy::common::phy_track_pll_pause(true);
+        openmac_phy::common::phy_track_pll_pause(true);
+        assert!(openmac_phy::common::phy_track_pll_is_paused());
+        openmac_phy::common::phy_track_pll_pause(false);
+        assert!(openmac_phy::common::phy_track_pll_is_paused());
+        openmac_phy::common::phy_track_pll_pause(false);
+        assert!(!openmac_phy::common::phy_track_pll_is_paused());
+        openmac_phy::common::phy_track_pll_pause(false);
+        assert!(!openmac_phy::common::phy_track_pll_is_paused());
+
+        reset_phy_param();
+    }
+}

@@ -412,7 +412,7 @@ fn dect_10ms_multislot_frame_scan_and_crc_fault_detection() {
         &b_payload,
         BFieldMode::Unprotected,
     );
-    s18[32 + 64 + 17] ^= 1;
+    s18[32 + 64 + 48] ^= 1;
     let off18 = 18 * BITS_PER_SLOT;
     frame_bits[off18..off18 + BITS_PER_SLOT].copy_from_slice(&s18);
 
@@ -505,4 +505,63 @@ fn tx_lab_dect_modulate_and_rfpi_roundtrip() {
         }
         other => panic!("expected RFPI, got {other:?}"),
     }
+}
+
+#[test]
+fn dect_x_crc4_samples_etsi_subset_and_gfsk_validation() {
+    let base = [0xA5u8; 40];
+    let c_base = x_crc4(&base);
+
+    // Every sampled B-field byte per ETSI EN 300 175-3 §6.2.5.4 affects x_crc4.
+    for &byte_idx in &[6usize, 7, 14, 15, 22, 23, 30, 31, 38, 39] {
+        let mut mod_b = base;
+        mod_b[byte_idx] ^= 0x01;
+        assert_ne!(x_crc4(&mod_b), c_base, "sampled byte {byte_idx} must change x_crc4");
+    }
+    // Unsampled B-field byte (e.g. byte 2) does not change x_crc4.
+    let mut unsampled = base;
+    unsampled[2] ^= 0xFF;
+    assert_eq!(x_crc4(&unsampled), c_base);
+
+    // DectGfskConfig rejects zero sample rate.
+    assert!(DectGfskConfig::new(0, false).is_err());
+}
+
+#[cfg(feature = "tx-lab")]
+#[test]
+fn dect_guard_window_is_silent_and_amplitude_validated() {
+    use openmac_dect::gfsk::{modulate_bits_scaled, DectGfskError};
+    use openmac_dect::tdma::{modulate_p32_slot, ACTIVE_SLOT_BITS};
+    use openmac_dect::TxPermitToken;
+
+    let tok = TxPermitToken::for_lab();
+    let gfsk = DectGfskConfig::new(9_216_000, false).unwrap();
+    let mut small = [IqSample::default(); 64];
+    assert_eq!(
+        modulate_bits_scaled(&gfsk, &[0, 1], 0, &tok, &mut small),
+        Err(DectGfskError::InvalidAmplitude)
+    );
+
+    let mut iq = vec![IqSample::new(123, 456); BITS_PER_SLOT * 8];
+    let n = modulate_p32_slot(
+        DectDirection::Rfp,
+        0x00,
+        &[1, 2, 3, 4, 5],
+        &[0x55; 40],
+        BFieldMode::Unprotected,
+        &gfsk,
+        &tok,
+        &mut iq,
+    )
+    .unwrap();
+    assert_eq!(n, BITS_PER_SLOT * 8);
+    // After the 1-bit TX power ramp-down edge, the remaining 55-bit guard space must be silent.
+    let guard_start = ACTIVE_SLOT_BITS * 8;
+    let ramp_samples = 8usize;
+    assert!(
+        iq[guard_start + ramp_samples..n]
+            .iter()
+            .all(|s| s.i == 0 && s.q == 0),
+        "TDMA guard window must be zero-filled after ramp-down (no continuous CW tone)"
+    );
 }

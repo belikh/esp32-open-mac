@@ -2,7 +2,8 @@
 //!
 //! Layers:
 //! - `traits`: narrow `PdcpSecurity`, `NasSecurity`, `UsimAuth`, and `IpSink` boundaries.
-//! - `uper`: ASN.1 UPER bit reader/writer and `SIB1`/`SIB2`/RRC codecs.
+//! - `plmn`: MCC/MNC carrier directory and zero-heap PLMN label formatting.
+//! - `uper`: ASN.1 UPER bit reader/writer and 3GPP TS 36.331 `SIB1`/`SIB2`/RRC codecs.
 //! - `l2`: `MAC` (DL/UL subheaders + RAR), `RLC` (TM/UM/AM + `STATUS`), and `PDCP` (SRB/DRB).
 //! - `nas`: 3GPP TS 24.301 EMM/ESM codecs and security-protected wrapper.
 //! - `ue`: strict `LteUe` Attach/data-plane state machine.
@@ -11,6 +12,7 @@
 pub mod l2;
 pub mod loopback;
 pub mod nas;
+pub mod plmn;
 pub mod traits;
 pub mod ue;
 pub mod uper;
@@ -26,14 +28,19 @@ pub use loopback::{
     TCP_RST, TCP_SYN,
 };
 pub use nas::{
-    decode_imsi_eps_id, encode_imsi_eps_id, unwrap_nas_security, wrap_nas_security,
-    ActivateDefaultEpsBearerContextAccept, ActivateDefaultEpsBearerContextRequest, AttachAccept,
-    AttachComplete, AttachRequest, AuthenticationFailure, AuthenticationRequest,
-    AuthenticationResponse, DetachRequest, Guti, NasMessage, NasSecurityModeCommand,
-    PdnConnectivityRequest, EMM_CAUSE_MAC_FAILURE, EMM_CAUSE_SYNCH_FAILURE,
-    SHT_INTEGRITY_AND_CIPHERED, SHT_INTEGRITY_CIPHERED_NEW_EPS_CTX, SHT_INTEGRITY_NEW_EPS_CTX,
-    SHT_PLAIN,
+    decode_bcd_mobile_id, decode_gsm7_packed, decode_imsi_eps_id, decode_network_name_ie,
+    encode_bcd_mobile_id, encode_gsm7_packed, encode_imsi_eps_id, unwrap_nas_security,
+    wrap_nas_security, ActivateDefaultEpsBearerContextAccept,
+    ActivateDefaultEpsBearerContextRequest, AttachAccept, AttachComplete, AttachReject,
+    AttachRequest, AuthenticationFailure, AuthenticationRequest, AuthenticationResponse,
+    DetachRequest, EmmInformation, EmmStatus, Guti, IdentityRequest, IdentityResponse, NasMessage,
+    NasSecurityModeCommand, PdnConnectivityRequest, TauAccept, TauRequest, EMM_CAUSE_MAC_FAILURE,
+    EMM_CAUSE_SYNCH_FAILURE, MAX_NETWORK_NAME_LEN, MSG_ATTACH_REJECT, MSG_DETACH_ACCEPT,
+    MSG_EMM_INFORMATION, MSG_EMM_STATUS, MSG_IDENTITY_REQUEST, MSG_IDENTITY_RESPONSE,
+    MSG_TAU_ACCEPT, MSG_TAU_COMPLETE, MSG_TAU_REQUEST, SHT_INTEGRITY_AND_CIPHERED,
+    SHT_INTEGRITY_CIPHERED_NEW_EPS_CTX, SHT_INTEGRITY_NEW_EPS_CTX, SHT_PLAIN,
 };
+pub use plmn::{format_plmn_label, lookup_operator, OperatorInfo, OPERATOR_TABLE};
 pub use traits::{
     zeroize_bytes, AuthOutcome, BearerInfo, CipherAlgo, Direction, IntegrityAlgo, IpSink, MibInfo,
     NasSecurity, PdcpSecurity, PlmnId, RrcConfig, UsimAuth,
@@ -44,6 +51,6 @@ pub use uper::{
     InitialUeIdentity, NasContainer, PlmnIdentityInfo, ReleaseCause,
     RrcConnectionReconfiguration, RrcConnectionReconfigurationComplete, RrcConnectionRelease,
     RrcConnectionRequest, RrcConnectionSetup, RrcConnectionSetupComplete, RrcSecurityModeCommand,
-    RrcSecurityModeComplete, STmsi, SiPeriodicity, SiWindowLength, Sib1, Sib2, UlDcchMessage,
-    UlInformationTransfer,
+    RrcSecurityModeComplete, STmsi, SiPeriodicity, SiWindowLength, Sib1, Sib2, TddSib1Config,
+    UlDcchMessage, UlInformationTransfer,
 };

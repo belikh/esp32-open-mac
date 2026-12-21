@@ -123,14 +123,14 @@ impl PrachFormat {
         }
     }
 
-    /// Guard time duration `T_GT` in `T_s` units (`30.72 MHz`).
+    /// Guard time duration `T_GT` in `T_s` units (`30.72 MHz`, TS 36.211 Table 5.7.1-1).
     #[inline]
     pub const fn t_gt_ts(self) -> usize {
         match self {
             Self::Format0 => 2_976,
             Self::Format1 => 15_840,
             Self::Format2 => 6_048,
-            Self::Format3 => 15_840,
+            Self::Format3 => 21_984,
             Self::Format4 => 288,
         }
     }
@@ -194,11 +194,15 @@ pub struct PrachConfig {
 }
 
 impl PrachConfig {
-    /// Returns the number of cyclic shifts available per root sequence.
+    /// Returns the number of cyclic shifts available for the base root sequence.
     pub fn shifts_per_root(&self) -> LteResult<u16> {
         let n_cs = prach_n_cs(self.format, self.zcz_config, self.high_speed_flag)?;
         if n_cs == 0 {
             return Ok(1);
+        }
+        if self.high_speed_flag && self.format != PrachFormat::Format4 {
+            let u = self.physical_root_at(0)?;
+            return Ok(restricted_shift_count(u, self.format.n_zc() as u16, n_cs));
         }
         Ok((self.format.n_zc() as u16) / n_cs)
     }
@@ -246,19 +250,44 @@ impl PrachConfig {
 
     fn physical_root_at(&self, offset: u16) -> LteResult<u16> {
         let n_zc = self.format.n_zc() as u16;
+        let modulus = (n_zc - 1) as u32; // 838 for Formats 0..=3, 138 for Format 4
         match self.root {
             PrachRootSpec::Logical(idx) => {
-                logical_to_physical_root(self.format, idx.saturating_add(offset))
+                let wrapped = ((idx as u32) + (offset as u32)) % modulus;
+                logical_to_physical_root(self.format, wrapped as u16)
             }
             PrachRootSpec::Physical(base_u) => {
                 if base_u == 0 || base_u >= n_zc {
                     return Err(LteError::InvalidArg);
                 }
-                let u = ((base_u as u32 - 1 + offset as u32) % (n_zc as u32 - 1)) as u16 + 1;
+                let u = ((base_u as u32 - 1 + offset as u32) % modulus) as u16 + 1;
                 Ok(u)
             }
         }
     }
+}
+
+/// Computes the 3GPP TS 36.211 §5.7.1 PRACH starting DFT bin (`phi + K * (k_0 + 1/2)`)
+/// wrapped modulo `format.fft_len_1p92m()`.
+///
+/// `n_prb_ra` is the starting PRB index (`0..=n_rb_ul - 6`) and `n_rb_ul` is the uplink
+/// system bandwidth in PRBs (`6..=100`).
+pub fn prach_freq_offset_bins(
+    format: PrachFormat,
+    n_prb_ra: usize,
+    n_rb_ul: usize,
+) -> LteResult<usize> {
+    if n_rb_ul < 6 || n_prb_ra + 6 > n_rb_ul {
+        return Err(LteError::InvalidArg);
+    }
+    let (phi, k_ratio): (isize, isize) = match format {
+        PrachFormat::Format4 => (2, 2),
+        _ => (7, 12),
+    };
+    let k0 = (n_prb_ra * 12) as isize - ((n_rb_ul * 12) as isize) / 2;
+    let k_bar = phi + k_ratio * k0 + k_ratio / 2;
+    let dft_len = format.fft_len_1p92m() as isize;
+    Ok(k_bar.rem_euclid(dft_len) as usize)
 }
 
 /// Detected PRACH preamble report produced by [`detect_prach_preamble`].
@@ -360,31 +389,39 @@ const fn restricted_du(u: u16, n_zc: u16) -> u16 {
     }
 }
 
+/// Computes `(d_start, n_shift, n_group, n_bar_shift)` per 3GPP TS 36.211 §5.7.2 restricted set.
+fn restricted_set_params(u: u16, n_zc: u16, n_cs: u16) -> Option<(u16, u16, u16, u16)> {
+    if n_cs == 0 {
+        return None;
+    }
+    let d_u = restricted_du(u, n_zc);
+    if d_u >= n_cs && d_u < n_zc / 3 {
+        let n_shift = d_u / n_cs;
+        let d_start = 2 * d_u + n_shift * n_cs;
+        let n_group = n_zc / d_start;
+        let rem = n_zc.saturating_sub(2 * d_u + n_group * d_start);
+        let n_bar_shift = (rem / n_cs).min(n_shift);
+        Some((d_start, n_shift, n_group, n_bar_shift))
+    } else if d_u >= n_zc / 3 && d_u <= (n_zc - n_cs) / 2 {
+        let n_shift = (n_zc - 2 * d_u) / n_cs;
+        let d_start = n_zc - 2 * d_u + n_shift * n_cs;
+        let n_group = d_u / d_start;
+        let rem = d_u.saturating_sub(n_group * d_start);
+        let n_bar_shift = (rem / n_cs).min(n_shift);
+        Some((d_start, n_shift, n_group, n_bar_shift))
+    } else {
+        None
+    }
+}
+
 /// Number of valid cyclic shifts for a root under TS 36.211 §5.7.2 restricted sets.
 fn restricted_shift_count(u: u16, n_zc: u16, n_cs: u16) -> u16 {
     if n_cs == 0 {
         return 1;
     }
-    let d_u = restricted_du(u, n_zc);
-    let n_group: u16;
-    let n_shift: u16;
-    if d_u >= n_cs && d_u < n_zc / 3 {
-        n_shift = d_u / n_cs;
-        n_group = n_zc / d_u;
-        let d_bar = n_zc - 2 * d_u;
-        let n_bar_shift = if d_bar >= 2 * d_u {
-            (d_bar - 2 * d_u) / n_cs
-        } else {
-            0
-        };
-        // Total shifts across groups plus trailing remainder group if valid.
-        n_group * n_shift + n_bar_shift
-    } else if d_u >= n_zc / 3 && d_u <= (n_zc - n_cs) / 2 {
-        n_shift = (n_zc - 2 * d_u) / n_cs;
-        n_group = n_zc / (n_zc - 2 * d_u);
-        n_group * n_shift
-    } else {
-        0
+    match restricted_set_params(u, n_zc, n_cs) {
+        Some((_, n_shift, n_group, n_bar_shift)) => n_group * n_shift + n_bar_shift,
+        None => 0,
     }
 }
 
@@ -392,35 +429,15 @@ fn cyclic_shift_c_v_restricted(u: u16, n_zc: u16, n_cs: u16, v: u16) -> LteResul
     if n_cs == 0 {
         return Ok(0);
     }
-    let d_u = restricted_du(u, n_zc);
-    if d_u >= n_cs && d_u < n_zc / 3 {
-        let n_shift = d_u / n_cs;
-        let n_group = n_zc / d_u;
-        let d_bar = n_zc - 2 * d_u;
-        let n_bar_shift = if d_bar >= 2 * d_u {
-            (d_bar - 2 * d_u) / n_cs
-        } else {
-            0
-        };
-        if v < n_group * n_shift {
-            Ok((v / n_shift) * d_u + (v % n_shift) * n_cs)
-        } else if v < n_group * n_shift + n_bar_shift {
-            let v_rem = v - n_group * n_shift;
-            Ok((n_group * d_u + v_rem * n_cs) % n_zc)
-        } else {
-            Err(LteError::InvalidArg)
-        }
-    } else if d_u >= n_zc / 3 && d_u <= (n_zc - n_cs) / 2 {
-        let n_shift = (n_zc - 2 * d_u) / n_cs;
-        let n_group = n_zc / (n_zc - 2 * d_u);
-        if v < n_group * n_shift {
-            Ok((v / n_shift) * (n_zc - 2 * d_u) + (v % n_shift) * n_cs)
-        } else {
-            Err(LteError::InvalidArg)
-        }
-    } else {
-        Err(LteError::InvalidArg)
+    let Some((d_start, n_shift, n_group, n_bar_shift)) = restricted_set_params(u, n_zc, n_cs)
+    else {
+        return Err(LteError::InvalidArg);
+    };
+    let total = n_group * n_shift + n_bar_shift;
+    if v >= total || n_shift == 0 {
+        return Err(LteError::InvalidArg);
     }
+    Ok((d_start * (v / n_shift) + (v % n_shift) * n_cs) % n_zc)
 }
 
 /// Computes cyclic shift `C_v` per TS 36.211 §5.7.2.

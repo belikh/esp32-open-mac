@@ -30,3 +30,4 @@ rust_crate = { path = "../../components/80211_mac_rust/rust_crate" }
 default = []
 app = ["dep:openmac-app"]
 reserve-two-banks = ["openmac-sdr/reserve-two-banks"]
+tx-lab = ["openmac-sdr/tx-lab", "openmac-app?/tx-lab"]

@@ -36,9 +36,9 @@ pub use mss_burst::{
 #[cfg(any(test, feature = "tx-lab"))]
 pub use mss_burst::modulate_ira_burst;
 pub use orbit::{
-    apply_doppler_ramp, compute_link_geometry, propagate_ecef_state, EcefState, GeodeticPos,
-    KeplerOrbit, LinkGeometry, Vec3, LTE_TS_HZ, LTE_TS_S, MU_EARTH_M3_S2, NR_TC_HZ,
-    OMEGA_EARTH_RAD_S, SPEED_OF_LIGHT_M_S, WGS84_A_M, WGS84_E2, WGS84_F,
+    apply_doppler_ramp, apply_doppler_ramp_tx, compute_link_geometry, propagate_ecef_state,
+    EcefState, GeodeticPos, KeplerOrbit, LinkGeometry, Vec3, LTE_TS_HZ, LTE_TS_S, MU_EARTH_M3_S2,
+    NR_TC_HZ, OMEGA_EARTH_RAD_S, SPEED_OF_LIGHT_M_S, WGS84_A_M, WGS84_E2, WGS84_F,
 };
 pub use sib19::{
     EpochTime, Polarization, PolarizationInfo, Sib19, Sib19Ephemeris, UperReader, UperWriter,

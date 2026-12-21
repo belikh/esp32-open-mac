@@ -6,8 +6,11 @@
 //! duplicate suppression, BAR advancement, and missing-frame aging flush.
 
 use crate::ffi::sys;
+use crate::frame::{BufWriter, ControlFrame};
+use crate::rate::mgmt_rate;
 use crate::types::{
-    MacAddr, MacBackendIo, TxFrameRequest, RS_AMPDU_MAX_SUBFRAMES_USIZE, ZERO_MAC,
+    MacAddr, MacBackendIo, TxFrameRequest, RS_AMPDU_MAX_SUBFRAMES_USIZE,
+    RS_CRYPTO_KEY_SLOT_NONE_U8, ZERO_MAC,
 };
 
 /// Maximum concurrent TX or RX Block Ack sessions tracked in `BaSessionTable`.
@@ -55,6 +58,12 @@ pub const DEFAULT_ADDBA_TIMEOUT_US: i64 = 500_000;
 
 /// Default aging timeout before flushing an incomplete RX reorder gap (100 ms).
 pub const DEFAULT_REORDER_TIMEOUT_US: i64 = 100_000;
+
+/// Maximum flush retry attempts before dropping a stalled TX A-MPDU batch.
+pub const MAX_AMPDU_FLUSH_RETRIES: u8 = 4;
+
+/// Maximum queue age (20 ms) before dropping a stalled TX A-MPDU batch.
+pub const MAX_AMPDU_QUEUE_AGE_US: i64 = 20_000;
 
 /// IEEE 802.11 status / reason codes used in BA management frames.
 pub const BA_STATUS_SUCCESS: u16 = 0;
@@ -970,6 +979,14 @@ impl BaSessionTable {
             .map_or(0, |idx| self.tx_sessions[idx].next_seq)
     }
 
+    /// Updates `last_activity_us` on an active TX BA session so live sessions
+    /// with non-zero `timeout_tu` do not spuriously expire.
+    pub fn touch_tx_activity(&mut self, peer_mac: &MacAddr, tid: u8, now_us: i64) {
+        if let Some(idx) = self.find_tx_idx(peer_mac, tid) {
+            self.tx_sessions[idx].last_activity_us = now_us;
+        }
+    }
+
     /// Assigns the next 12-bit TX sequence number (`0..4096`) for `(peer_mac, tid)`.
     pub fn assign_tx_seq(&mut self, peer_mac: &MacAddr, tid: u8) -> u16 {
         if tid >= 8 || (peer_mac[0] & 0x01) != 0 {
@@ -986,6 +1003,13 @@ impl BaSessionTable {
             self.fallback_seq = seq_add(self.fallback_seq, 1);
             seq
         }
+    }
+
+    /// Assigns the next 12-bit TX sequence number and records TX activity timestamp.
+    pub fn assign_tx_seq_at(&mut self, peer_mac: &MacAddr, tid: u8, now_us: i64) -> u16 {
+        let seq = self.assign_tx_seq(peer_mac, tid);
+        self.touch_tx_activity(peer_mac, tid, now_us);
+        seq
     }
 
     /// Assigns a non-QoS / management 12-bit sequence number (`0..4096`).
@@ -1433,6 +1457,7 @@ struct TxAmpduQueue {
     flags: u8,
     crypto_key_slot: u8,
     tx_retries_limit: u8,
+    flush_retries: u8,
     created_us: i64,
     slots: [u8; RS_AMPDU_MAX_SUBFRAMES_USIZE],
 }
@@ -1448,6 +1473,7 @@ impl TxAmpduQueue {
             flags: 0,
             crypto_key_slot: 0,
             tx_retries_limit: 0,
+            flush_retries: 0,
             created_us: 0,
             slots: [EMPTY_SLOT; RS_AMPDU_MAX_SUBFRAMES_USIZE],
         }
@@ -1459,6 +1485,10 @@ impl TxAmpduQueue {
 pub struct TxAmpduCollector {
     queues: [TxAmpduQueue; TX_AMPDU_QUEUE_COUNT],
     pool: [TxPoolSlot; TX_AMPDU_POOL_SIZE],
+    dropped_batches: u32,
+    dropped_subframes: u32,
+    pending_bars: [(MacAddr, u8); TX_AMPDU_QUEUE_COUNT],
+    pending_bar_count: u8,
 }
 
 impl Default for TxAmpduCollector {
@@ -1472,6 +1502,10 @@ impl TxAmpduCollector {
         Self {
             queues: [TxAmpduQueue::empty(); TX_AMPDU_QUEUE_COUNT],
             pool: [TxPoolSlot::empty(); TX_AMPDU_POOL_SIZE],
+            dropped_batches: 0,
+            dropped_subframes: 0,
+            pending_bars: [(ZERO_MAC, 0); TX_AMPDU_QUEUE_COUNT],
+            pending_bar_count: 0,
         }
     }
 
@@ -1481,6 +1515,47 @@ impl TxAmpduCollector {
         // are valid when zero-initialised.
         unsafe {
             core::ptr::write_bytes(self as *mut Self, 0, 1);
+        }
+    }
+
+    pub fn dropped_batches(&self) -> u32 {
+        self.dropped_batches
+    }
+
+    pub fn dropped_subframes(&self) -> u32 {
+        self.dropped_subframes
+    }
+
+    /// Pops the next `(peer_mac, tid)` that suffered a batch drop and needs a
+    /// Compressed Block Ack Request (BAR) to advance the peer's RX reorder window.
+    pub fn pop_pending_bar(&mut self) -> Option<(MacAddr, u8)> {
+        if self.pending_bar_count == 0 {
+            return None;
+        }
+        let target = self.pending_bars[0];
+        let rem = (self.pending_bar_count as usize) - 1;
+        let mut i = 0;
+        while i < rem {
+            self.pending_bars[i] = self.pending_bars[i + 1];
+            i += 1;
+        }
+        self.pending_bars[rem] = (ZERO_MAC, 0);
+        self.pending_bar_count = rem as u8;
+        Some(target)
+    }
+
+    fn record_pending_bar(&mut self, peer_mac: MacAddr, tid: u8) {
+        let cnt = self.pending_bar_count as usize;
+        let mut i = 0;
+        while i < cnt {
+            if self.pending_bars[i].0 == peer_mac && self.pending_bars[i].1 == tid {
+                return;
+            }
+            i += 1;
+        }
+        if cnt < TX_AMPDU_QUEUE_COUNT {
+            self.pending_bars[cnt] = (peer_mac, tid);
+            self.pending_bar_count = (cnt + 1) as u8;
         }
     }
 
@@ -1553,12 +1628,18 @@ impl TxAmpduCollector {
         oldest_idx
     }
 
-    fn flush_queue_idx<IO: MacBackendIo>(&mut self, q_idx: usize, io: &mut IO) -> Result<usize, ()> {
+    fn flush_queue_idx<IO: MacBackendIo>(
+        &mut self,
+        q_idx: usize,
+        now_us: i64,
+        io: &mut IO,
+    ) -> Result<usize, ()> {
         if q_idx >= TX_AMPDU_QUEUE_COUNT || !self.queues[q_idx].active || self.queues[q_idx].count == 0 {
             return Ok(0);
         }
 
         let count = self.queues[q_idx].count as usize;
+        let peer_mac = self.queues[q_idx].peer_mac;
         let tid = self.queues[q_idx].tid;
         let base_flags = self.queues[q_idx].flags & !TX_FLAG_AMPDU;
         let crypto_key_slot = self.queues[q_idx].crypto_key_slot;
@@ -1618,16 +1699,39 @@ impl TxAmpduCollector {
             )
         };
 
-        let mut k = 0;
-        while k < count {
-            if slot_indices[k] != EMPTY_SLOT {
-                self.free_pool_slot(slot_indices[k] - 1);
+        if res.is_ok() {
+            let mut k = 0;
+            while k < count {
+                if slot_indices[k] != EMPTY_SLOT {
+                    self.free_pool_slot(slot_indices[k] - 1);
+                }
+                k += 1;
             }
-            k += 1;
+            self.queues[q_idx] = TxAmpduQueue::empty();
+            return Ok(count);
         }
-        self.queues[q_idx] = TxAmpduQueue::empty();
 
-        res.map(|()| count)
+        // Hardware TX submission failed (e.g. slots temporarily busy): retain queued
+        // subframes up to MAX_AMPDU_FLUSH_RETRIES / MAX_AMPDU_QUEUE_AGE_US before dropping.
+        self.queues[q_idx].flush_retries = self.queues[q_idx].flush_retries.saturating_add(1);
+        let age_us = now_us.saturating_sub(self.queues[q_idx].created_us);
+        if self.queues[q_idx].flush_retries >= MAX_AMPDU_FLUSH_RETRIES
+            || age_us >= MAX_AMPDU_QUEUE_AGE_US
+        {
+            let mut k = 0;
+            while k < count {
+                if slot_indices[k] != EMPTY_SLOT {
+                    self.free_pool_slot(slot_indices[k] - 1);
+                }
+                k += 1;
+            }
+            self.queues[q_idx] = TxAmpduQueue::empty();
+            self.dropped_batches = self.dropped_batches.saturating_add(1);
+            self.dropped_subframes = self.dropped_subframes.saturating_add(count as u32);
+            self.record_pending_bar(peer_mac, tid);
+        }
+
+        Err(())
     }
 
     /// Submits a frame for transmission:
@@ -1667,7 +1771,9 @@ impl TxAmpduCollector {
                 || q.crypto_key_slot != req.crypto_key_slot
                 || (q.flags & !TX_FLAG_AMPDU) != norm_flags
             {
-                let _ = self.flush_queue_idx(q_idx, io);
+                if self.flush_queue_idx(q_idx, now_us, io).is_err() && self.queues[q_idx].active {
+                    return Err(());
+                }
             }
         }
 
@@ -1676,7 +1782,7 @@ impl TxAmpduCollector {
             Some(idx) => idx,
             None => {
                 if let Some(oldest) = self.oldest_active_queue() {
-                    let _ = self.flush_queue_idx(oldest, io);
+                    let _ = self.flush_queue_idx(oldest, now_us, io);
                 }
                 match self.alloc_pool_slot(req.payload, req.tx_ctx) {
                     Some(idx) => idx,
@@ -1690,7 +1796,34 @@ impl TxAmpduCollector {
             }
         };
 
+        let max_batch = ba_table
+            .tx_win_size(&peer_mac, tid)
+            .map_or(RS_AMPDU_MAX_SUBFRAMES_USIZE, |w| {
+                (w as usize).clamp(1, RS_AMPDU_MAX_SUBFRAMES_USIZE)
+            });
+
         let q_idx = if let Some(idx) = self.find_queue(&peer_mac, tid) {
+            if self.queues[idx].count as usize >= max_batch {
+                if self.flush_queue_idx(idx, now_us, io).is_err() && self.queues[idx].active {
+                    self.free_pool_slot(pool_idx);
+                    return Err(());
+                }
+                if !self.queues[idx].active {
+                    self.queues[idx] = TxAmpduQueue {
+                        active: true,
+                        peer_mac,
+                        tid,
+                        count: 0,
+                        rate: req.rate,
+                        flags: norm_flags,
+                        crypto_key_slot: req.crypto_key_slot,
+                        tx_retries_limit: req.tx_retries_limit,
+                        flush_retries: 0,
+                        created_us: now_us,
+                        slots: [EMPTY_SLOT; RS_AMPDU_MAX_SUBFRAMES_USIZE],
+                    };
+                }
+            }
             idx
         } else {
             let mut free_q: Option<usize> = None;
@@ -1706,7 +1839,12 @@ impl TxAmpduCollector {
                 Some(i) => i,
                 None => {
                     let victim = self.oldest_active_queue().unwrap_or(0);
-                    let _ = self.flush_queue_idx(victim, io);
+                    if self.flush_queue_idx(victim, now_us, io).is_err()
+                        && self.queues[victim].active
+                    {
+                        self.free_pool_slot(pool_idx);
+                        return Err(());
+                    }
                     victim
                 }
             };
@@ -1719,6 +1857,7 @@ impl TxAmpduCollector {
                 flags: norm_flags,
                 crypto_key_slot: req.crypto_key_slot,
                 tx_retries_limit: req.tx_retries_limit,
+                flush_retries: 0,
                 created_us: now_us,
                 slots: [EMPTY_SLOT; RS_AMPDU_MAX_SUBFRAMES_USIZE],
             };
@@ -1729,14 +1868,8 @@ impl TxAmpduCollector {
         self.queues[q_idx].slots[c] = pool_idx + 1;
         self.queues[q_idx].count += 1;
 
-        let max_batch = ba_table
-            .tx_win_size(&peer_mac, tid)
-            .map_or(RS_AMPDU_MAX_SUBFRAMES_USIZE, |w| {
-                (w as usize).clamp(1, RS_AMPDU_MAX_SUBFRAMES_USIZE)
-            });
-
         if self.queues[q_idx].count as usize >= max_batch {
-            let flushed = self.flush_queue_idx(q_idx, io)?;
+            let flushed = self.flush_queue_idx(q_idx, now_us, io)?;
             Ok(TxSubmitOutcome::FlushedBatch(flushed))
         } else {
             Ok(TxSubmitOutcome::Queued(self.queues[q_idx].count as usize))
@@ -1751,7 +1884,8 @@ impl TxAmpduCollector {
         io: &mut IO,
     ) -> Result<usize, ()> {
         if let Some(idx) = self.find_queue(peer_mac, tid) {
-            self.flush_queue_idx(idx, io)
+            let now_us = io.now_us();
+            self.flush_queue_idx(idx, now_us, io)
         } else {
             Ok(0)
         }
@@ -1759,11 +1893,12 @@ impl TxAmpduCollector {
 
     /// Flushes all pending queues (e.g. at the end of a MAC event-loop tick).
     pub fn flush_all<IO: MacBackendIo>(&mut self, io: &mut IO) -> usize {
+        let now_us = io.now_us();
         let mut total = 0;
         let mut i = 0;
         while i < TX_AMPDU_QUEUE_COUNT {
             if self.queues[i].active && self.queues[i].count > 0 {
-                if let Ok(n) = self.flush_queue_idx(i, io) {
+                if let Ok(n) = self.flush_queue_idx(i, now_us, io) {
                     total += n;
                 }
             }
@@ -1786,7 +1921,7 @@ impl TxAmpduCollector {
                 && self.queues[i].count > 0
                 && now_us.saturating_sub(self.queues[i].created_us) >= max_age_us
             {
-                if let Ok(n) = self.flush_queue_idx(i, io) {
+                if let Ok(n) = self.flush_queue_idx(i, now_us, io) {
                     total += n;
                 }
             }
@@ -1817,6 +1952,40 @@ impl TxAmpduCollector {
     }
 }
 
+/// Transmits a Compressed Block Ack Request (BAR) to advance the recipient's RX
+/// reorder window to `ba.next_tx_seq(&ra, tid)` after discarding/dropping MPDUs.
+pub fn send_compressed_bar<IO: MacBackendIo>(
+    ba: &BaSessionTable,
+    ra: MacAddr,
+    ta: MacAddr,
+    tid: u8,
+    io: &mut IO,
+) -> bool {
+    if !ba.is_tx_ba_established(&ra, tid) {
+        return false;
+    }
+    let ssn = ba.next_tx_seq(&ra, tid);
+    let bar = ControlFrame::compressed_bar(ra, ta, tid, ssn);
+    let mut buf = [0u8; 32];
+    let len = {
+        let mut w = BufWriter::new(&mut buf);
+        if bar.write(&mut w).is_err() {
+            return false;
+        }
+        w.len()
+    };
+    io.tx_80211(TxFrameRequest {
+        payload: &buf[..len],
+        rate: mgmt_rate().phy_rate,
+        flags: sys::RS_TX_FLAG_NONE as u8,
+        crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
+        tid: 0,
+        tx_retries_limit: 7,
+        tx_ctx: 0,
+    })
+    .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1826,33 +1995,44 @@ mod tests {
     const PEER_2: MacAddr = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
 
     struct MockIo {
+        now: i64,
+        fail_batch: bool,
         single_tx_count: usize,
         batch_tx_count: usize,
         last_batch_len: usize,
         last_batch_flags: u8,
         last_single_flags: u8,
+        last_single_payload: [u8; 64],
+        last_single_len: usize,
         total_subframes_in_batches: usize,
     }
 
     impl MockIo {
         fn new() -> Self {
             Self {
+                now: 0,
+                fail_batch: false,
                 single_tx_count: 0,
                 batch_tx_count: 0,
                 last_batch_len: 0,
                 last_batch_flags: 0,
                 last_single_flags: 0,
+                last_single_payload: [0; 64],
+                last_single_len: 0,
                 total_subframes_in_batches: 0,
             }
         }
     }
 
     impl MacBackendIo for MockIo {
-        fn now_us(&self) -> i64 { 0 }
+        fn now_us(&self) -> i64 { self.now }
         fn fill_random(&mut self, _out: &mut [u8]) -> Result<(), ()> { Ok(()) }
         fn tx_80211(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
             self.single_tx_count += 1;
             self.last_single_flags = req.flags;
+            let n = req.payload.len().min(self.last_single_payload.len());
+            self.last_single_payload[..n].copy_from_slice(&req.payload[..n]);
+            self.last_single_len = n;
             Ok(())
         }
         fn tx_ampdu_batch(
@@ -1864,6 +2044,9 @@ mod tests {
             _rate: u32,
             _tx_ctx: usize,
         ) -> Result<(), ()> {
+            if self.fail_batch {
+                return Err(());
+            }
             self.batch_tx_count += 1;
             self.last_batch_len = requests.len();
             self.last_batch_flags = flags;
@@ -2292,5 +2475,63 @@ mod tests {
         assert_eq!(ba.rx_pool_used(), 0);
         assert_eq!(ba.next_tx_seq(&PEER_1, 0), 0);
         assert_eq!(tx.total_queued(), 0);
+    }
+
+    #[test]
+    fn tx_ampdu_retains_batch_on_transient_error_then_drops_and_sends_bar() {
+        let mut ba = BaSessionTable::new();
+        let mut io = MockIo::new();
+        let mut tx = TxAmpduCollector::new();
+
+        let addba = ba.initiate_addba(PEER_1, 0, 8, 10, 1_000).unwrap();
+        assert!(ba.handle_addba_response(&PEER_1, 0, addba.dialog_token, 0, 8, 10, 2_000));
+
+        // Assigning TX seq with timestamp keeps active TX BA session alive past timeout_tu (10 TU = 10.24 ms).
+        let _ = ba.assign_tx_seq_at(&PEER_1, 0, 10_000);
+        let _ = ba.assign_tx_seq_at(&PEER_1, 0, 18_000);
+        let mut expired_ev = 0usize;
+        ba.ampdu_tick(20_000, |_, _, _, _| {}, |_| expired_ev += 1);
+        assert_eq!(expired_ev, 0);
+        assert_eq!(ba.tx_state(&PEER_1, 0), TxBaState::Established);
+
+        // Queue 3 frames and simulate transient HW TX busy (fail_batch = true).
+        let payload = [0x33u8; 48];
+        let req = TxFrameRequest {
+            payload: &payload,
+            rate: 0x14,
+            flags: 0,
+            crypto_key_slot: 0xFF,
+            tid: 0,
+            tx_retries_limit: 7,
+            tx_ctx: 1,
+        };
+        for i in 0..3 {
+            tx.submit_frame(&ba, &mut io, PEER_1, 0, true, req, 21_000 + i).unwrap();
+        }
+        io.fail_batch = true;
+        io.now = 22_000;
+
+        // First 3 flush failures retain all 3 queued subframes without dropping.
+        for _ in 0..(MAX_AMPDU_FLUSH_RETRIES - 1) {
+            assert!(tx.flush_queue(&PEER_1, 0, &mut io).is_err());
+            assert_eq!(tx.queued_count(&PEER_1, 0), 3);
+            assert_eq!(tx.dropped_batches(), 0);
+        }
+
+        // 4th consecutive failure drops the batch, increments drop counters, and queues BAR target.
+        assert!(tx.flush_queue(&PEER_1, 0, &mut io).is_err());
+        assert_eq!(tx.queued_count(&PEER_1, 0), 0);
+        assert_eq!(tx.dropped_batches(), 1);
+        assert_eq!(tx.dropped_subframes(), 3);
+        let (bar_peer, bar_tid) = tx.pop_pending_bar().expect("BAR target queued");
+        assert_eq!((bar_peer, bar_tid), (PEER_1, 0));
+
+        // Transmitting Compressed BAR sends a valid BAR control frame with SSN = next_tx_seq (2).
+        io.fail_batch = false;
+        assert!(send_compressed_bar(&ba, bar_peer, PEER_2, bar_tid, &mut io));
+        assert_eq!(io.single_tx_count, 1);
+        let ctrl = ControlFrame::parse(&io.last_single_payload[..io.last_single_len]).unwrap();
+        assert_eq!(ctrl.tid(), 0);
+        assert_eq!(ctrl.starting_seq_num(), 2);
     }
 }

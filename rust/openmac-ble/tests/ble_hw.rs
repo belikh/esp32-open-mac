@@ -2,19 +2,24 @@
 
 use core::mem::size_of;
 use openmac_ble::{
-    build_adv_ad_payload, build_scan_rsp_payload, configure_slave_conn_cs, cs_em_ptr_words,
+    build_adv_ad_payload, build_scan_rsp_payload, cap_conn_half_win_us, clamp_ble_tx_power_idx,
+    classify_rx_packet, configure_slave_conn_cs, connect_ind_matches_local_addr, cs_em_ptr_words,
     csa1_next_unmapped, decode_em_base, em_base_reg, encode_em_base, first_conn_anchor,
-    handle_llcp_pdu, offset_anchor_minus_hus, pack_adv_txph, pack_data_txph, pack_et_entry,
-    pack_rxwincntl_us, parse_ad_name, parse_connect_ind, parse_legacy_adv_rx, rx_sync_to_anchor,
-    rxdesc_em_offset, time_is_at_least_future, txdesc_em_offset, BleScanEntry, ControlStruct,
-    EtEntry, GattServer, LlcpAction, RxDesc, TxDesc, ATT_ERROR_RSP, ATT_ERR_ATTRIBUTE_NOT_FOUND,
+    handle_llcp_pdu, next_adv_delay_us, offset_anchor_minus_hus, openmac_ble_gatt_notify,
+    pack_adv_txph, pack_data_txph, pack_et_entry, pack_rxwincntl_us, parse_ad_name,
+    parse_connect_ind, parse_legacy_adv_rx, rx_sync_to_anchor, rxdesc_em_offset,
+    supervision_timed_out, time_is_at_least_future, txdesc_em_offset, BleScanEntry, ControlStruct,
+    EtEntry, GattServer, LlcpAction, RxDesc, RxDispatchAction, TxDesc, TxPrio, TxQueue,
+    ATT_ERROR_RSP, ATT_ERR_ATTRIBUTE_NOT_FOUND, ATT_ERR_INVALID_ATTR_VAL_LEN,
+    ATT_ERR_INVALID_HANDLE, ATT_ERR_REQUEST_NOT_SUPPORTED, ATT_ERR_UNSUPPORTED_GROUP_TYPE,
     ATT_EXCHANGE_MTU_REQ, ATT_EXCHANGE_MTU_RSP, ATT_FIND_BY_TYPE_VALUE_REQ,
     ATT_FIND_BY_TYPE_VALUE_RSP, ATT_FIND_INFO_REQ, ATT_FIND_INFO_RSP, ATT_HANDLE_VALUE_NTF,
     ATT_READ_BY_GROUP_TYPE_REQ, ATT_READ_BY_GROUP_TYPE_RSP, ATT_READ_BY_TYPE_REQ,
     ATT_READ_BY_TYPE_RSP, ATT_READ_REQ, ATT_READ_RSP, ATT_WRITE_REQ, ATT_WRITE_RSP,
-    BLE_ADV_MAX_PAYLOAD, BLE_PDU_ADV_NONCONN_IND, CS_FORMAT_LDC_ADV, HANDLE_CTL_VAL,
-    HANDLE_GAP_NAME_VAL, HANDLE_OPENMAC_SVC, HANDLE_TEL_CCCD, HANDLE_TEL_VAL,
-    L2CAP_CID_LE_SIGNALING, MAX_SCAN_NAME_LEN, OPENMAC_SVC_UUID,
+    BLE_ADV_DELAY_MAX_US, BLE_ADV_MAX_PAYLOAD, BLE_PDU_ADV_NONCONN_IND, BLE_PTI_ADV, BLE_PTI_CONN,
+    BLE_PTI_SCAN, CS_FORMAT_LDC_ADV, HANDLE_CTL_VAL, HANDLE_GAP_NAME_VAL, HANDLE_MAX,
+    HANDLE_OPENMAC_SVC, HANDLE_TEL_CCCD, HANDLE_TEL_VAL, L2CAP_CID_LE_SIGNALING,
+    MAX_SCAN_NAME_LEN, OPENMAC_SVC_UUID, TXQ_CAP, TXQ_NORMAL_LIMIT,
 };
 
 #[test]
@@ -103,11 +108,11 @@ fn adv_ad_payload_and_header_encoding() {
     assert_eq!(txph & (1 << 6), 0);
     assert_eq!(txph >> 8, (len as u16) + 6);
 
-    // Oversized name truncates cleanly to 31 bytes total
+    // Oversized name truncates cleanly to 31 bytes total with Shortened Local Name (0x08)
     let long_len = build_adv_ad_payload(b"0123456789012345678901234567890123456789", &mut buf);
     assert_eq!(long_len, BLE_ADV_MAX_PAYLOAD);
     assert_eq!(buf[3], 27); // 1 type byte + 26 name bytes
-    assert_eq!(buf[4], 0x09);
+    assert_eq!(buf[4], 0x08);
 }
 
 #[test]
@@ -239,7 +244,7 @@ fn slave_conn_cs_and_data_txph_packing() {
     assert_eq!(cs.words[17], 0xffff);
     assert_eq!(cs.words[18], 0xffff);
     assert_eq!(cs.words[19], 0x001f);
-    assert_eq!(cs.words[20], 251);
+    assert_eq!(cs.words[20], 64);
     assert_eq!(cs.words[40], 0);
 
     assert_eq!(pack_data_txph(2, false, 11), (11 << 8) | 0x02);
@@ -438,4 +443,399 @@ fn gatt_server_full_bluez_discovery_and_rw_notify() {
     assert_eq!(rlen, 4 + 6);
     assert_eq!(u16::from_le_bytes([rsp[2], rsp[3]]), L2CAP_CID_LE_SIGNALING);
     assert_eq!(&rsp[4..10], &[0x01, 0x42, 0x02, 0x00, 0x00, 0x00]);
+}
+
+#[test]
+fn pack_et_entry_clamps_pti_to_4_bits() {
+    assert_eq!(BLE_PTI_SCAN, 7);
+    assert_eq!(BLE_PTI_ADV, 10);
+    assert_eq!(BLE_PTI_CONN, 14);
+
+    let et_over = pack_et_entry(2, 100, 0, 16, 20);
+    assert_eq!(et_over.pti_prio, 15 << 8);
+    assert_eq!(et_over.pti_prio & 0xf000, 0);
+
+    let et_max = pack_et_entry(0, 100, 0, 8, 255);
+    assert_eq!(et_max.pti_prio, 15 << 8);
+
+    let et_scan = pack_et_entry(1, 100, 0, 48, BLE_PTI_SCAN);
+    assert_eq!(et_scan.pti_prio, 7 << 8);
+}
+
+#[test]
+fn pack_adv_txph_clamps_ad_len_to_31() {
+    let ok = pack_adv_txph(BLE_PDU_ADV_NONCONN_IND, false, 31);
+    assert_eq!(ok >> 8, 37);
+
+    let over = pack_adv_txph(BLE_PDU_ADV_NONCONN_IND, false, 50);
+    assert_eq!(over >> 8, 37);
+
+    let max_u8 = pack_adv_txph(BLE_PDU_ADV_NONCONN_IND, true, u8::MAX);
+    assert_eq!(max_u8 >> 8, 37);
+    assert_eq!(max_u8 & (1 << 6), 1 << 6);
+    assert_eq!(max_u8 & 0x0f, BLE_PDU_ADV_NONCONN_IND as u16);
+}
+
+#[test]
+#[should_panic(expected = "EMI slot index out of range")]
+fn em_base_reg_rejects_out_of_range_slot() {
+    let _ = em_base_reg(56);
+}
+
+#[test]
+#[should_panic(expected = "CS index out of range")]
+fn cs_em_ptr_words_rejects_out_of_range_cs() {
+    let _ = cs_em_ptr_words(12);
+}
+
+#[test]
+fn tx_queue_llcp_reservation_and_notification_backpressure() {
+    let mut q = TxQueue::new();
+    assert!(q.is_empty());
+
+    // Fill all normal notification slots (12 of 16)
+    for i in 0..TXQ_NORMAL_LIMIT {
+        assert!(q.push_with_prio(2, &[i as u8], TxPrio::Notification));
+    }
+    assert_eq!(q.len(), TXQ_NORMAL_LIMIT);
+
+    // 13th notification must be rejected (last 4 slots reserved for LLCP/ATT responses)
+    assert!(!q.push_with_prio(2, &[0xee], TxPrio::Notification));
+    assert_eq!(q.len(), TXQ_NORMAL_LIMIT);
+
+    // LLCP control & ATT responses can still use all 4 reserved tail slots
+    assert!(q.push_with_prio(3, &[0x02, 0x13], TxPrio::Control));
+    assert!(q.push_with_prio(2, &[0x01, 0x00, 0x04, 0x00, 0x13], TxPrio::Control));
+    assert!(q.push_with_prio(3, &[0x13], TxPrio::Control));
+    assert!(q.push_with_prio(3, &[0x09, 0, 0, 0, 0, 0, 0, 0, 0], TxPrio::Control));
+    assert_eq!(q.len(), TXQ_CAP);
+
+    // 17th item is rejected even for Control
+    assert!(!q.push_with_prio(3, &[0x13], TxPrio::Control));
+
+    // Oversized payload (> 27 bytes) rejected
+    let big = [0u8; 28];
+    q.clear();
+    assert!(!q.push_with_prio(2, &big, TxPrio::Control));
+    assert!(q.is_empty());
+
+    // Re-test FIFO order across normal + reserved slots
+    for i in 0..TXQ_NORMAL_LIMIT {
+        assert!(q.push_with_prio(2, &[i as u8], TxPrio::Notification));
+    }
+    assert!(q.push_with_prio(3, &[0xaa, 0xbb], TxPrio::Control));
+    for i in 0..TXQ_NORMAL_LIMIT {
+        let pdu = q.pop().unwrap();
+        assert_eq!(pdu.llid, 2);
+        assert_eq!(pdu.data[0], i as u8);
+    }
+    let ctrl = q.pop().unwrap();
+    assert_eq!(ctrl.llid, 3);
+    assert_eq!(&ctrl.data[..ctrl.len as usize], &[0xaa, 0xbb]);
+    assert!(q.is_empty());
+}
+
+#[test]
+fn rx_dispatch_prevents_passive_scan_hijack_and_ghost_connections() {
+    let local_mac = [0x14, 0xc1, 0x9f, 0xcf, 0x02, 0xf2];
+    let mut ci = [0u8; 34];
+    ci[0..6].copy_from_slice(&[0xf8, 0xf4, 0x89, 0x71, 0xa4, 0xe4]); // InitA
+    // Reversed local MAC = on-air LSB-first AdvA
+    ci[6..12].copy_from_slice(&[0xf2, 0x02, 0xcf, 0x9f, 0xc1, 0x14]);
+    ci[12..16].copy_from_slice(&0x5065_5dabu32.to_le_bytes());
+    ci[16..19].copy_from_slice(&[0x33, 0x22, 0x11]);
+    ci[19] = 2;
+    ci[22..24].copy_from_slice(&24u16.to_le_bytes());
+    ci[26..28].copy_from_slice(&200u16.to_le_bytes());
+    ci[28..33].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x1f]);
+    ci[33] = 7;
+
+    let rxph_ci = (34u16 << 8) | 0x05;
+
+    assert!(connect_ind_matches_local_addr(
+        &[0xf2, 0x02, 0xcf, 0x9f, 0xc1, 0x14],
+        &local_mac
+    ));
+    assert!(!connect_ind_matches_local_addr(&local_mac, &local_mac));
+
+    // 1. Passive scan (linklbl = 1) must NEVER trigger ConnectInd even on valid CONNECT_IND
+    assert_eq!(
+        classify_rx_packet(1, 0, rxph_ci, 34, &ci, false, true, true, true, &local_mac),
+        RxDispatchAction::ScanRx
+    );
+    // Passive scan inactive -> Ignore
+    assert_eq!(
+        classify_rx_packet(1, 0, rxph_ci, 34, &ci, false, true, true, false, &local_mac),
+        RxDispatchAction::Ignore
+    );
+
+    // 2. Advertiser (linklbl = 0) accepts CONNECT_IND matching local BD_ADDR when connectable
+    assert_eq!(
+        classify_rx_packet(0, 0, rxph_ci, 34, &ci, false, true, true, true, &local_mac),
+        RxDispatchAction::ConnectInd
+    );
+
+    // 3. Third-party CONNECT_IND with different AdvA on linklbl = 0 is rejected
+    let mut third_party_ci = ci;
+    third_party_ci[6] ^= 0x01;
+    assert_eq!(
+        classify_rx_packet(
+            0,
+            0,
+            rxph_ci,
+            34,
+            &third_party_ci,
+            false,
+            true,
+            true,
+            false,
+            &local_mac
+        ),
+        RxDispatchAction::Ignore
+    );
+
+    // 4. Ghost connections prevented after gatt_stop (adv_active = false or adv_connectable = false)
+    assert_eq!(
+        classify_rx_packet(0, 0, rxph_ci, 34, &ci, false, false, true, false, &local_mac),
+        RxDispatchAction::Ignore
+    );
+    assert_eq!(
+        classify_rx_packet(0, 0, rxph_ci, 34, &ci, false, true, false, false, &local_mac),
+        RxDispatchAction::Ignore
+    );
+    // Already connected -> linklbl = 0 ignored
+    assert_eq!(
+        classify_rx_packet(0, 0, rxph_ci, 34, &ci, true, true, true, false, &local_mac),
+        RxDispatchAction::Ignore
+    );
+    // CRC/RX error in rxstat -> rejected
+    assert_eq!(
+        classify_rx_packet(0, 0x0008, rxph_ci, 34, &ci, false, true, true, false, &local_mac),
+        RxDispatchAction::Ignore
+    );
+
+    // 5. Data channel (linklbl = 2) only dispatched when connected
+    assert_eq!(
+        classify_rx_packet(2, 0, 0x0002, 0, &[], true, false, false, false, &local_mac),
+        RxDispatchAction::DataRx
+    );
+    assert_eq!(
+        classify_rx_packet(2, 0, 0x0002, 0, &[], false, true, true, true, &local_mac),
+        RxDispatchAction::Ignore
+    );
+}
+
+#[test]
+fn llcp_channel_map_and_conn_update_validation() {
+    let mut ver_sent = false;
+    let mut rsp = [0u8; 27];
+
+    // LL_CHANNEL_MAP_IND with 0 active channels -> rejected
+    assert_eq!(
+        handle_llcp_pdu(&[0x01, 0, 0, 0, 0, 0, 0x10, 0x00], &mut ver_sent, &mut rsp),
+        LlcpAction::None
+    );
+    // LL_CHANNEL_MAP_IND with 1 active channel -> rejected
+    assert_eq!(
+        handle_llcp_pdu(&[0x01, 0x04, 0, 0, 0, 0, 0x10, 0x00], &mut ver_sent, &mut rsp),
+        LlcpAction::None
+    );
+    // LL_CHANNEL_MAP_IND with 2 active channels -> accepted (upper 3 bits masked)
+    assert_eq!(
+        handle_llcp_pdu(&[0x01, 0x03, 0, 0, 0, 0xe0, 0x20, 0x00], &mut ver_sent, &mut rsp),
+        LlcpAction::ScheduleChMapUpdate {
+            chm: [0x03, 0, 0, 0, 0x00],
+            instant: 0x0020,
+        }
+    );
+
+    // LL_CONNECTION_UPDATE_IND bounds: interval 6..=3200, timeout 10..=3200
+    let make_upd = |interval: u16, timeout: u16| -> [u8; 12] {
+        let mut p = [0u8; 12];
+        p[0] = 0x00;
+        p[1] = 2; // win_size
+        p[2..4].copy_from_slice(&0u16.to_le_bytes());
+        p[4..6].copy_from_slice(&interval.to_le_bytes());
+        p[6..8].copy_from_slice(&0u16.to_le_bytes());
+        p[8..10].copy_from_slice(&timeout.to_le_bytes());
+        p[10..12].copy_from_slice(&10u16.to_le_bytes());
+        p
+    };
+
+    assert_eq!(handle_llcp_pdu(&make_upd(0, 100), &mut ver_sent, &mut rsp), LlcpAction::None);
+    assert_eq!(handle_llcp_pdu(&make_upd(5, 100), &mut ver_sent, &mut rsp), LlcpAction::None);
+    assert_eq!(handle_llcp_pdu(&make_upd(3201, 100), &mut ver_sent, &mut rsp), LlcpAction::None);
+    assert_eq!(handle_llcp_pdu(&make_upd(24, 9), &mut ver_sent, &mut rsp), LlcpAction::None);
+    assert_eq!(handle_llcp_pdu(&make_upd(24, 3201), &mut ver_sent, &mut rsp), LlcpAction::None);
+
+    assert_eq!(
+        handle_llcp_pdu(&make_upd(6, 10), &mut ver_sent, &mut rsp),
+        LlcpAction::ScheduleConnUpdate {
+            win_size_hs: 8,
+            win_offset_hs: 0,
+            interval_hs: 24,
+            latency: 0,
+            timeout_hs: 320,
+            instant: 10,
+        }
+    );
+    assert_eq!(
+        handle_llcp_pdu(&make_upd(3200, 3200), &mut ver_sent, &mut rsp),
+        LlcpAction::ScheduleConnUpdate {
+            win_size_hs: 8,
+            win_offset_hs: 0,
+            interval_hs: 12_800,
+            latency: 0,
+            timeout_hs: 102_400,
+            instant: 10,
+        }
+    );
+}
+
+#[test]
+fn conn_half_win_cap_and_supervision_wrap() {
+    // 7.5 ms interval (24 hs = 7500 us): half_win_us < (7500 / 2) - 150 = 3600
+    let capped_short = cap_conn_half_win_us(8000, 24);
+    assert!(capped_short < (7500 / 2) - 150);
+    assert!(capped_short >= 150);
+
+    // 30 ms interval (96 hs = 30000 us): capped at 8000 us
+    assert_eq!(cap_conn_half_win_us(12_000, 96), 8000);
+    assert_eq!(cap_conn_half_win_us(500, 96), 500);
+
+    // Supervision timeout with 28-bit SLOTCLK wrap
+    let mask = 0x0fff_ffffu32;
+    assert!(!supervision_timed_out(1000, 1005, 3200)); // now slightly behind last_rx -> no false timeout
+    assert!(!supervision_timed_out(1000, 900, 3200));
+    assert!(supervision_timed_out(4200, 1000, 3200));
+    // Across 28-bit wrap boundary
+    assert!(!supervision_timed_out(50, mask - 50, 3200));
+    assert!(supervision_timed_out(3200, mask - 50, 3200));
+}
+
+#[test]
+fn adv_delay_stays_within_ble_spec_range() {
+    let mut state = 0u32;
+    let mut min_seen = u32::MAX;
+    let mut max_seen = 0u32;
+    for _ in 0..10_000 {
+        let d = next_adv_delay_us(&mut state);
+        assert!(d <= BLE_ADV_DELAY_MAX_US);
+        min_seen = min_seen.min(d);
+        max_seen = max_seen.max(d);
+    }
+    assert!(min_seen < 500);
+    assert!(max_seen > 9_500);
+}
+
+#[test]
+fn tx_power_clamping_and_cs_txrxcntl_mask() {
+    assert_eq!(clamp_ble_tx_power_idx(9, 20), 9);
+    assert_eq!(clamp_ble_tx_power_idx(15, 20), 14); // +18 dBm <= 20 dBm (+21 dBm exceeds 20)
+    assert_eq!(clamp_ble_tx_power_idx(255, 21), 15);
+    assert_eq!(clamp_ble_tx_power_idx(12, 0), 8); // 0 dBm = idx 8
+    assert_eq!(clamp_ble_tx_power_idx(5, -30), 0);
+
+    let mut cs = ControlStruct::default();
+    cs.set_txrxcntl(0xffff);
+    assert_eq!(cs.read_word(12), 0x000f);
+}
+
+#[test]
+fn gatt_cccd_handle_length_and_group_type_errors() {
+    fn wrap_att(att: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(4 + att.len());
+        v.extend_from_slice(&(att.len() as u16).to_le_bytes());
+        v.extend_from_slice(&0x0004u16.to_le_bytes());
+        v.extend_from_slice(att);
+        v
+    }
+
+    let mut gatt = GattServer::new();
+    let mut rsp = [0u8; 27];
+    let mut ntf = [0u8; 27];
+
+    // 1. CCCD write with len != 2 (1 byte and 3 bytes) -> ATT_ERR_INVALID_ATTR_VAL_LEN (0x0d)
+    let _ = gatt.handle_acl_pdu(
+        2,
+        &wrap_att(&[ATT_WRITE_REQ, HANDLE_TEL_CCCD as u8, 0x00, 0x01]),
+        &mut rsp,
+        &mut ntf,
+    );
+    assert_eq!(rsp[4], ATT_ERROR_RSP);
+    assert_eq!(rsp[8], ATT_ERR_INVALID_ATTR_VAL_LEN);
+    assert!(!gatt.notify_enabled());
+
+    let _ = gatt.handle_acl_pdu(
+        2,
+        &wrap_att(&[ATT_WRITE_REQ, HANDLE_TEL_CCCD as u8, 0x00, 0x01, 0x00, 0x00]),
+        &mut rsp,
+        &mut ntf,
+    );
+    assert_eq!(rsp[4], ATT_ERROR_RSP);
+    assert_eq!(rsp[8], ATT_ERR_INVALID_ATTR_VAL_LEN);
+    assert!(!gatt.notify_enabled());
+
+    // 2. CCCD write with unsupported Indication bit 0x0002 -> ATT_ERR_REQUEST_NOT_SUPPORTED (0x06)
+    let _ = gatt.handle_acl_pdu(
+        2,
+        &wrap_att(&[ATT_WRITE_REQ, HANDLE_TEL_CCCD as u8, 0x00, 0x02, 0x00]),
+        &mut rsp,
+        &mut ntf,
+    );
+    assert_eq!(rsp[4], ATT_ERROR_RSP);
+    assert_eq!(rsp[8], ATT_ERR_REQUEST_NOT_SUPPORTED);
+    assert!(!gatt.notify_enabled());
+
+    // 3. Control write with len > 20 (21 bytes) -> ATT_ERR_INVALID_ATTR_VAL_LEN (0x0d)
+    let mut long_write = vec![ATT_WRITE_REQ, HANDLE_CTL_VAL as u8, 0x00];
+    long_write.extend_from_slice(&[b'x'; 21]);
+    let _ = gatt.handle_acl_pdu(2, &wrap_att(&long_write), &mut rsp, &mut ntf);
+    assert_eq!(rsp[4], ATT_ERROR_RSP);
+    assert_eq!(rsp[8], ATT_ERR_INVALID_ATTR_VAL_LEN);
+    assert_eq!(gatt.control_value(), b"ready");
+
+    // 4. Write to handle 0 or > HANDLE_MAX -> ATT_ERR_INVALID_HANDLE (0x01)
+    let _ = gatt.handle_acl_pdu(
+        2,
+        &wrap_att(&[ATT_WRITE_REQ, 0x00, 0x00, 0x01]),
+        &mut rsp,
+        &mut ntf,
+    );
+    assert_eq!(rsp[4], ATT_ERROR_RSP);
+    assert_eq!(rsp[8], ATT_ERR_INVALID_HANDLE);
+
+    let bad_h = (HANDLE_MAX + 1).to_le_bytes();
+    let _ = gatt.handle_acl_pdu(
+        2,
+        &wrap_att(&[ATT_WRITE_REQ, bad_h[0], bad_h[1], 0x01]),
+        &mut rsp,
+        &mut ntf,
+    );
+    assert_eq!(rsp[4], ATT_ERROR_RSP);
+    assert_eq!(rsp[8], ATT_ERR_INVALID_HANDLE);
+
+    // 5. ATT_READ_BY_GROUP_TYPE_REQ with non-grouping UUID (0x2803) -> ATT_ERR_UNSUPPORTED_GROUP_TYPE (0x10)
+    let _ = gatt.handle_acl_pdu(
+        2,
+        &wrap_att(&[ATT_READ_BY_GROUP_TYPE_REQ, 0x01, 0x00, 0xff, 0xff, 0x03, 0x28]),
+        &mut rsp,
+        &mut ntf,
+    );
+    assert_eq!(rsp[4], ATT_ERROR_RSP);
+    assert_eq!(rsp[8], ATT_ERR_UNSUPPORTED_GROUP_TYPE);
+
+    // Secondary Service (0x2801) is a valid grouping type -> ATT_ERR_ATTRIBUTE_NOT_FOUND (0x0a)
+    let _ = gatt.handle_acl_pdu(
+        2,
+        &wrap_att(&[ATT_READ_BY_GROUP_TYPE_REQ, 0x01, 0x00, 0xff, 0xff, 0x01, 0x28]),
+        &mut rsp,
+        &mut ntf,
+    );
+    assert_eq!(rsp[4], ATT_ERROR_RSP);
+    assert_eq!(rsp[8], ATT_ERR_ATTRIBUTE_NOT_FOUND);
+
+    // 6. openmac_ble_gatt_notify returns -1 when disconnected
+    let rc = unsafe { openmac_ble_gatt_notify(c"hello".as_ptr()) };
+    assert_eq!(rc, -1);
 }

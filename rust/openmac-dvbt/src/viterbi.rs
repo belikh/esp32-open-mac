@@ -8,6 +8,8 @@
 //! 3 KiB MCU stack budget.
 
 use crate::band::CodeRate;
+#[cfg(any(test, feature = "tx-lab"))]
+use crate::{DvbtError, DvbtResult};
 
 /// Number of trellis states (`2^(K-1) = 64`).
 pub const CONV_STATES: usize = 64;
@@ -49,6 +51,9 @@ const fn trellis_output(state: u8, input_bit: u8) -> (u8, u8) {
 ///
 /// Appends `tail_zeros` zero bits if requested (e.g. `6` for block termination, `0` for
 /// continuous streaming) and returns the number of coded bits written to `out`.
+///
+/// Validates `*punc_pos` and checks that `out` has enough capacity BEFORE mutating
+/// `*state`, `*punc_pos`, or `out`.
 #[cfg(any(test, feature = "tx-lab"))]
 pub fn conv_encode_punctured(
     rate: CodeRate,
@@ -57,28 +62,69 @@ pub fn conv_encode_punctured(
     state: &mut u8,
     punc_pos: &mut usize,
     out: &mut [u8],
-) -> usize {
+) -> DvbtResult<usize> {
     let (period, px, py) = puncture_pattern(rate);
+    if *punc_pos >= period {
+        return Err(DvbtError::InvalidArg);
+    }
+
+    let total = input_bits
+        .len()
+        .checked_add(tail_zeros)
+        .ok_or(DvbtError::InvalidArg)?;
+
+    // Pre-compute required output bits without mutating encoder state.
+    let mut per_period = 0usize;
+    let mut k = 0usize;
+    while k < period {
+        if px[k] != 0 {
+            per_period += 1;
+        }
+        if py[k] != 0 {
+            per_period += 1;
+        }
+        k += 1;
+    }
+    let full = total / period;
+    let rem = total % period;
+    let mut needed = full
+        .checked_mul(per_period)
+        .ok_or(DvbtError::InvalidArg)?;
+    let mut p_scan = *punc_pos;
+    let mut r = 0usize;
+    while r < rem {
+        if px[p_scan] != 0 {
+            needed += 1;
+        }
+        if py[p_scan] != 0 {
+            needed += 1;
+        }
+        p_scan = if p_scan + 1 == period { 0 } else { p_scan + 1 };
+        r += 1;
+    }
+    if out.len() < needed {
+        return Err(DvbtError::InvalidArg);
+    }
+
     let mut written = 0usize;
-    let total = input_bits.len() + tail_zeros;
     let mut idx = 0usize;
     while idx < total {
         let u = if idx < input_bits.len() { input_bits[idx] & 1 } else { 0 };
         let (x, y) = trellis_output(*state, u);
         *state = ((*state >> 1) | (u << 5)) & 0x3F;
         let p = *punc_pos;
-        if px[p] != 0 && written < out.len() {
+        if px[p] != 0 {
             out[written] = x;
             written += 1;
         }
-        if py[p] != 0 && written < out.len() {
+        if py[p] != 0 {
             out[written] = y;
             written += 1;
         }
         *punc_pos = if p + 1 == period { 0 } else { p + 1 };
         idx += 1;
     }
-    written
+    Ok(written)
 }
 
 /// Streaming soft-decision punctured Viterbi decoder (`K=7`, `64` states, ~1.6 KiB footprint).

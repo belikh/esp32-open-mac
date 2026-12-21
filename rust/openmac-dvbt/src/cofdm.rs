@@ -455,10 +455,15 @@ impl PilotEstimator {
 }
 
 /// Map `v` bits (`0`/`1`) into one normalised ETSI EN 300 744 §4.3.5 Gray constellation point.
+///
+/// Returns `Err(DvbtError::InvalidArg)` if `bits.len() < constellation.bits_per_symbol()`.
 #[cfg(any(test, feature = "tx-lab"))]
-pub fn qam_map(constellation: Constellation, bits: &[u8]) -> IqF32 {
+pub fn qam_map(constellation: Constellation, bits: &[u8]) -> DvbtResult<IqF32> {
+    if bits.len() < constellation.bits_per_symbol() {
+        return Err(DvbtError::InvalidArg);
+    }
     let c = constellation.norm_factor();
-    match constellation {
+    Ok(match constellation {
         Constellation::Qpsk => {
             let re = if (bits[0] & 1) == 0 { 1.0 } else { -1.0 };
             let im = if (bits[1] & 1) == 0 { 1.0 } else { -1.0 };
@@ -474,7 +479,7 @@ pub fn qam_map(constellation: Constellation, bits: &[u8]) -> IqF32 {
             let im = map_pam8(bits[1] & 1, bits[3] & 1, bits[5] & 1);
             IqF32::new(re * c, im * c)
         }
-    }
+    })
 }
 
 #[cfg(any(test, feature = "tx-lab"))]
@@ -507,7 +512,16 @@ const fn map_pam8(b0: u8, b1: u8, b2: u8) -> f32 {
 ///
 /// Outputs `v` LLRs ordered `(y_0, ..., y_{v-1})` with positive = bit `0`, negative = bit `1`,
 /// naturally weighted by `|H|^2` so deep spectral nulls yield near-zero erasure LLRs.
-pub fn demap_carrier_llrs(constellation: Constellation, y: IqF32, h: IqF32, out: &mut [f32]) {
+/// Returns `Err(DvbtError::InvalidArg)` if `out.len() < constellation.bits_per_symbol()`.
+pub fn demap_carrier_llrs(
+    constellation: Constellation,
+    y: IqF32,
+    h: IqF32,
+    out: &mut [f32],
+) -> DvbtResult<()> {
+    if out.len() < constellation.bits_per_symbol() {
+        return Err(DvbtError::InvalidArg);
+    }
     let c = constellation.norm_factor();
     let c2 = c * c;
     let h_sq = h.norm_sq();
@@ -540,6 +554,7 @@ pub fn demap_carrier_llrs(constellation: Constellation, y: IqF32, h: IqF32, out:
             out[5] = i2;
         }
     }
+    Ok(())
 }
 
 #[inline]
@@ -658,6 +673,13 @@ impl DvbtDemod {
 
         fft_scratch.copy_from_slice(useful_samples);
         fft_radix2(fft_scratch, false)?;
+        // Unitary `1 / sqrt(N_fft)` scaling matches `DvbtMod::modulate_symbol` so channel
+        // estimates `H[k]` stay unit-scale across 2K and 8K modes.
+        let inv_sqrt_n = 1.0 / sqrt_f32(n_fft as f32);
+        for bin in fft_scratch.iter_mut() {
+            bin.i *= inv_sqrt_n;
+            bin.q *= inv_sqrt_n;
+        }
         PilotEstimator::estimate_symbol(mode, sym_idx, fft_scratch, chan_est)?;
 
         let k_max = mode.k_max();
@@ -676,7 +698,7 @@ impl DvbtDemod {
                     fft_scratch[bin],
                     chan_est[k],
                     &mut raw_llrs[off..off + v],
-                );
+                )?;
                 data_i += 1;
             }
             k += 1;
@@ -770,9 +792,78 @@ impl DvbtMod {
         }
 
         fft_radix2(fft_scratch, true)?;
+        // Convert `1 / N_fft` IFFT scaling into unitary `1 / sqrt(N_fft)` scaling so TX
+        // time-domain symbols have ~unit RMS independent of 2K/8K FFT size.
+        let sqrt_n = sqrt_f32(n_fft as f32);
+        for s in fft_scratch.iter_mut() {
+            s.i *= sqrt_n;
+            s.q *= sqrt_n;
+        }
         // Prepend cyclic prefix.
         out_time[..cp].copy_from_slice(&fft_scratch[n_fft - cp..n_fft]);
         out_time[cp..cp + n_fft].copy_from_slice(fft_scratch);
         Ok(())
+    }
+}
+
+/// Convert floating-point COFDM samples into 10-bit signed DAC pairs (`-511..=511`) with
+/// RMS normalisation and radial crest-factor peak limiting (preserving carrier phase).
+///
+/// Scales the input block so its RMS approaches `target_rms` (clamped to `0.0..=511.0`,
+/// typically ~`120.0`–`180.0` for 10–12 dB OFDM PAPR headroom) and radially soft-limits
+/// occasional peaks whose magnitude exceeds `511.0`. Returns the number of samples written.
+pub fn scale_to_iq16_dac10(samples: &[IqF32], out_iq: &mut [[i16; 2]], target_rms: f32) -> usize {
+    const DAC_MAX: f32 = 511.0;
+    let n = samples.len().min(out_iq.len());
+    if n == 0 || !target_rms.is_finite() || target_rms <= 0.0 {
+        return 0;
+    }
+    let clamped_target = if target_rms > DAC_MAX { DAC_MAX } else { target_rms };
+
+    let mut sum_sq = 0.0f32;
+    let mut i = 0usize;
+    while i < n {
+        sum_sq += samples[i].norm_sq();
+        i += 1;
+    }
+    let rms = sqrt_f32(sum_sq / (n as f32));
+    if rms <= 1e-12 || !rms.is_finite() {
+        let mut k = 0usize;
+        while k < n {
+            out_iq[k] = [0, 0];
+            k += 1;
+        }
+        return n;
+    }
+
+    let gain = clamped_target / rms;
+    let mut k = 0usize;
+    while k < n {
+        let mut re = samples[k].i * gain;
+        let mut im = samples[k].q * gain;
+        let mag_sq = re * re + im * im;
+        if mag_sq > DAC_MAX * DAC_MAX {
+            let scale = DAC_MAX / sqrt_f32(mag_sq);
+            re *= scale;
+            im *= scale;
+        }
+        let qi = round_clamp_dac10(re);
+        let qq = round_clamp_dac10(im);
+        out_iq[k] = [qi, qq];
+        k += 1;
+    }
+    n
+}
+
+#[inline]
+fn round_clamp_dac10(v: f32) -> i16 {
+    if v >= 511.0 {
+        511
+    } else if v <= -511.0 {
+        -511
+    } else if v >= 0.0 {
+        (v + 0.5) as i16
+    } else {
+        (v - 0.5) as i16
     }
 }

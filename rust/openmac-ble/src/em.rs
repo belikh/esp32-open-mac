@@ -30,13 +30,19 @@ pub const EM_ET_SLOT_SIZE: usize = 0x148;
 pub const EM_CS_SLOT_SIZE: usize = EM_CS_COUNT * size_of::<ControlStruct>(); // 0x438
 pub const EM_WL_RAL_SLOT_SIZE: usize = 0x268;
 pub const EM_RXDESC_SLOT_SIZE: usize = EM_RXDESC_COUNT * size_of::<RxDesc>(); // 200
-pub const EM_TXDESC_SLOT_SIZE: usize = 0x4ec;
+pub const EM_TXDESC_SLOT_SIZE: usize = EM_TXDESC_COUNT * size_of::<TxDesc>(); // 112
 pub const EM_ADV_BUF_SIZE: usize = 0x100;
 pub const EM_RXBUF_SIZE: usize = 0x110;
 
 pub const ET_MODE_BLE: u16 = 2;
 pub const ET_STATUS_READY: u16 = 0;
 pub const ET_STATUS_TERM_NORMAL: u16 = 3;
+
+/// Maximum 4-bit hardware Wi-Fi/BLE coexistence PTI value (`0..=15`).
+pub const BLE_PTI_MAX: u8 = 15;
+pub const BLE_PTI_SCAN: u8 = 7;
+pub const BLE_PTI_ADV: u8 = 10;
+pub const BLE_PTI_CONN: u8 = 14;
 
 pub const CS_FORMAT_MASTER_CONN: u16 = 0x02;
 pub const CS_FORMAT_SLAVE_CONN: u16 = 0x03;
@@ -75,98 +81,119 @@ impl Default for ControlStruct {
 }
 
 impl ControlStruct {
+    /// Volatile write to a 16-bit Control Structure word in DMA Exchange Memory.
+    #[inline(always)]
+    pub fn write_word(&mut self, idx: usize, val: u16) {
+        debug_assert!(idx < 45);
+        unsafe {
+            ptr::write_volatile(self.words.as_mut_ptr().add(idx), val);
+        }
+    }
+
+    /// Volatile read from a 16-bit Control Structure word in DMA Exchange Memory.
+    #[inline(always)]
+    pub fn read_word(&self, idx: usize) -> u16 {
+        debug_assert!(idx < 45);
+        unsafe { ptr::read_volatile(self.words.as_ptr().add(idx)) }
+    }
+
     #[inline(always)]
     pub fn clear(&mut self) {
-        self.words = [0; 45];
+        for i in 0..45 {
+            self.write_word(i, 0);
+        }
     }
     #[inline(always)]
     pub fn set_cntl(&mut self, val: u16) {
-        self.words[0] = val;
+        self.write_word(0, val);
     }
     #[inline(always)]
     pub fn set_linklbl(&mut self, cs_idx: u8) {
-        self.words[1] = (self.words[1] & !0x1f) | ((cs_idx as u16) & 0x1f);
+        let cur = self.read_word(1);
+        self.write_word(1, (cur & !0x1f) | ((cs_idx as u16) & 0x1f));
     }
     #[inline(always)]
     pub fn set_adv_linkcntl(&mut self, cs_idx: u8, tx_add_random: bool) {
         let tx_add = if tx_add_random { 1u16 << 7 } else { 0 };
-        self.words[1] = (1u16 << 11) | tx_add | ((cs_idx as u16) & 0x1f);
+        self.write_word(1, (1u16 << 11) | tx_add | ((cs_idx as u16) & 0x1f));
     }
     #[inline(always)]
     pub fn set_conn_linkcntl(&mut self, cs_idx: u8) {
-        self.words[1] = (1u16 << 11) | ((cs_idx as u16) & 0x1f);
+        self.write_word(1, (1u16 << 11) | ((cs_idx as u16) & 0x1f));
     }
     #[inline(always)]
     pub fn set_thrcntl_ratecntl(&mut self, val: u16) {
-        self.words[2] = val;
+        self.write_word(2, val);
     }
     /// Set local BD_ADDR from standard MSB-first eFuse MAC (`[m0, m1, m2, m3, m4, m5]`),
     /// stored LSB-first for BLE over-the-air `AdvA`.
     #[inline(always)]
     pub fn set_bdaddr(&mut self, mac: &[u8; 6]) {
-        self.words[3] = u16::from_le_bytes([mac[5], mac[4]]);
-        self.words[4] = u16::from_le_bytes([mac[3], mac[2]]);
-        self.words[5] = u16::from_le_bytes([mac[1], mac[0]]);
+        self.write_word(3, u16::from_le_bytes([mac[5], mac[4]]));
+        self.write_word(4, u16::from_le_bytes([mac[3], mac[2]]));
+        self.write_word(5, u16::from_le_bytes([mac[1], mac[0]]));
     }
     #[inline(always)]
     pub fn set_syncword(&mut self, aa: u32) {
-        self.words[6] = (aa & 0xffff) as u16;
-        self.words[7] = (aa >> 16) as u16;
+        self.write_word(6, (aa & 0xffff) as u16);
+        self.write_word(7, (aa >> 16) as u16);
     }
     #[inline(always)]
     pub fn set_crcinit(&mut self, crcinit: u32) {
-        self.words[8] = (crcinit & 0xffff) as u16;
-        self.words[9] = ((crcinit >> 16) & 0x00ff) as u16;
+        self.write_word(8, (crcinit & 0xffff) as u16);
+        self.write_word(9, ((crcinit >> 16) & 0x00ff) as u16);
     }
     #[inline(always)]
     pub fn set_filtpol_ralcntl(&mut self, val: u16) {
-        self.words[10] = val;
+        self.write_word(10, val);
     }
     #[inline(always)]
     pub fn set_hopcntl(&mut self, val: u16) {
-        self.words[11] = val;
+        self.write_word(11, val);
     }
+    /// Program `TXRXCNTL` masked to the 4-bit hardware TX power index (`0..=15`).
     #[inline(always)]
     pub fn set_txrxcntl(&mut self, val: u16) {
-        self.words[12] = val;
+        self.write_word(12, val & 0x000f);
     }
     #[inline(always)]
     pub fn set_rxwincntl(&mut self, val: u16) {
-        self.words[13] = val;
+        self.write_word(13, val);
     }
     #[inline(always)]
     pub fn set_txdescptr(&mut self, em_offset: u16) {
-        self.words[14] = em_offset;
+        self.write_word(14, em_offset);
     }
     #[inline(always)]
     pub fn set_adv_legacy(&mut self, legacy: bool) {
-        self.words[16] = if legacy { 0x0008 } else { 0 };
+        self.write_word(16, if legacy { 0x0008 } else { 0 });
     }
     #[inline(always)]
     pub fn set_maxrxtime(&mut self, half_slots: u16) {
-        self.words[16] = half_slots;
+        self.write_word(16, half_slots);
     }
     #[inline(always)]
     pub fn set_advchmap(&mut self, chmap: u8) {
-        self.words[19] = (self.words[19] & !0x00e0) | (((chmap as u16) & 0x07) << 5);
+        let cur = self.read_word(19);
+        self.write_word(19, (cur & !0x00e0) | (((chmap as u16) & 0x07) << 5));
     }
     #[inline(always)]
     pub fn set_chmap(&mut self, chm: &[u8; 5]) {
-        self.words[17] = u16::from_le_bytes([chm[0], chm[1]]);
-        self.words[18] = u16::from_le_bytes([chm[2], chm[3]]);
-        self.words[19] = (chm[4] & 0x1f) as u16;
+        self.write_word(17, u16::from_le_bytes([chm[0], chm[1]]));
+        self.write_word(18, u16::from_le_bytes([chm[2], chm[3]]));
+        self.write_word(19, (chm[4] & 0x1f) as u16);
     }
     #[inline(always)]
     pub fn set_maxrxbyte(&mut self, bytes: u16) {
-        self.words[20] = bytes;
+        self.write_word(20, bytes);
     }
     #[inline(always)]
     pub fn set_conn_maxrxtime(&mut self, val: u16) {
-        self.words[21] = val;
+        self.write_word(21, val);
     }
     #[inline(always)]
     pub fn set_evtcnt(&mut self, cnt: u16) {
-        self.words[40] = cnt;
+        self.write_word(40, cnt);
     }
 }
 
@@ -205,26 +232,45 @@ const _: () = assert!(size_of::<TxDesc>() == 14);
 const _: () = assert!(size_of::<RxDesc>() == 20);
 const _: () = assert!(EM_CS_SLOT_SIZE == 0x438);
 const _: () = assert!(EM_RXDESC_SLOT_SIZE == 200);
+const _: () = assert!(EM_TXDESC_SLOT_SIZE == 112);
+const _: () = assert!(EM_TXDESC_SLOT_SIZE % 4 == 0);
+const _: () = assert!((EM_CONN_TXBUF0_OFFSET as usize) >= (EM_SCAN_RSP_OFFSET as usize) + 31);
+const _: () =
+    assert!((EM_CONN_TXBUF1_OFFSET as usize) >= (EM_CONN_TXBUF0_OFFSET as usize) + 0x40);
+const _: () = assert!(
+    (EM_CONN_TXBUF1_OFFSET as usize) + 0x40 <= (EM_SCAN_RSP_OFFSET as usize) + EM_ADV_BUF_SIZE
+);
 
 /// Compute the 16-bit word-addressed `CSPTR` value for `CS[cs_idx]`.
 #[inline(always)]
 pub const fn cs_em_ptr_words(cs_idx: usize) -> u16 {
+    assert!(cs_idx < EM_CS_COUNT, "openmac-ble: CS index out of range");
     (EM_CS_OFFSET >> 1) + (cs_idx as u16) * 45
 }
 
 /// Compute the byte EM offset for `TXDESC[idx]`.
 #[inline(always)]
 pub const fn txdesc_em_offset(idx: usize) -> u16 {
+    assert!(
+        idx < EM_TXDESC_COUNT,
+        "openmac-ble: TXDESC index out of range"
+    );
     EM_TXDESC_OFFSET + (idx as u16) * 14
 }
 
 /// Compute the byte EM offset for `RXDESC[idx]`.
 #[inline(always)]
 pub const fn rxdesc_em_offset(idx: usize) -> u16 {
+    assert!(
+        idx < EM_RXDESC_COUNT,
+        "openmac-ble: RXDESC index out of range"
+    );
     EM_RXDESC_OFFSET + (idx as u16) * 20
 }
 
 /// Pack an `EtEntry` for scheduling a BLE activity.
+///
+/// Clamps `pti` to the 4-bit hardware range `0..=15` so bits `[11:8]` can never overflow into bit 12.
 pub const fn pack_et_entry(
     cs_idx: usize,
     target_hs: u32,
@@ -237,6 +283,7 @@ pub const fn pack_et_entry(
     } else {
         target_hus
     };
+    let clamped_pti = if pti > BLE_PTI_MAX { BLE_PTI_MAX } else { pti };
     EtEntry {
         extab0: (0x0fu16 << 11) | (ET_STATUS_READY << 3) | (ET_MODE_BLE & 0x07),
         rawstp0: (target_hs & 0xffff) as u16,
@@ -245,17 +292,19 @@ pub const fn pack_et_entry(
         csptr: cs_em_ptr_words(cs_idx),
         priobw: 0x8000 | (dur_hs & 0x7fff),
         priolvl: 0x0f0f,
-        pti_prio: ((pti as u16) & 0x1f) << 8,
+        pti_prio: (clamped_pti as u16) << 8,
     }
 }
 
 /// Pack a legacy advertising `TXDESC` header (`txphadv`).
 ///
 /// `pdu_type`: `0x00` = `ADV_IND`, `0x02` = `ADV_NONCONN_IND`, `0x04` = `SCAN_RSP`, `0x06` = `ADV_SCAN_IND`.
-/// `ad_len`: advertising payload bytes excluding the 6-byte AdvA (prepended by hardware from `CS.bdaddr`).
+/// `ad_len`: advertising payload bytes excluding the 6-byte AdvA (prepended by hardware from `CS.bdaddr`);
+/// clamped to the legacy 31-byte maximum to prevent header length overflow.
 #[inline(always)]
 pub const fn pack_adv_txph(pdu_type: u8, tx_add_random: bool, ad_len: u8) -> u16 {
-    let len_field = ((ad_len as u16) + 6) << 8;
+    let clamped_len = if ad_len > 31 { 31 } else { ad_len };
+    let len_field = ((clamped_len as u16) + 6) << 8;
     let tx_add = if tx_add_random { 1u16 << 6 } else { 0 };
     len_field | tx_add | ((pdu_type as u16) & 0x0f)
 }
@@ -300,30 +349,82 @@ impl EmPools {
 
     #[inline(always)]
     pub unsafe fn et_mut(&self, idx: usize) -> *mut EtEntry {
+        assert!(idx < EM_ET_COUNT, "openmac-ble: ET index out of range");
         (self.et_ft as *mut EtEntry).add(idx)
     }
 
     #[inline(always)]
     pub unsafe fn cs_mut(&self, idx: usize) -> *mut ControlStruct {
+        assert!(idx < EM_CS_COUNT, "openmac-ble: CS index out of range");
         self.cs.add(idx)
     }
 
     #[inline(always)]
     pub unsafe fn txdesc_mut(&self, idx: usize) -> *mut TxDesc {
+        assert!(
+            idx < EM_TXDESC_COUNT,
+            "openmac-ble: TXDESC index out of range"
+        );
         self.txdesc.add(idx)
     }
 
     #[inline(always)]
     pub unsafe fn rxdesc_mut(&self, idx: usize) -> *mut RxDesc {
+        assert!(
+            idx < EM_RXDESC_COUNT,
+            "openmac-ble: RXDESC index out of range"
+        );
         self.rxdesc.add(idx)
+    }
+
+    #[cfg(any(target_arch = "xtensa", target_os = "none"))]
+    pub unsafe fn free_all(&mut self) {
+        use core::ffi::c_void;
+        use openmac_idf_sys::raw::heap_caps_free;
+
+        if !self.et_ft.is_null() {
+            heap_caps_free(self.et_ft as *mut c_void);
+            self.et_ft = ptr::null_mut();
+        }
+        if !self.cs.is_null() {
+            heap_caps_free(self.cs as *mut c_void);
+            self.cs = ptr::null_mut();
+        }
+        if !self.wl_ral.is_null() {
+            heap_caps_free(self.wl_ral as *mut c_void);
+            self.wl_ral = ptr::null_mut();
+        }
+        if !self.rxdesc.is_null() {
+            heap_caps_free(self.rxdesc as *mut c_void);
+            self.rxdesc = ptr::null_mut();
+        }
+        if !self.txdesc.is_null() {
+            heap_caps_free(self.txdesc as *mut c_void);
+            self.txdesc = ptr::null_mut();
+        }
+        if !self.adv_buf.is_null() {
+            heap_caps_free(self.adv_buf as *mut c_void);
+            self.adv_buf = ptr::null_mut();
+        }
+        if !self.scan_rsp_buf.is_null() {
+            heap_caps_free(self.scan_rsp_buf as *mut c_void);
+            self.scan_rsp_buf = ptr::null_mut();
+        }
+        for slot in &mut self.rx_bufs {
+            if !slot.is_null() {
+                heap_caps_free(*slot as *mut c_void);
+                *slot = ptr::null_mut();
+            }
+        }
     }
 }
 
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]
-unsafe fn alloc_dma_zeroed(size: usize) -> *mut u8 {
+unsafe fn alloc_dma_zeroed(size: usize) -> Option<*mut u8> {
+    use core::ffi::c_void;
     use openmac_idf_sys::raw::{
-        heap_caps_calloc, heap_caps_get_free_size, heap_caps_get_largest_free_block,
-        MALLOC_CAP_DMA, MALLOC_CAP_INTERNAL,
+        heap_caps_calloc, heap_caps_free, heap_caps_get_free_size,
+        heap_caps_get_largest_free_block, MALLOC_CAP_DMA, MALLOC_CAP_INTERNAL,
     };
     extern "C" {
         fn printf(fmt: *const core::ffi::c_char, ...) -> core::ffi::c_int;
@@ -339,53 +440,28 @@ unsafe fn alloc_dma_zeroed(size: usize) -> *mut u8 {
             free_dma as u32,
             largest_dma as u32,
         );
+        return None;
     }
-    assert!(!p.is_null(), "openmac-ble: DMA alloc failed");
     let addr = p as u32;
     if (addr & 0xfff0_0003) != 0x3fc0_0000 {
-        printf(c"ble em bad addr: 0x%08lx size=%lu\n".as_ptr(), addr, size as u32);
+        printf(
+            c"ble em bad addr: 0x%08lx size=%lu\n".as_ptr(),
+            addr,
+            size as u32,
+        );
+        heap_caps_free(p as *mut c_void);
+        return None;
     }
-    assert!(
-        (addr & 0xfff0_0003) == 0x3fc0_0000,
-        "openmac-ble: EM buffer not 4-byte aligned in internal DRAM"
-    );
-    p
+    Some(p)
 }
 
-/// Allocate DMA Exchange Memory regions, program the ESP32-S3 EMI MMU slots,
-/// populate the 40-byte RF frequency table (`0x0100`), initialise `ET[0..16]`,
-/// `CS[0..12]`, and the `RXDESC[0..10]` ring.
+/// Populate the RF frequency table (`0x0100`), `ET[0..16]`, `CS[0..12]`, and the
+/// `RXDESC[0..10]` circular ring inside already-allocated Exchange Memory pools.
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]
-pub unsafe fn em_init_hardware(pools: &mut EmPools) {
+pub unsafe fn em_reset_rings(pools: &mut EmPools) {
     if !pools.is_allocated() {
-        pools.et_ft = alloc_dma_zeroed(EM_ET_SLOT_SIZE);
-        pools.cs = alloc_dma_zeroed(EM_CS_SLOT_SIZE) as *mut ControlStruct;
-        pools.wl_ral = alloc_dma_zeroed(EM_WL_RAL_SLOT_SIZE);
-        pools.rxdesc = alloc_dma_zeroed(EM_RXDESC_SLOT_SIZE) as *mut RxDesc;
-        pools.txdesc = alloc_dma_zeroed(EM_TXDESC_SLOT_SIZE) as *mut TxDesc;
-        pools.adv_buf = alloc_dma_zeroed(EM_ADV_BUF_SIZE);
-        pools.scan_rsp_buf = alloc_dma_zeroed(EM_ADV_BUF_SIZE);
-        for i in 0..EM_RXDESC_COUNT {
-            pools.rx_bufs[i] = alloc_dma_zeroed(EM_RXBUF_SIZE);
-        }
+        return;
     }
-
-    em_clear_all_slots();
-    em_map_slot(0, EM_ET_OFFSET, pools.et_ft as u32);
-    em_map_slot(1, EM_CS_OFFSET, pools.cs as u32);
-    em_map_slot(2, EM_WL_OFFSET, pools.wl_ral as u32);
-    em_map_slot(3, EM_RXDESC_OFFSET, pools.rxdesc as u32);
-    em_map_slot(4, EM_TXDESC_OFFSET, pools.txdesc as u32);
-    em_map_slot(5, EM_ADV_DATA_OFFSET, pools.adv_buf as u32);
-    em_map_slot(6, EM_SCAN_RSP_OFFSET, pools.scan_rsp_buf as u32);
-    for i in 0..EM_RXDESC_COUNT {
-        em_map_slot(
-            7 + i,
-            EM_RXBUF_BASE_OFFSET + (i as u16) * 0x400,
-            pools.rx_bufs[i] as u32,
-        );
-    }
-    em_write_sentinel(17, 0xa000);
 
     // Populate RF Frequency Table at EM offset 0x0100: [0, 2, 4, ..., 78] (2402 + table[ch] MHz)
     let ft_ptr = pools.et_ft.add(EM_FT_OFFSET as usize);
@@ -425,4 +501,53 @@ pub unsafe fn em_init_hardware(pools: &mut EmPools) {
             },
         );
     }
+}
+
+/// Allocate DMA Exchange Memory regions, program the ESP32-S3 EMI MMU slots,
+/// populate the 40-byte RF frequency table (`0x0100`), and initialise `ET[0..16]`,
+/// `CS[0..12]`, and the `RXDESC[0..10]` ring.
+#[cfg(any(target_arch = "xtensa", target_os = "none"))]
+pub unsafe fn em_init_hardware(pools: &mut EmPools) -> Result<(), i32> {
+    if !openmac_idf_sys::IS_ESP32S3 {
+        return Err(-1);
+    }
+    if !pools.is_allocated() {
+        let alloc_ok = (|| -> Option<()> {
+            pools.et_ft = alloc_dma_zeroed(EM_ET_SLOT_SIZE)?;
+            pools.cs = alloc_dma_zeroed(EM_CS_SLOT_SIZE)? as *mut ControlStruct;
+            pools.wl_ral = alloc_dma_zeroed(EM_WL_RAL_SLOT_SIZE)?;
+            pools.rxdesc = alloc_dma_zeroed(EM_RXDESC_SLOT_SIZE)? as *mut RxDesc;
+            pools.txdesc = alloc_dma_zeroed(EM_TXDESC_SLOT_SIZE)? as *mut TxDesc;
+            pools.adv_buf = alloc_dma_zeroed(EM_ADV_BUF_SIZE)?;
+            pools.scan_rsp_buf = alloc_dma_zeroed(EM_ADV_BUF_SIZE)?;
+            for i in 0..EM_RXDESC_COUNT {
+                pools.rx_bufs[i] = alloc_dma_zeroed(EM_RXBUF_SIZE)?;
+            }
+            Some(())
+        })();
+        if alloc_ok.is_none() {
+            pools.free_all();
+            return Err(-5);
+        }
+    }
+
+    em_clear_all_slots();
+    em_map_slot(0, EM_ET_OFFSET, pools.et_ft as u32);
+    em_map_slot(1, EM_CS_OFFSET, pools.cs as u32);
+    em_map_slot(2, EM_WL_OFFSET, pools.wl_ral as u32);
+    em_map_slot(3, EM_RXDESC_OFFSET, pools.rxdesc as u32);
+    em_map_slot(4, EM_TXDESC_OFFSET, pools.txdesc as u32);
+    em_map_slot(5, EM_ADV_DATA_OFFSET, pools.adv_buf as u32);
+    em_map_slot(6, EM_SCAN_RSP_OFFSET, pools.scan_rsp_buf as u32);
+    for i in 0..EM_RXDESC_COUNT {
+        em_map_slot(
+            7 + i,
+            EM_RXBUF_BASE_OFFSET + (i as u16) * 0x400,
+            pools.rx_bufs[i] as u32,
+        );
+    }
+    em_write_sentinel(17, 0xa000);
+
+    em_reset_rings(pools);
+    Ok(())
 }

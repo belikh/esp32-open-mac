@@ -6,13 +6,14 @@
 use crate::stack::l2::{
     mac_demux_pdu, mac_mux_pdu, rlc_tm_decode, rlc_tm_encode, DrbSnLen, MacDirection, MacRar,
     MacSduSlice, PdcpDrbEntity, PdcpSrbEntity, RlcAmEntity, LCID_CCCH, LCID_DL_TA_CMD,
-    LCID_DRB_MIN, LCID_SRB1, MAX_MAC_SDUS,
+    LCID_DRB_MIN, LCID_SRB1, MAX_MAC_SDUS, RLC_AM_MAX_SEG_DATA, RLC_AM_SLOTS,
 };
 use crate::stack::nas::{
     unwrap_nas_security, wrap_nas_security, ActivateDefaultEpsBearerContextAccept, AttachComplete,
-    AttachRequest, AuthenticationFailure, AuthenticationResponse, DetachRequest, Guti, NasMessage,
-    PdnConnectivityRequest, EMM_CAUSE_SYNCH_FAILURE, MAX_APN_LEN, SHT_INTEGRITY_AND_CIPHERED,
-    SHT_INTEGRITY_CIPHERED_NEW_EPS_CTX, SHT_INTEGRITY_NEW_EPS_CTX,
+    AttachRequest, AuthenticationFailure, AuthenticationResponse, DetachRequest, EmmInformation,
+    Guti, IdentityResponse, NasMessage, PdnConnectivityRequest, EMM_CAUSE_SYNCH_FAILURE,
+    MAX_APN_LEN, SHT_INTEGRITY_AND_CIPHERED, SHT_INTEGRITY_CIPHERED_NEW_EPS_CTX,
+    SHT_INTEGRITY_NEW_EPS_CTX,
 };
 use crate::stack::traits::{
     zeroize_bytes, AuthOutcome, BearerInfo, CipherAlgo, Direction, IntegrityAlgo, IpSink, MibInfo,
@@ -110,6 +111,7 @@ pub struct LteUe {
     srb1_rlc: RlcAmEntity,
     drb1_rlc: RlcAmEntity,
     auth_sync_failures: u32,
+    emm_info: Option<EmmInformation>,
 }
 
 impl Drop for LteUe {
@@ -157,6 +159,7 @@ impl LteUe {
             srb1_rlc: RlcAmEntity::new(),
             drb1_rlc: RlcAmEntity::new(),
             auth_sync_failures: 0,
+            emm_info: None,
         }
     }
 
@@ -206,6 +209,7 @@ impl LteUe {
         );
         RlcAmEntity::init_in_place(core::ptr::addr_of_mut!((*dst).srb1_rlc));
         RlcAmEntity::init_in_place(core::ptr::addr_of_mut!((*dst).drb1_rlc));
+        core::ptr::write(core::ptr::addr_of_mut!((*dst).emm_info), None);
     }
 
     pub fn zeroize_keys(&mut self) {
@@ -266,6 +270,11 @@ impl LteUe {
         self.mib.as_ref()
     }
 
+    #[inline]
+    pub const fn emm_info(&self) -> Option<&EmmInformation> {
+        self.emm_info.as_ref()
+    }
+
     /// Resets the UE back to `Idle`, clearing all bearers and derived keys.
     pub fn reset_to_idle(&mut self) {
         self.zeroize_keys();
@@ -276,6 +285,7 @@ impl LteUe {
         self.rrc_config = RrcConfig::default();
         self.drb_lcid = LCID_DRB_MIN;
         self.guti = None;
+        self.emm_info = None;
         self.srb1_pdcp.reset();
         self.drb1_pdcp.configure(1, DrbSnLen::Bits12);
         self.drb1_pdcp = PdcpDrbEntity::new(1, DrbSnLen::Bits12);
@@ -504,6 +514,9 @@ impl LteUe {
                     &mut self.k_rrc_int,
                     &mut self.k_up_enc,
                 )?;
+                self.srb1_pdcp
+                    .set_algorithms(smc.cipher_algo, smc.integrity_algo);
+                self.drb1_pdcp.set_cipher_algo(smc.cipher_algo);
                 self.srb1_pdcp.enable_integrity();
                 let verified_len = match self.srb1_pdcp.rx_unprotect(
                     pdcp_pdu,
@@ -571,6 +584,7 @@ impl LteUe {
                         DrbSnLen::Bits7
                     };
                     self.drb1_pdcp.configure(drb.drb_id, sn_len);
+                    self.drb1_pdcp.set_cipher_algo(self.rrc_config.cipher_algo);
                     self.drb1_pdcp.enable_cipher();
                     self.drb1_rlc.reset();
                 }
@@ -759,7 +773,7 @@ impl LteUe {
                 {
                     return Err(LteError::InvalidState);
                 }
-                self.guti = Some(accept.guti);
+                self.guti = accept.guti;
                 let bearer = accept.esm_activate_bearer.bearer;
                 let complete = NasMessage::AttachComplete(AttachComplete {
                     esm_accept: ActivateDefaultEpsBearerContextAccept {
@@ -785,6 +799,42 @@ impl LteUe {
                 self.ul_nas_count = self.ul_nas_count.wrapping_add(1);
                 self.queue_ul_nas(&prot[..prot_len], pdcp_sec)?;
                 self.state = UeState::Attached(bearer);
+            }
+            NasMessage::IdentityRequest(req) => {
+                if req.id_type != 1 {
+                    return Err(LteError::Unsupported);
+                }
+                let resp = NasMessage::IdentityResponse(IdentityResponse::from_digits(
+                    1,
+                    usim.imsi(),
+                )?);
+                let mut plain = [0u8; 16];
+                let plen = resp.encode(&mut plain)?;
+                if self.nas_sec_active {
+                    let mut prot = [0u8; 24];
+                    let prot_len = wrap_nas_security(
+                        SHT_INTEGRITY_AND_CIPHERED,
+                        self.nas_cipher_algo,
+                        self.nas_integrity_algo,
+                        self.ul_nas_count,
+                        Direction::Uplink,
+                        &self.k_nas_enc,
+                        &self.k_nas_int,
+                        &plain[..plen],
+                        nas_sec,
+                        &mut prot,
+                    )?;
+                    self.ul_nas_count = self.ul_nas_count.wrapping_add(1);
+                    self.queue_ul_nas(&prot[..prot_len], pdcp_sec)?;
+                } else {
+                    self.queue_ul_nas(&plain[..plen], pdcp_sec)?;
+                }
+            }
+            NasMessage::EmmInformation(info) => {
+                self.emm_info = Some(info);
+            }
+            NasMessage::AttachReject(_) | NasMessage::DetachAccept => {
+                self.reset_to_idle();
             }
             _ => return Err(LteError::InvalidState),
         }
@@ -922,10 +972,23 @@ impl LteUe {
                 )?;
                 return Ok(Some(len));
             }
-            if !self.drb1_rlc.has_pending_tx() && matches!(self.state, UeState::Attached(_)) {
-                let mut ip_buf = [0u8; MAX_IP_FRAME_LEN];
-                if let Some(ip_len) = ip_sink.poll_ul_ipv4(&mut ip_buf)? {
-                    self.send_ul_ipv4(&ip_buf[..ip_len], pdcp_sec, max_drb_pdu_bytes)?;
+            if !self.drb1_rlc.has_pending_tx() {
+                if let UeState::Attached(bearer) = self.state {
+                    // Ensure enough contiguous RLC AM TX slots exist for a max IPv4 packet before
+                    // dequeuing from `ip_sink`, so packets are never popped and dropped on a full window.
+                    let max_seg = max_drb_pdu_bytes
+                        .saturating_sub(2)
+                        .min(RLC_AM_MAX_SEG_DATA);
+                    if max_seg > 0 {
+                        let max_ip = (bearer.mtu as usize).clamp(20, MAX_IP_FRAME_LEN);
+                        let max_needed_segs = (max_ip + 2).div_ceil(max_seg).min(RLC_AM_SLOTS);
+                        if self.drb1_rlc.has_contiguous_tx_slots(max_needed_segs) {
+                            let mut ip_buf = [0u8; MAX_IP_FRAME_LEN];
+                            if let Some(ip_len) = ip_sink.poll_ul_ipv4(&mut ip_buf)? {
+                                self.send_ul_ipv4(&ip_buf[..ip_len], pdcp_sec, max_drb_pdu_bytes)?;
+                            }
+                        }
+                    }
                 }
             }
             if let Some((_sn, n)) = self.drb1_rlc.poll_tx(&mut seg)? {

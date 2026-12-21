@@ -9,11 +9,9 @@
 //! and require a [`TxPermitToken`].
 
 use crate::phy::crs::GoldSeq;
-use crate::phy::fft::N_SC_RB;
-#[cfg(any(test, feature = "tx-lab"))]
-use crate::phy::fft::CyclicPrefix;
+use crate::phy::fft::{CyclicPrefix, N_SC_RB};
 use crate::phy::math::{log10_f32, max_f32, Complex32, INV_SQRT2, TAU};
-use crate::ul::scfdma::{ul_dmrs_base_seq, ul_dmrs_group_u_v};
+use crate::ul::scfdma::{scfdma_demod_slot, ul_dmrs_base_seq, ul_dmrs_group_u_v};
 #[cfg(any(test, feature = "tx-lab"))]
 use crate::ul::scfdma::scfdma_mod_slot;
 #[cfg(any(test, feature = "tx-lab"))]
@@ -188,7 +186,41 @@ pub fn decode_rm20_soft(llrs: &[f32; 20], a_len: u8) -> LteResult<(u16, f32)> {
     Ok((best_word, best_score - second_score))
 }
 
+/// Computes cell-specific cyclic-shift hopping `n_cs^cell(n_s, l)` per 3GPP TS 36.211 §5.4.
+pub fn pucch_n_cs_cell(n_id_cell: u16, slot_idx: u8, sym_in_slot: usize, cp: CyclicPrefix) -> u8 {
+    let mut gold = GoldSeq::new(n_id_cell as u32);
+    gold.skip(8 * (cp.symbols_per_slot() * (slot_idx as usize) + sym_in_slot));
+    let mut val = 0u8;
+    for i in 0..8 {
+        val |= gold.next_bit() << i;
+    }
+    val
+}
+
+/// Computes per-symbol cyclic shift angle `alpha(n_s, l)` in radians for PUCCH (TS 36.211 §5.4).
+#[inline]
+fn pucch_symbol_alpha(n_id_cell: u16, slot_idx: u8, sym_in_slot: usize, n_cs: u8) -> f32 {
+    let n_cs_cell = pucch_n_cs_cell(n_id_cell, slot_idx, sym_in_slot, CyclicPrefix::Normal) as u16;
+    let total_cs = ((n_cs as u16) + n_cs_cell) % 12;
+    TAU * (total_cs as f32) / 12.0
+}
+
+/// Returns the slot-dependent band-edge mirrored PRB index for PUCCH per TS 36.211 §5.4.3.
+///
+/// Slot `0` occupies `prb_idx` on one band edge; slot `1` mirrors to `n_rb_ul - 1 - prb_idx`.
+#[inline]
+pub const fn pucch_slot_prb(prb_idx: usize, slot_rel: usize, n_rb_ul: usize) -> usize {
+    if (slot_rel & 1) == 0 {
+        prb_idx
+    } else {
+        n_rb_ul - 1 - prb_idx
+    }
+}
+
 /// Computes the 12-subcarrier Format `1/1a/1b` DM-RS sequence for one DM-RS symbol (`m = 0..3`).
+///
+/// Uses `delta_ss = 0` per TS 36.211 §5.5.1.3 (`f_ss^PUCCH = N_ID^cell mod 30`) and applies
+/// per-symbol cell-specific cyclic-shift hopping `n_cs^cell(n_s, l)`.
 pub fn pucch_format1_dmrs_seq(
     cfg: &PucchFormat1Config,
     slot_idx: u8,
@@ -201,40 +233,56 @@ pub fn pucch_format1_dmrs_seq(
     let (u, v) = ul_dmrs_group_u_v(
         cfg.n_id_cell,
         slot_idx,
-        cfg.delta_ss,
+        0,
         cfg.group_hopping,
         cfg.seq_hopping,
         1,
     );
     ul_dmrs_base_seq(1, u, v, out)?;
     let w = format1_dmrs_oc(cfg.n_oc)[dmrs_m];
-    let alpha = TAU * ((cfg.n_cs % 12) as f32) / 12.0;
+    let sym_in_slot = PUCCH_F1_DMRS_SYMS_NORMAL[dmrs_m];
+    let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
     for (n, dst) in out.iter_mut().enumerate() {
         *dst = *dst * w * Complex32::from_polar(1.0, alpha * (n as f32));
     }
     Ok(())
 }
 
-/// Computes the 12-subcarrier Format `2` DM-RS sequence for one DM-RS symbol (`m = 0..2`).
-pub fn pucch_format2_dmrs_seq(
+/// Computes the 12-subcarrier Format `2` DM-RS sequence for DM-RS symbol `dmrs_m` (`0` -> sym 1,
+/// `1` -> sym 5) with `delta_ss = 0` and per-symbol `n_cs^cell(n_s, l)` hopping.
+pub fn pucch_format2_dmrs_seq_sym(
     cfg: &PucchFormat2Config,
     slot_idx: u8,
+    dmrs_m: usize,
     out: &mut [Complex32; N_SC_RB],
 ) -> LteResult<()> {
+    if dmrs_m >= 2 {
+        return Err(LteError::InvalidArg);
+    }
     let (u, v) = ul_dmrs_group_u_v(
         cfg.n_id_cell,
         slot_idx,
-        cfg.delta_ss,
+        0,
         cfg.group_hopping,
         cfg.seq_hopping,
         1,
     );
     ul_dmrs_base_seq(1, u, v, out)?;
-    let alpha = TAU * ((cfg.n_cs % 12) as f32) / 12.0;
+    let sym_in_slot = PUCCH_F2_DMRS_SYMS_NORMAL[dmrs_m];
+    let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
     for (n, dst) in out.iter_mut().enumerate() {
         *dst = *dst * Complex32::from_polar(1.0, alpha * (n as f32));
     }
     Ok(())
+}
+
+/// Computes the 12-subcarrier Format `2` DM-RS sequence for the first DM-RS symbol (`m = 0`).
+pub fn pucch_format2_dmrs_seq(
+    cfg: &PucchFormat2Config,
+    slot_idx: u8,
+    out: &mut [Complex32; N_SC_RB],
+) -> LteResult<()> {
+    pucch_format2_dmrs_seq_sym(cfg, slot_idx, 0, out)
 }
 
 #[cfg(any(test, feature = "tx-lab"))]
@@ -257,6 +305,9 @@ fn format1_symbol_value(payload: PucchPayload) -> LteResult<Complex32> {
 
 /// Writes one `1.0 ms` subframe (`[14][12]` normal-CP single-PRB grid) for PUCCH Format `1/1a/1b`.
 ///
+/// For `PucchPayload::Format1 { sr: false }` (negative SR), outputs all zeros (true DTX,
+/// suppressing DM-RS as well as data symbols per TS 36.213 §10.1.5).
+///
 /// Strictly gated behind `tx-lab` / `cfg(test)` and requires [`TxPermitToken`].
 #[cfg(any(test, feature = "tx-lab"))]
 pub fn modulate_pucch_format1_grid(
@@ -266,41 +317,44 @@ pub fn modulate_pucch_format1_grid(
     _permit: &TxPermitToken,
 ) -> LteResult<()> {
     let d0 = format1_symbol_value(payload)?;
-    let w_data = W_OC_4[(cfg.n_oc % 3) as usize];
-    let alpha = TAU * ((cfg.n_cs % 12) as f32) / 12.0;
-
     for x in out_grid.iter_mut() {
         *x = Complex32::ZERO;
     }
+    if matches!(payload, PucchPayload::Format1 { sr: false }) {
+        // Negative SR is true DTX: neither data symbols nor DM-RS are transmitted.
+        return Ok(());
+    }
 
+    let w_data = W_OC_4[(cfg.n_oc % 3) as usize];
     for slot_rel in 0..2usize {
         let slot_idx = cfg.subframe_idx * 2 + slot_rel as u8;
         let sym_base = slot_rel * 7;
         let (u, v) = ul_dmrs_group_u_v(
             cfg.n_id_cell,
             slot_idx,
-            cfg.delta_ss,
+            0,
             cfg.group_hopping,
             cfg.seq_hopping,
             1,
         );
         let mut base = [Complex32::ZERO; N_SC_RB];
         ul_dmrs_base_seq(1, u, v, &mut base)?;
-        for (n, s) in base.iter_mut().enumerate() {
-            *s = *s * Complex32::from_polar(1.0, alpha * (n as f32));
-        }
 
         for (m, &sym_in_slot) in PUCCH_F1_DATA_SYMS_NORMAL.iter().enumerate() {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
             let row = (sym_base + sym_in_slot) * N_SC_RB;
             for n in 0..N_SC_RB {
-                out_grid[row + n] = base[n] * d0.scale(w_data[m]);
+                let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                out_grid[row + n] = shifted * d0.scale(w_data[m]);
             }
         }
         let w_rs = format1_dmrs_oc(cfg.n_oc);
         for (m, &sym_in_slot) in PUCCH_F1_DMRS_SYMS_NORMAL.iter().enumerate() {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
             let row = (sym_base + sym_in_slot) * N_SC_RB;
             for n in 0..N_SC_RB {
-                out_grid[row + n] = base[n] * w_rs[m];
+                let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                out_grid[row + n] = shifted * w_rs[m];
             }
         }
     }
@@ -315,7 +369,6 @@ pub fn detect_pucch_format1(
 ) -> LteResult<PucchRxResult> {
     let w_data = W_OC_4[(cfg.n_oc % 3) as usize];
     let w_rs = format1_dmrs_oc(cfg.n_oc);
-    let alpha = TAU * ((cfg.n_cs % 12) as f32) / 12.0;
 
     let mut d_acc = Complex32::ZERO;
     let mut sig_power = 0.0f32;
@@ -328,25 +381,24 @@ pub fn detect_pucch_format1(
         let (u, v) = ul_dmrs_group_u_v(
             cfg.n_id_cell,
             slot_idx,
-            cfg.delta_ss,
+            0,
             cfg.group_hopping,
             cfg.seq_hopping,
             1,
         );
         let mut base = [Complex32::ZERO; N_SC_RB];
         ul_dmrs_base_seq(1, u, v, &mut base)?;
-        for (n, s) in base.iter_mut().enumerate() {
-            *s = *s * Complex32::from_polar(1.0, alpha * (n as f32));
-        }
 
         // Coherent channel estimate from the 3 DM-RS symbols (despreading with w_rs^*).
         let mut h_est = Complex32::ZERO;
         let mut rs_samples = [Complex32::ZERO; 3];
         for (m, &sym_in_slot) in PUCCH_F1_DMRS_SYMS_NORMAL.iter().enumerate() {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
             let row = (sym_base + sym_in_slot) * N_SC_RB;
             let mut corr = Complex32::ZERO;
             for n in 0..N_SC_RB {
-                corr += rx_grid[row + n] * base[n].conj();
+                let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                corr += rx_grid[row + n] * shifted.conj();
             }
             let despread = corr.scale(1.0 / (N_SC_RB as f32)) * w_rs[m].conj();
             rs_samples[m] = despread;
@@ -362,10 +414,12 @@ pub fn detect_pucch_format1(
         // Despread the 4 data symbols using w_data.
         let mut data_est = Complex32::ZERO;
         for (m, &sym_in_slot) in PUCCH_F1_DATA_SYMS_NORMAL.iter().enumerate() {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
             let row = (sym_base + sym_in_slot) * N_SC_RB;
             let mut corr = Complex32::ZERO;
             for n in 0..N_SC_RB {
-                corr += rx_grid[row + n] * base[n].conj();
+                let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                corr += rx_grid[row + n] * shifted.conj();
             }
             data_est += corr.scale(w_data[m] / (N_SC_RB as f32));
         }
@@ -435,34 +489,35 @@ pub fn modulate_pucch_format2_grid(
         *x = Complex32::ZERO;
     }
 
-    let alpha = TAU * ((cfg.n_cs % 12) as f32) / 12.0;
     for slot_rel in 0..2usize {
         let slot_idx = cfg.subframe_idx * 2 + slot_rel as u8;
         let sym_base = slot_rel * 7;
         let (u, v) = ul_dmrs_group_u_v(
             cfg.n_id_cell,
             slot_idx,
-            cfg.delta_ss,
+            0,
             cfg.group_hopping,
             cfg.seq_hopping,
             1,
         );
         let mut base = [Complex32::ZERO; N_SC_RB];
         ul_dmrs_base_seq(1, u, v, &mut base)?;
-        for (n, s) in base.iter_mut().enumerate() {
-            *s = *s * Complex32::from_polar(1.0, alpha * (n as f32));
-        }
 
         for (m, &sym_in_slot) in PUCCH_F2_DATA_SYMS_NORMAL.iter().enumerate() {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
             let row = (sym_base + sym_in_slot) * N_SC_RB;
             let d = syms[slot_rel * 5 + m];
             for n in 0..N_SC_RB {
-                out_grid[row + n] = base[n] * d;
+                let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                out_grid[row + n] = shifted * d;
             }
         }
         for &sym_in_slot in &PUCCH_F2_DMRS_SYMS_NORMAL {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
             let row = (sym_base + sym_in_slot) * N_SC_RB;
-            out_grid[row..row + N_SC_RB].copy_from_slice(&base);
+            for n in 0..N_SC_RB {
+                out_grid[row + n] = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+            }
         }
     }
     Ok(())
@@ -473,7 +528,6 @@ pub fn decode_pucch_format2(
     cfg: &PucchFormat2Config,
     rx_grid: &[Complex32; 14 * N_SC_RB],
 ) -> LteResult<PucchRxResult> {
-    let alpha = TAU * ((cfg.n_cs % 12) as f32) / 12.0;
     let mut gold = GoldSeq::new(pucch2_c_init(cfg.n_id_cell, cfg.n_rnti, cfg.subframe_idx * 2));
     let mut llrs = [0.0f32; 20];
     let mut sig_power = 0.0f32;
@@ -486,23 +540,22 @@ pub fn decode_pucch_format2(
         let (u, v) = ul_dmrs_group_u_v(
             cfg.n_id_cell,
             slot_idx,
-            cfg.delta_ss,
+            0,
             cfg.group_hopping,
             cfg.seq_hopping,
             1,
         );
         let mut base = [Complex32::ZERO; N_SC_RB];
         ul_dmrs_base_seq(1, u, v, &mut base)?;
-        for (n, s) in base.iter_mut().enumerate() {
-            *s = *s * Complex32::from_polar(1.0, alpha * (n as f32));
-        }
 
         let mut h_rs = [Complex32::ZERO; 2];
         for (m, &sym_in_slot) in PUCCH_F2_DMRS_SYMS_NORMAL.iter().enumerate() {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
             let row = (sym_base + sym_in_slot) * N_SC_RB;
             let mut acc = Complex32::ZERO;
             for n in 0..N_SC_RB {
-                acc += rx_grid[row + n] * base[n].conj();
+                let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                acc += rx_grid[row + n] * shifted.conj();
             }
             h_rs[m] = acc.scale(1.0 / (N_SC_RB as f32));
         }
@@ -515,10 +568,12 @@ pub fn decode_pucch_format2(
         let scale = (2.0 * INV_SQRT2) / n_var;
 
         for (m, &sym_in_slot) in PUCCH_F2_DATA_SYMS_NORMAL.iter().enumerate() {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
             let row = (sym_base + sym_in_slot) * N_SC_RB;
             let mut acc = Complex32::ZERO;
             for n in 0..N_SC_RB {
-                acc += rx_grid[row + n] * base[n].conj();
+                let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                acc += rx_grid[row + n] * shifted.conj();
             }
             let d_hat = acc.scale(1.0 / (N_SC_RB as f32)) * h_est.conj();
             let c0 = gold.next_bit();
@@ -546,7 +601,12 @@ pub fn decode_pucch_format2(
     })
 }
 
-/// Modulates a single-PRB `[14][12]` PUCCH grid into a full `1.0 ms` SC-FDMA time-domain subframe.
+/// Modulates a single-PRB `[14][12]` normal-CP PUCCH grid into a full `1.0 ms` SC-FDMA
+/// time-domain subframe with TS 36.211 §5.4.3 slot-1 band-edge PRB mirroring
+/// (`prb_idx` in slot 0, `n_rb_ul - 1 - prb_idx` in slot 1).
+///
+/// Rejects [`CyclicPrefix::Extended`] with [`LteError::Unsupported`] rather than silently
+/// truncating symbol 6 of the 14-symbol grid.
 ///
 /// Strictly gated behind `tx-lab` / `cfg(test)` and requires [`TxPermitToken`].
 #[cfg(any(test, feature = "tx-lab"))]
@@ -560,6 +620,9 @@ pub fn modulate_pucch_subframe(
     out_samples: &mut [Complex32],
     permit: &TxPermitToken,
 ) -> LteResult<()> {
+    if cp != CyclicPrefix::Normal {
+        return Err(LteError::Unsupported);
+    }
     let n_fft = fft_work.len();
     let n_sc = n_rb_ul * N_SC_RB;
     if prb_idx >= n_rb_ul || sym_sc_buf.len() < 7 * n_sc {
@@ -571,12 +634,13 @@ pub fn modulate_pucch_subframe(
     }
 
     for slot_rel in 0..2usize {
+        let slot_prb = pucch_slot_prb(prb_idx, slot_rel, n_rb_ul);
         for x in sym_sc_buf[..7 * n_sc].iter_mut() {
             *x = Complex32::ZERO;
         }
         for sym in 0..7usize {
             let src = ((slot_rel * 7) + sym) * N_SC_RB;
-            let dst = sym * n_sc + prb_idx * N_SC_RB;
+            let dst = sym * n_sc + slot_prb * N_SC_RB;
             sym_sc_buf[dst..dst + N_SC_RB].copy_from_slice(&prb_grid[src..src + N_SC_RB]);
         }
         scfdma_mod_slot(
@@ -587,6 +651,49 @@ pub fn modulate_pucch_subframe(
             &mut out_samples[slot_rel * slot_samples..(slot_rel + 1) * slot_samples],
             permit,
         )?;
+    }
+    Ok(())
+}
+
+/// Demodulates a `1.0 ms` normal-CP SC-FDMA subframe into a `[14][12]` single-PRB PUCCH grid,
+/// reversing TS 36.211 §5.4.3 slot-1 band-edge PRB mirroring (`prb_idx` in slot 0,
+/// `n_rb_ul - 1 - prb_idx` in slot 1).
+pub fn demodulate_pucch_subframe(
+    td_samples: &[Complex32],
+    prb_idx: usize,
+    n_rb_ul: usize,
+    cp: CyclicPrefix,
+    fft_work: &mut [Complex32],
+    sym_sc_buf: &mut [Complex32],
+    out_prb_grid: &mut [Complex32; 14 * N_SC_RB],
+) -> LteResult<()> {
+    if cp != CyclicPrefix::Normal {
+        return Err(LteError::Unsupported);
+    }
+    let n_fft = fft_work.len();
+    let n_sc = n_rb_ul * N_SC_RB;
+    if prb_idx >= n_rb_ul || sym_sc_buf.len() < 7 * n_sc {
+        return Err(LteError::InvalidArg);
+    }
+    let slot_samples = cp.slot_samples(n_fft);
+    if td_samples.len() < 2 * slot_samples {
+        return Err(LteError::BufferTooShort);
+    }
+
+    for slot_rel in 0..2usize {
+        let slot_prb = pucch_slot_prb(prb_idx, slot_rel, n_rb_ul);
+        scfdma_demod_slot(
+            &td_samples[slot_rel * slot_samples..(slot_rel + 1) * slot_samples],
+            cp,
+            n_rb_ul,
+            fft_work,
+            &mut sym_sc_buf[..7 * n_sc],
+        )?;
+        for sym in 0..7usize {
+            let src = sym * n_sc + slot_prb * N_SC_RB;
+            let dst = (slot_rel * 7 + sym) * N_SC_RB;
+            out_prb_grid[dst..dst + N_SC_RB].copy_from_slice(&sym_sc_buf[src..src + N_SC_RB]);
+        }
     }
     Ok(())
 }

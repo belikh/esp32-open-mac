@@ -18,6 +18,8 @@ use crate::TxPermitToken;
 
 /// Maximum payload length in bytes supported by [`FlrcWorkspace`].
 pub const FLRC_MAX_PAYLOAD: usize = 48;
+/// Maximum preamble length in bytes supported by [`FlrcConfig`].
+pub const FLRC_MAX_PREAMBLE_BYTES: usize = 16;
 /// Maximum coded bits buffered in the Viterbi traceback matrix.
 pub const FLRC_MAX_CODED_BITS: usize = 1024;
 /// Default 32-bit FLRC sync word (clean-room constant).
@@ -86,7 +88,7 @@ impl FlrcConfig {
         if self.bt <= 0.1 || self.bt > 2.0 || self.freq_dev_hz <= 0.0 {
             return Err(ElrsError::InvalidArg);
         }
-        if self.preamble_bytes == 0 {
+        if self.preamble_bytes == 0 || self.preamble_bytes > FLRC_MAX_PREAMBLE_BYTES {
             return Err(ElrsError::InvalidArg);
         }
         Ok(())
@@ -293,15 +295,17 @@ impl FlrcModulator {
         Ok(total_bits * cfg.sps)
     }
 
-    /// Modulates `payload` into `out_iq` using `BT = 0.5` Gaussian FSK and convolutional FEC.
-    pub fn modulate(
+    /// Modulates `payload` into `out_iq` using `BT = 0.5` Gaussian FSK and convolutional FEC
+    /// with explicit peak sample amplitude (`1..=i16::MAX`, e.g. `511` for a 10-bit DAC).
+    pub fn modulate_scaled(
         _permit: &TxPermitToken,
         payload: &[u8],
         cfg: &FlrcConfig,
+        amplitude: i16,
         out_iq: &mut [Iq16],
     ) -> ElrsResult<usize> {
         cfg.validate()?;
-        if payload.len() > FLRC_MAX_PAYLOAD {
+        if payload.len() > FLRC_MAX_PAYLOAD || amplitude <= 0 {
             return Err(ElrsError::InvalidArg);
         }
         let need = Self::frame_samples(cfg, payload.len())?;
@@ -324,11 +328,11 @@ impl FlrcModulator {
 
         for _ in 0..cfg.preamble_bytes {
             for b in (0..8).rev() {
-                push_bit(&mut bits, &mut bit_len, (0xAAu8 >> b) & 1);
+                push_bit(&mut bits, &mut bit_len, (0xAAu8 >> b) & 1)?;
             }
         }
         for b in (0..32).rev() {
-            push_bit(&mut bits, &mut bit_len, ((cfg.sync_word >> b) & 1) as u8);
+            push_bit(&mut bits, &mut bit_len, ((cfg.sync_word >> b) & 1) as u8)?;
         }
 
         // Convolutional encoder (K=4, rate 1/2 or punctured 3/4) + 3 zero tail bits.
@@ -347,19 +351,19 @@ impl FlrcModulator {
             state = reg & 0x07;
             match cfg.coding_rate {
                 FlrcCodingRate::Cr1_2 => {
-                    push_bit(&mut bits, &mut bit_len, g0);
-                    push_bit(&mut bits, &mut bit_len, g1);
+                    push_bit(&mut bits, &mut bit_len, g0)?;
+                    push_bit(&mut bits, &mut bit_len, g1)?;
                 }
                 FlrcCodingRate::Cr3_4 => {
                     // Puncture pattern [1, 1, 1, 0, 0, 1] over groups of 6 rate-1/2 bits.
                     let m0 = punc_idx % 6;
                     if matches!(m0, 0 | 1 | 2 | 5) {
-                        push_bit(&mut bits, &mut bit_len, g0);
+                        push_bit(&mut bits, &mut bit_len, g0)?;
                     }
                     punc_idx += 1;
                     let m1 = punc_idx % 6;
                     if matches!(m1, 0 | 1 | 2 | 5) {
-                        push_bit(&mut bits, &mut bit_len, g1);
+                        push_bit(&mut bits, &mut bit_len, g1)?;
                     }
                     punc_idx += 1;
                 }
@@ -371,7 +375,7 @@ impl FlrcModulator {
         let sps_f = sps as f32;
         let k_g = 5.336_446 * cfg.bt; // sqrt(2 / ln(2)) * pi * BT
         let freq_step = cfg.freq_dev_hz / cfg.sample_rate_hz();
-        const AMP: f32 = 24_000.0;
+        let amp = amplitude as f32;
 
         // Compute normalisation factor so discrete pulse taps integrate to sps.
         let mut g_sum = 0.0f32;
@@ -404,23 +408,39 @@ impl FlrcModulator {
             }
             phase_turns += inst * freq_step;
             let (s, c) = sin_cos_turns(phase_turns);
-            out_iq[n] = Iq16::from_f32(c, s, AMP);
+            let q = if cfg.invert_q { -s } else { s };
+            out_iq[n] = Iq16::from_f32(c, q, amp);
         }
 
         Ok(total_samples)
+    }
+
+    /// Modulates `payload` into `out_iq` using `BT = 0.5` Gaussian FSK and convolutional FEC
+    /// at default amplitude `24_000`.
+    pub fn modulate(
+        permit: &TxPermitToken,
+        payload: &[u8],
+        cfg: &FlrcConfig,
+        out_iq: &mut [Iq16],
+    ) -> ElrsResult<usize> {
+        Self::modulate_scaled(permit, payload, cfg, 24_000, out_iq)
     }
 }
 
 #[cfg(any(test, feature = "tx-lab"))]
 #[inline]
-fn push_bit(buf: &mut [u8], len: &mut usize, bit: u8) {
+fn push_bit(buf: &mut [u8], len: &mut usize, bit: u8) -> ElrsResult<()> {
     let idx = *len;
+    if idx / 8 >= buf.len() {
+        return Err(ElrsError::BufferTooSmall);
+    }
     if bit != 0 {
         buf[idx / 8] |= 1 << (7 - (idx % 8));
     } else {
         buf[idx / 8] &= !(1 << (7 - (idx % 8)));
     }
     *len = idx + 1;
+    Ok(())
 }
 
 #[cfg(any(test, feature = "tx-lab"))]
@@ -739,9 +759,6 @@ mod tests {
             let need = FlrcModulator::frame_samples(&cfg, payload.len()).unwrap();
             let mut iq = std::vec![Iq16::default(); need + 40];
             let n = FlrcModulator::modulate(&permit, &payload, &cfg, &mut iq[17..]).unwrap();
-            if invert {
-                crate::math::invert_q_inplace(&mut iq[..17 + n + 20]);
-            }
             let mut out = [0u8; 32];
             let res = FlrcDemodulator::demodulate(&iq[..17 + n + 20], &cfg, &mut ws, &mut out).unwrap();
             assert_eq!(&out[..res.payload_len], &payload);

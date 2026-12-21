@@ -1,8 +1,14 @@
 //! Bit-level ASN.1 UPER reader/writer and 3GPP TS 36.331 RRC/SIB codecs.
 //!
-//! `RrcConnectionRequest` matches the exact 48-bit TS 36.331 `UL-CCCH-Message`
-//! wire layout. The remaining SIB and RRC messages use a compact clean-room UPER
-//! encoding preserving the 3GPP TS 36.331 information elements and value bounds.
+//! Implements ITU-T X.691 Unaligned PER (UPER) and 3GPP TS 36.331 wire codecs for:
+//! - `BCCH-DL-SCH-Message`: `SystemInformationBlockType1` (`SIB1`) and
+//!   `SystemInformation` carrying `SystemInformationBlockType2` (`SIB2`).
+//! - `UL-CCCH-Message`: `RRCConnectionRequest` (exact 48-bit layout).
+//! - `DL-CCCH-Message`: `RRCConnectionSetup`.
+//! - `DL-DCCH-Message`: `DLInformationTransfer`, `SecurityModeCommand`,
+//!   `RRCConnectionReconfiguration`, `RRCConnectionRelease`.
+//! - `UL-DCCH-Message`: `RRCConnectionSetupComplete`, `SecurityModeComplete`,
+//!   `RRCConnectionReconfigurationComplete`, `ULInformationTransfer`.
 
 use crate::stack::traits::{CipherAlgo, IntegrityAlgo, PlmnId};
 use crate::{LteError, LteResult};
@@ -77,6 +83,34 @@ impl<'a> BitWriter<'a> {
         self.write_bits((value - min) as u64, bits)
     }
 
+    /// Writes an ASN.1 UPER constrained signed integer (`min..=max`).
+    pub fn write_constrained_int(&mut self, value: i32, min: i32, max: i32) -> LteResult<()> {
+        if min > max || value < min || value > max {
+            return Err(LteError::InvalidArg);
+        }
+        let offset = (value as i64 - min as i64) as u32;
+        let span = (max as i64 - min as i64) as u32;
+        self.write_constrained_uint(offset, 0, span)
+    }
+
+    /// Writes an ITU-T X.691 §10.6 normally small non-negative whole number.
+    pub fn write_normally_small_uint(&mut self, value: u32) -> LteResult<()> {
+        if value < 64 {
+            self.write_bit(false)?;
+            self.write_bits(value as u64, 6)
+        } else {
+            self.write_bit(true)?;
+            let bytes = value.to_be_bytes();
+            let start = bytes.iter().position(|&b| b != 0).unwrap_or(3);
+            let slice = &bytes[start..];
+            self.write_length_determinant(slice.len())?;
+            for &b in slice {
+                self.write_bits(b as u64, 8)?;
+            }
+            Ok(())
+        }
+    }
+
     /// Writes an ASN.1 UPER length determinant (`0..=16383`, ITU-T X.691 §11.9).
     pub fn write_length_determinant(&mut self, len: usize) -> LteResult<()> {
         if len < 128 {
@@ -135,6 +169,14 @@ impl<'a> BitReader<'a> {
         self.buf.len().saturating_mul(8).saturating_sub(self.bit_pos)
     }
 
+    pub fn skip_bits(&mut self, nbits: usize) -> LteResult<()> {
+        if self.remaining_bits() < nbits {
+            return Err(LteError::BufferTooShort);
+        }
+        self.bit_pos += nbits;
+        Ok(())
+    }
+
     pub fn read_bit(&mut self) -> LteResult<bool> {
         let byte_idx = self.bit_pos / 8;
         if byte_idx >= self.buf.len() {
@@ -182,6 +224,29 @@ impl<'a> BitReader<'a> {
         Ok(min + (offset as u32))
     }
 
+    /// Reads an ASN.1 UPER constrained signed integer (`min..=max`).
+    pub fn read_constrained_int(&mut self, min: i32, max: i32) -> LteResult<i32> {
+        if min > max {
+            return Err(LteError::InvalidArg);
+        }
+        let span = (max as i64 - min as i64) as u32;
+        let offset = self.read_constrained_uint(0, span)? as i64;
+        Ok((min as i64 + offset) as i32)
+    }
+
+    /// Reads an ITU-T X.691 §10.6 normally small non-negative whole number.
+    pub fn read_normally_small_uint(&mut self) -> LteResult<u32> {
+        if !self.read_bit()? {
+            Ok(self.read_bits(6)? as u32)
+        } else {
+            let nbytes = self.read_length_determinant()?;
+            if nbytes == 0 || nbytes > 4 {
+                return Err(LteError::ParseError);
+            }
+            Ok(self.read_bits(nbytes * 8)? as u32)
+        }
+    }
+
     /// Reads an ASN.1 UPER length determinant (`0..=16383`).
     pub fn read_length_determinant(&mut self) -> LteResult<usize> {
         let first = self.read_bit()?;
@@ -206,6 +271,27 @@ impl<'a> BitReader<'a> {
             *slot = self.read_bits(8)? as u8;
         }
         Ok(len)
+    }
+
+    /// Skips trailing ITU-T X.691 §18.7 SEQUENCE extension additions (normally small bitmap + open types).
+    pub fn skip_sequence_extensions(&mut self) -> LteResult<()> {
+        let bitmap_len = if !self.read_bit()? {
+            (self.read_bits(6)? as usize) + 1
+        } else {
+            self.read_length_determinant()?
+        };
+        let mut present = 0usize;
+        for _ in 0..bitmap_len {
+            if self.read_bit()? {
+                present += 1;
+            }
+        }
+        for _ in 0..present {
+            let open_octets = self.read_length_determinant()?;
+            let open_bits = open_octets.checked_mul(8).ok_or(LteError::ParseError)?;
+            self.skip_bits(open_bits)?;
+        }
+        Ok(())
     }
 }
 
@@ -331,7 +417,16 @@ pub struct PlmnIdentityInfo {
     pub cell_reserved_for_operator_use: bool,
 }
 
-/// `SystemInformationBlockType1` (3GPP TS 36.331 §6.3.1).
+/// `TDD-Config` carried in `SIB1` on TDD bands (3GPP TS 36.331 §6.3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TddSib1Config {
+    /// Uplink/downlink subframe assignment (`sa0..sa6`, `0..=6`).
+    pub subframe_assignment: u8,
+    /// Special subframe pattern (`ssp0..ssp8`, `0..=8`).
+    pub special_subframe_pattern: u8,
+}
+
+/// `SystemInformationBlockType1` (exact 3GPP TS 36.331 §6.2.2 UPER wire layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sib1 {
     pub plmn_list: [PlmnIdentityInfo; MAX_PLMN_LIST],
@@ -344,9 +439,51 @@ pub struct Sib1 {
     pub freq_band_indicator: u8,
     pub si_window_length_ms: SiWindowLength,
     pub si_periodicity_rf: SiPeriodicity,
+    /// Minimum required RX level in cell (`-70..=-22`, represents `val * 2` dBm).
+    pub q_rx_lev_min: i8,
+    /// Optional TDD subframe configuration (`Some` for TDD bands such as B38/B40/B41).
+    pub tdd_config: Option<TddSib1Config>,
+    /// System information value tag (`0..=31`).
+    pub system_info_value_tag: u8,
 }
 
 impl Sib1 {
+    /// Constructs an FDD `Sib1` with standard default `q_rx_lev_min = -64` (-128 dBm)
+    /// and `system_info_value_tag = 0`.
+    pub const fn new_fdd(
+        plmn: PlmnId,
+        tac: u16,
+        cell_id: u32,
+        freq_band_indicator: u8,
+        si_window_length_ms: SiWindowLength,
+        si_periodicity_rf: SiPeriodicity,
+    ) -> Self {
+        let empty = PlmnIdentityInfo {
+            plmn: PlmnId::new([0, 0, 0], [0, 0, 0], 0),
+            cell_reserved_for_operator_use: false,
+        };
+        let mut plmn_list = [empty; MAX_PLMN_LIST];
+        plmn_list[0] = PlmnIdentityInfo {
+            plmn,
+            cell_reserved_for_operator_use: false,
+        };
+        Self {
+            plmn_list,
+            plmn_count: 1,
+            tac,
+            cell_id,
+            cell_barred: false,
+            intra_freq_reselection_allowed: true,
+            freq_band_indicator,
+            si_window_length_ms,
+            si_periodicity_rf,
+            q_rx_lev_min: -64,
+            tdd_config: None,
+            system_info_value_tag: 0,
+        }
+    }
+
+    /// Encodes a 3GPP TS 36.331 `BCCH-DL-SCH-Message` containing `SystemInformationBlockType1`.
     pub fn encode(&self, out: &mut [u8]) -> LteResult<usize> {
         if self.plmn_count == 0 || (self.plmn_count as usize) > MAX_PLMN_LIST {
             return Err(LteError::InvalidArg);
@@ -357,52 +494,119 @@ impl Sib1 {
         if self.freq_band_indicator == 0 || self.freq_band_indicator > 64 {
             return Err(LteError::InvalidArg);
         }
+        if !(-70..=-22).contains(&self.q_rx_lev_min) {
+            return Err(LteError::InvalidArg);
+        }
+        if self.system_info_value_tag > 31 {
+            return Err(LteError::InvalidArg);
+        }
+        if let Some(tdd) = self.tdd_config {
+            if tdd.subframe_assignment > 6 || tdd.special_subframe_pattern > 8 {
+                return Err(LteError::InvalidArg);
+            }
+        }
+
         let mut w = BitWriter::new(out);
-        // BCCH-DL-SCH tag: c1(0) + systemInformationBlockType1(1)
+        // BCCH-DL-SCH-Message: c1(0) -> systemInformationBlockType1(1)
         w.write_bit(false)?;
         w.write_bit(true)?;
+        // SystemInformationBlockType1 optional bitmap: p-Max, tdd-Config, nonCriticalExtension
+        w.write_bool(false)?;
+        w.write_bool(self.tdd_config.is_some())?;
+        w.write_bool(false)?;
+
+        // cellAccessRelatedInfo optional bitmap: csg-Identity
+        w.write_bool(false)?;
+        // plmn-IdentityList SEQUENCE (SIZE (1..6))
         w.write_constrained_uint(self.plmn_count as u32, 1, MAX_PLMN_LIST as u32)?;
         for i in 0..(self.plmn_count as usize) {
             let entry = &self.plmn_list[i];
             entry.plmn.validate()?;
+            // PLMN-Identity: mcc OPTIONAL (present = true)
+            w.write_bool(true)?;
             for &d in &entry.plmn.mcc {
                 w.write_constrained_uint(d as u32, 0, 9)?;
             }
+            // mnc SEQUENCE (SIZE (2..3))
             w.write_bool(entry.plmn.mnc_len == 3)?;
             for j in 0..(entry.plmn.mnc_len as usize) {
                 w.write_constrained_uint(entry.plmn.mnc[j] as u32, 0, 9)?;
             }
-            w.write_bool(entry.cell_reserved_for_operator_use)?;
+            // cellReservedForOperatorUse: reserved(0), notReserved(1)
+            w.write_bool(!entry.cell_reserved_for_operator_use)?;
         }
         w.write_bits(self.tac as u64, 16)?;
         w.write_bits(self.cell_id as u64, 28)?;
-        w.write_bool(self.cell_barred)?;
-        w.write_bool(self.intra_freq_reselection_allowed)?;
+        // cellBarred: barred(0), notBarred(1)
+        w.write_bool(!self.cell_barred)?;
+        // intraFreqReselection: allowed(0), notAllowed(1)
+        w.write_bool(!self.intra_freq_reselection_allowed)?;
+        // csg-Indication: BOOLEAN
+        w.write_bool(false)?;
+
+        // cellSelectionInfo: q-RxLevMinOffset OPTIONAL (absent)
+        w.write_bool(false)?;
+        w.write_constrained_int(self.q_rx_lev_min as i32, -70, -22)?;
+
+        // freqBandIndicator INTEGER (1..64)
         w.write_constrained_uint(self.freq_band_indicator as u32, 1, 64)?;
-        w.write_constrained_uint(self.si_window_length_ms as u32, 0, 6)?;
+
+        // schedulingInfoList SEQUENCE (SIZE (1..32)) -> 1 entry carrying implicit SIB2
+        w.write_constrained_uint(1, 1, 32)?;
         w.write_constrained_uint(self.si_periodicity_rf as u32, 0, 6)?;
+        // sib-MappingInfo SEQUENCE (SIZE (0..31)) -> empty (SIB2 is implicit in entry 0)
+        w.write_constrained_uint(0, 0, 31)?;
+
+        // Optional tdd-Config
+        if let Some(tdd) = self.tdd_config {
+            w.write_constrained_uint(tdd.subframe_assignment as u32, 0, 6)?;
+            w.write_constrained_uint(tdd.special_subframe_pattern as u32, 0, 8)?;
+        }
+
+        // si-WindowLength ENUMERATED (0..6)
+        w.write_constrained_uint(self.si_window_length_ms as u32, 0, 6)?;
+        // systemInfoValueTag INTEGER (0..31)
+        w.write_constrained_uint(self.system_info_value_tag as u32, 0, 31)?;
         w.finish()
     }
 
+    /// Decodes a 3GPP TS 36.331 `BCCH-DL-SCH-Message` containing `SystemInformationBlockType1`.
     pub fn decode(bytes: &[u8]) -> LteResult<Self> {
         let mut r = BitReader::new(bytes);
+        // BCCH-DL-SCH-Message: c1(0) -> systemInformationBlockType1(1)
         if r.read_bit()? || !r.read_bit()? {
             return Err(LteError::ParseError);
         }
+        // SystemInformationBlockType1 3-bit optional bitmap
+        let p_max_present = r.read_bool()?;
+        let tdd_config_present = r.read_bool()?;
+        let _non_critical_ext_present = r.read_bool()?;
+
+        // cellAccessRelatedInfo 1-bit optional bitmap (csg-Identity)
+        let csg_id_present = r.read_bool()?;
         let plmn_count = r.read_constrained_uint(1, MAX_PLMN_LIST as u32)? as u8;
         let mut plmn_list = [PlmnIdentityInfo::default(); MAX_PLMN_LIST];
         for i in 0..(plmn_count as usize) {
-            let mcc = [
-                r.read_constrained_uint(0, 9)? as u8,
-                r.read_constrained_uint(0, 9)? as u8,
-                r.read_constrained_uint(0, 9)? as u8,
-            ];
+            let mcc_present = r.read_bool()?;
+            let mcc = if mcc_present {
+                [
+                    r.read_constrained_uint(0, 9)? as u8,
+                    r.read_constrained_uint(0, 9)? as u8,
+                    r.read_constrained_uint(0, 9)? as u8,
+                ]
+            } else if i > 0 {
+                // Per TS 36.331 §6.2.2, absent MCC inherits from the preceding PLMN entry.
+                plmn_list[i - 1].plmn.mcc
+            } else {
+                return Err(LteError::ParseError);
+            };
             let mnc_len = if r.read_bool()? { 3 } else { 2 };
             let mut mnc = [0u8; 3];
             for j in 0..(mnc_len as usize) {
                 mnc[j] = r.read_constrained_uint(0, 9)? as u8;
             }
-            let cell_reserved_for_operator_use = r.read_bool()?;
+            // cellReservedForOperatorUse: reserved(0), notReserved(1)
+            let cell_reserved_for_operator_use = !r.read_bool()?;
             plmn_list[i] = PlmnIdentityInfo {
                 plmn: PlmnId { mcc, mnc, mnc_len },
                 cell_reserved_for_operator_use,
@@ -410,11 +614,61 @@ impl Sib1 {
         }
         let tac = r.read_bits(16)? as u16;
         let cell_id = r.read_bits(28)? as u32;
-        let cell_barred = r.read_bool()?;
-        let intra_freq_reselection_allowed = r.read_bool()?;
+        // cellBarred: barred(0), notBarred(1)
+        let cell_barred = !r.read_bool()?;
+        // intraFreqReselection: allowed(0), notAllowed(1)
+        let intra_freq_reselection_allowed = !r.read_bool()?;
+        let _csg_indication = r.read_bool()?;
+        if csg_id_present {
+            r.skip_bits(27)?;
+        }
+
+        // cellSelectionInfo
+        let q_rx_lev_min_offset_present = r.read_bool()?;
+        let q_rx_lev_min = r.read_constrained_int(-70, -22)? as i8;
+        if q_rx_lev_min_offset_present {
+            let _offset = r.read_constrained_uint(1, 8)?;
+        }
+
+        if p_max_present {
+            let _p_max = r.read_constrained_int(-30, 33)?;
+        }
+
         let freq_band_indicator = r.read_constrained_uint(1, 64)? as u8;
+
+        // schedulingInfoList SEQUENCE (SIZE (1..32))
+        let sched_count = r.read_constrained_uint(1, 32)? as usize;
+        let mut si_periodicity_rf = SiPeriodicity::Rf16;
+        for idx in 0..sched_count {
+            let periodicity = SiPeriodicity::from_idx(r.read_constrained_uint(0, 6)?)?;
+            if idx == 0 {
+                si_periodicity_rf = periodicity;
+            }
+            let mapping_len = r.read_constrained_uint(0, 31)? as usize;
+            for _ in 0..mapping_len {
+                // SIB-Type ENUMERATED (16 root values 0..=15, extensible)
+                if !r.read_bit()? {
+                    let _sib_type = r.read_bits(4)?;
+                } else {
+                    let _ext_sib_type = r.read_normally_small_uint()?;
+                }
+            }
+        }
+
+        let tdd_config = if tdd_config_present {
+            let subframe_assignment = r.read_constrained_uint(0, 6)? as u8;
+            let special_subframe_pattern = r.read_constrained_uint(0, 8)? as u8;
+            Some(TddSib1Config {
+                subframe_assignment,
+                special_subframe_pattern,
+            })
+        } else {
+            None
+        };
+
         let si_window_length_ms = SiWindowLength::from_idx(r.read_constrained_uint(0, 6)?)?;
-        let si_periodicity_rf = SiPeriodicity::from_idx(r.read_constrained_uint(0, 6)?)?;
+        let system_info_value_tag = r.read_constrained_uint(0, 31)? as u8;
+
         Ok(Self {
             plmn_list,
             plmn_count,
@@ -425,6 +679,9 @@ impl Sib1 {
             freq_band_indicator,
             si_window_length_ms,
             si_periodicity_rf,
+            q_rx_lev_min,
+            tdd_config,
+            system_info_value_tag,
         })
     }
 }
@@ -452,14 +709,23 @@ fn idx_u16(table: &[u16], val: u16) -> LteResult<u32> {
         .ok_or(LteError::InvalidArg)
 }
 
-/// `SystemInformationBlockType2` (3GPP TS 36.331 §6.3.1).
+/// `SystemInformationBlockType2` carried in `SystemInformation` (exact 3GPP TS 36.331 §6.3.1 UPER).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sib2 {
+    /// Optional UL EARFCN (`0..=65535` in Rel-8 `freqInfo`; `None` means default FDD/TDD duplex offset).
     pub ul_earfcn: Option<u32>,
+    /// UL bandwidth in PRBs (`6`, `15`, `25`, `50`, `75`, `100`, or `0` when omitted/same as DL).
     pub ul_bw_prb: u8,
+    /// `PRACH-ConfigInfo.prach-ConfigIndex` (`0..=63`).
     pub prach_config_index: u8,
+    /// `PRACH-ConfigSIB.rootSequenceIndex` (`0..=837`).
     pub root_seq_index: u16,
+    /// `PRACH-ConfigInfo.highSpeedFlag`.
+    pub high_speed_flag: bool,
+    /// `PRACH-ConfigInfo.zeroCorrelationZoneConfig` (`0..=15`).
     pub zero_correlation_zone: u8,
+    /// `PRACH-ConfigInfo.prach-FreqOffset` (`0..=94`).
+    pub prach_freq_offset: u8,
     pub t300_ms: u16,
     pub t301_ms: u16,
     pub t310_ms: u16,
@@ -469,60 +735,325 @@ pub struct Sib2 {
 }
 
 impl Sib2 {
+    /// Encodes a 3GPP TS 36.331 `BCCH-DL-SCH-Message -> SystemInformation` carrying `SIB2`.
     pub fn encode(&self, out: &mut [u8]) -> LteResult<usize> {
-        let mut w = BitWriter::new(out);
-        // BCCH-DL-SCH tag: c1(0) + systemInformation(0) + sib2 marker(1)
-        w.write_bit(false)?;
-        w.write_bit(false)?;
-        w.write_bit(true)?;
         if let Some(earfcn) = self.ul_earfcn {
-            if earfcn > 262_143 {
+            if earfcn > 65_535 {
                 return Err(LteError::InvalidArg);
             }
-            w.write_bool(true)?;
-            w.write_bits(earfcn as u64, 18)?;
-        } else {
-            w.write_bool(false)?;
         }
-        w.write_constrained_uint(idx_u8(&BW_PRB_TABLE, self.ul_bw_prb)?, 0, 5)?;
-        w.write_constrained_uint(self.prach_config_index as u32, 0, 63)?;
+        if self.prach_config_index > 63
+            || self.root_seq_index > 837
+            || self.zero_correlation_zone > 15
+            || self.prach_freq_offset > 94
+        {
+            return Err(LteError::InvalidArg);
+        }
+        let ul_bw_idx = if self.ul_bw_prb == 0 {
+            None
+        } else {
+            Some(idx_u8(&BW_PRB_TABLE, self.ul_bw_prb)?)
+        };
+
+        let mut w = BitWriter::new(out);
+        // BCCH-DL-SCH-Message: c1(0) -> systemInformation(0)
+        w.write_bit(false)?;
+        w.write_bit(false)?;
+        // SystemInformation.criticalExtensions: systemInformation-r8(0)
+        w.write_bit(false)?;
+        // SystemInformation-r8-IEs: nonCriticalExtension OPTIONAL (absent)
+        w.write_bool(false)?;
+        // sib-TypeAndInfo SEQUENCE (SIZE (1..32)) -> 1 entry
+        w.write_constrained_uint(1, 1, 32)?;
+        // CHOICE (10 root alternatives 0..=9, extensible): ext=0, sib2=0
+        w.write_bit(false)?;
+        w.write_constrained_uint(0, 0, 9)?;
+
+        // SystemInformationBlockType2: ext=0, opt(ac-BarringInfo=0, mbsfn-SubframeConfigList=0)
+        w.write_bit(false)?;
+        w.write_bool(false)?;
+        w.write_bool(false)?;
+
+        // radioResourceConfigCommon (RadioResourceConfigCommonSIB): ext=0
+        w.write_bit(false)?;
+        // 1. rach-ConfigCommon (ext=0)
+        w.write_bit(false)?;
+        // preambleInfo: preamblesGroupAConfig OPTIONAL (absent), numberOfRA-Preambles = n52 (12)
+        w.write_bool(false)?;
+        w.write_constrained_uint(12, 0, 15)?;
+        // powerRampingParameters: dB2 (1), dBm-104 (8)
+        w.write_constrained_uint(1, 0, 3)?;
+        w.write_constrained_uint(8, 0, 15)?;
+        // ra-SupervisionInfo: preambleTransMax=n10 (6), ra-ResponseWindowSize=sf10 (7),
+        // mac-ContentionResolutionTimer=sf48 (5)
+        w.write_constrained_uint(6, 0, 10)?;
+        w.write_constrained_uint(7, 0, 7)?;
+        w.write_constrained_uint(5, 0, 7)?;
+        // maxHARQ-Msg3Tx INTEGER (1..8) -> 4
+        w.write_constrained_uint(4, 1, 8)?;
+
+        // 2. bcch-Config: modificationPeriodCoeff = n2 (0)
+        w.write_constrained_uint(0, 0, 3)?;
+
+        // 3. pcch-Config: defaultPagingCycle = rf128 (2), nB = oneT (2)
+        w.write_constrained_uint(2, 0, 3)?;
+        w.write_constrained_uint(2, 0, 7)?;
+
+        // 4. prach-Config (PRACH-ConfigSIB)
         w.write_constrained_uint(self.root_seq_index as u32, 0, 837)?;
+        w.write_constrained_uint(self.prach_config_index as u32, 0, 63)?;
+        w.write_bool(self.high_speed_flag)?;
         w.write_constrained_uint(self.zero_correlation_zone as u32, 0, 15)?;
+        w.write_constrained_uint(self.prach_freq_offset as u32, 0, 94)?;
+
+        // 5. pdsch-ConfigCommon: referenceSignalPower = 18 dBm (-60..=50), p-b = 0 (0..=3)
+        w.write_constrained_int(18, -60, 50)?;
+        w.write_constrained_uint(0, 0, 3)?;
+
+        // 6. pusch-ConfigCommon
+        w.write_constrained_uint(1, 1, 4)?; // n-SB = 1
+        w.write_bit(false)?; // hoppingMode = interSubFrame
+        w.write_constrained_uint(0, 0, 98)?; // pusch-HoppingOffset = 0
+        w.write_bool(false)?; // enable64QAM = false
+        w.write_bool(false)?; // groupHoppingEnabled = false
+        w.write_constrained_uint(0, 0, 29)?; // groupAssignmentPUSCH = 0
+        w.write_bool(false)?; // sequenceHoppingEnabled = false
+        w.write_constrained_uint(0, 0, 7)?; // cyclicShift = 0
+
+        // 7. pucch-ConfigCommon
+        w.write_constrained_uint(0, 0, 2)?; // deltaPUCCH-Shift = ds1
+        w.write_constrained_uint(1, 0, 98)?; // nRB-CQI = 1
+        w.write_constrained_uint(0, 0, 7)?; // nCS-AN = 0
+        w.write_constrained_uint(12, 0, 2047)?; // n1PUCCH-AN = 12
+
+        // 8. soundingRS-UL-ConfigCommon: release(0)
+        w.write_bit(false)?;
+
+        // 9. uplinkPowerControlCommon
+        w.write_constrained_int(-96, -126, 24)?; // p0-NominalPUSCH
+        w.write_constrained_uint(5, 0, 7)?; // alpha = al08
+        w.write_constrained_int(-117, -127, -96)?; // p0-NominalPUCCH
+        w.write_constrained_uint(1, 0, 2)?; // deltaF-PUCCH-Format1 = deltaF0
+        w.write_constrained_uint(1, 0, 2)?; // deltaF-PUCCH-Format1b = deltaF3
+        w.write_constrained_uint(1, 0, 3)?; // deltaF-PUCCH-Format2 = deltaF0
+        w.write_constrained_uint(1, 0, 2)?; // deltaF-PUCCH-Format2a = deltaF0
+        w.write_constrained_uint(1, 0, 2)?; // deltaF-PUCCH-Format2b = deltaF0
+        w.write_constrained_int(4, -1, 6)?; // deltaPreambleMsg3 = 4
+
+        // 10. ul-CyclicPrefixLength: len1(0)
+        w.write_bit(false)?;
+
+        // ue-TimersAndConstants (ext=0)
+        w.write_bit(false)?;
         w.write_constrained_uint(idx_u16(&T300_T301_TABLE, self.t300_ms)?, 0, 7)?;
         w.write_constrained_uint(idx_u16(&T300_T301_TABLE, self.t301_ms)?, 0, 7)?;
         w.write_constrained_uint(idx_u16(&T310_TABLE, self.t310_ms)?, 0, 6)?;
-        w.write_constrained_uint(idx_u16(&T311_TABLE, self.t311_ms)?, 0, 6)?;
         w.write_constrained_uint(idx_u8(&N310_TABLE, self.n310)?, 0, 7)?;
+        w.write_constrained_uint(idx_u16(&T311_TABLE, self.t311_ms)?, 0, 6)?;
         w.write_constrained_uint(idx_u8(&N311_TABLE, self.n311)?, 0, 7)?;
+
+        // freqInfo: opt(ul-CarrierFreq, ul-Bandwidth)
+        w.write_bool(self.ul_earfcn.is_some())?;
+        w.write_bool(ul_bw_idx.is_some())?;
+        if let Some(earfcn) = self.ul_earfcn {
+            w.write_constrained_uint(earfcn, 0, 65_535)?;
+        }
+        if let Some(bw_i) = ul_bw_idx {
+            w.write_constrained_uint(bw_i, 0, 5)?;
+        }
+        w.write_constrained_uint(1, 1, 32)?; // additionalSpectrumEmission = 1
+
+        // timeAlignmentTimerCommon = infinity(7)
+        w.write_constrained_uint(7, 0, 7)?;
         w.finish()
     }
 
+    /// Decodes a 3GPP TS 36.331 `BCCH-DL-SCH-Message -> SystemInformation` whose first entry is `SIB2`.
     pub fn decode(bytes: &[u8]) -> LteResult<Self> {
         let mut r = BitReader::new(bytes);
-        if r.read_bit()? || r.read_bit()? || !r.read_bit()? {
+        // BCCH-DL-SCH-Message: c1(0) -> systemInformation(0)
+        if r.read_bit()? || r.read_bit()? {
             return Err(LteError::ParseError);
         }
-        let ul_earfcn = if r.read_bool()? {
-            Some(r.read_bits(18)? as u32)
-        } else {
-            None
-        };
-        let ul_bw_prb = BW_PRB_TABLE[r.read_constrained_uint(0, 5)? as usize];
-        let prach_config_index = r.read_constrained_uint(0, 63)? as u8;
+        // SystemInformation.criticalExtensions: systemInformation-r8(0)
+        if r.read_bit()? {
+            return Err(LteError::ParseError);
+        }
+        // SystemInformation-r8-IEs: nonCriticalExtension OPTIONAL
+        let _non_crit_ext = r.read_bool()?;
+        let _sib_count = r.read_constrained_uint(1, 32)?;
+        // First sib-TypeAndInfo CHOICE: ext must be 0 and index 0 == sib2
+        if r.read_bit()? {
+            return Err(LteError::ParseError);
+        }
+        let sib_choice = r.read_constrained_uint(0, 9)?;
+        if sib_choice != 0 {
+            return Err(LteError::ParseError);
+        }
+
+        // SystemInformationBlockType2: ext flag + 2-bit optional bitmap
+        let _sib2_ext = r.read_bit()?;
+        let ac_barring_present = r.read_bool()?;
+        let mbsfn_present = r.read_bool()?;
+
+        // Optional ac-BarringInfo
+        if ac_barring_present {
+            let mo_sig_present = r.read_bool()?;
+            let mo_data_present = r.read_bool()?;
+            let _ac_emerg = r.read_bool()?;
+            if mo_sig_present {
+                // AC-BarringConfig: 4b factor + 3b time + 5b specialAC = 12 bits
+                r.skip_bits(12)?;
+            }
+            if mo_data_present {
+                r.skip_bits(12)?;
+            }
+        }
+
+        // radioResourceConfigCommon (RadioResourceConfigCommonSIB)
+        let rrc_common_ext = r.read_bit()?;
+
+        // 1. rach-ConfigCommon
+        let rach_ext = r.read_bit()?;
+        let group_a_present = r.read_bool()?;
+        let _num_ra_preambles = r.read_constrained_uint(0, 15)?;
+        if group_a_present {
+            let group_a_ext = r.read_bit()?;
+            let _size_group_a = r.read_constrained_uint(0, 14)?;
+            let _msg_size_group_a = r.read_constrained_uint(0, 3)?;
+            let _msg_pwr_off_group_b = r.read_constrained_uint(0, 7)?;
+            if group_a_ext {
+                r.skip_sequence_extensions()?;
+            }
+        }
+        // powerRampingParameters (2b + 4b)
+        r.skip_bits(6)?;
+        // ra-SupervisionInfo: preambleTransMax (0..=10, 4b) + ra-ResponseWindowSize (3b) + mac-ContentionResolutionTimer (3b)
+        let _preamble_trans_max = r.read_constrained_uint(0, 10)?;
+        r.skip_bits(6)?;
+        // maxHARQ-Msg3Tx (1..=8, 3b)
+        let _max_harq_msg3 = r.read_constrained_uint(1, 8)?;
+        if rach_ext {
+            r.skip_sequence_extensions()?;
+        }
+
+        // 2. bcch-Config (2b)
+        r.skip_bits(2)?;
+        // 3. pcch-Config (2b + 3b)
+        r.skip_bits(5)?;
+
+        // 4. prach-Config (PRACH-ConfigSIB)
         let root_seq_index = r.read_constrained_uint(0, 837)? as u16;
+        let prach_config_index = r.read_constrained_uint(0, 63)? as u8;
+        let high_speed_flag = r.read_bool()?;
         let zero_correlation_zone = r.read_constrained_uint(0, 15)? as u8;
+        let prach_freq_offset = r.read_constrained_uint(0, 94)? as u8;
+
+        // 5. pdsch-ConfigCommon: referenceSignalPower (-60..=50 -> 7b), p-b (0..=3 -> 2b)
+        let _ref_sig_pwr = r.read_constrained_int(-60, 50)?;
+        let _p_b = r.read_constrained_uint(0, 3)?;
+
+        // 6. pusch-ConfigCommon:
+        //    n-SB (1..4 -> 2b), hoppingMode (1b), pusch-HoppingOffset (0..98 -> 7b), enable64QAM (1b),
+        //    groupHoppingEnabled (1b), groupAssignmentPUSCH (0..29 -> 5b),
+        //    sequenceHoppingEnabled (1b), cyclicShift (0..7 -> 3b)
+        let _n_sb = r.read_constrained_uint(1, 4)?;
+        let _hop_mode = r.read_bit()?;
+        let _hop_off = r.read_constrained_uint(0, 98)?;
+        let _en_64qam = r.read_bool()?;
+        let _grp_hop = r.read_bool()?;
+        let _grp_assign = r.read_constrained_uint(0, 29)?;
+        let _seq_hop = r.read_bool()?;
+        let _cyc_shift = r.read_constrained_uint(0, 7)?;
+
+        // 7. pucch-ConfigCommon:
+        //    deltaPUCCH-Shift (0..2 -> 2b), nRB-CQI (0..98 -> 7b), nCS-AN (0..7 -> 3b), n1PUCCH-AN (0..2047 -> 11b)
+        let _delta_pucch = r.read_constrained_uint(0, 2)?;
+        let _n_rb_cqi = r.read_constrained_uint(0, 98)?;
+        let _n_cs_an = r.read_constrained_uint(0, 7)?;
+        let _n1_pucch = r.read_constrained_uint(0, 2047)?;
+
+        // 8. soundingRS-UL-ConfigCommon: CHOICE { release(0), setup(1) }
+        if r.read_bit()? {
+            // setup: srs-MaxUpPts opt (1b) + srs-BandwidthConfig (3b) + srs-SubframeConfig (4b)
+            // + ackNackSRS-SimultaneousTransmission (1b) (srs-MaxUpPts is 1-value enum -> 0 bits)
+            r.skip_bits(9)?;
+        }
+
+        // 9. uplinkPowerControlCommon:
+        //    p0-NominalPUSCH (-126..24 -> 8b), alpha (0..7 -> 3b), p0-NominalPUCCH (-127..-96 -> 5b),
+        //    deltaFList-PUCCH (5 fields: 0..2, 0..2, 0..3, 0..2, 0..2), deltaPreambleMsg3 (-1..6 -> 3b)
+        let _p0_pusch = r.read_constrained_int(-126, 24)?;
+        let _alpha = r.read_constrained_uint(0, 7)?;
+        let _p0_pucch = r.read_constrained_int(-127, -96)?;
+        let _df1 = r.read_constrained_uint(0, 2)?;
+        let _df1b = r.read_constrained_uint(0, 2)?;
+        let _df2 = r.read_constrained_uint(0, 3)?;
+        let _df2a = r.read_constrained_uint(0, 2)?;
+        let _df2b = r.read_constrained_uint(0, 2)?;
+        let _delta_msg3 = r.read_constrained_int(-1, 6)?;
+
+        // 10. ul-CyclicPrefixLength (1b)
+        let _ul_cp = r.read_bit()?;
+
+        if rrc_common_ext {
+            r.skip_sequence_extensions()?;
+        }
+
+        // ue-TimersAndConstants (extensible SEQUENCE)
+        let timers_ext = r.read_bit()?;
         let t300_ms = T300_T301_TABLE[r.read_constrained_uint(0, 7)? as usize];
         let t301_ms = T300_T301_TABLE[r.read_constrained_uint(0, 7)? as usize];
         let t310_ms = T310_TABLE[r.read_constrained_uint(0, 6)? as usize];
-        let t311_ms = T311_TABLE[r.read_constrained_uint(0, 6)? as usize];
         let n310 = N310_TABLE[r.read_constrained_uint(0, 7)? as usize];
+        let t311_ms = T311_TABLE[r.read_constrained_uint(0, 6)? as usize];
         let n311 = N311_TABLE[r.read_constrained_uint(0, 7)? as usize];
+        if timers_ext {
+            r.skip_sequence_extensions()?;
+        }
+
+        // freqInfo
+        let ul_freq_present = r.read_bool()?;
+        let ul_bw_present = r.read_bool()?;
+        let ul_earfcn = if ul_freq_present {
+            Some(r.read_constrained_uint(0, 65_535)?)
+        } else {
+            None
+        };
+        let ul_bw_prb = if ul_bw_present {
+            BW_PRB_TABLE[r.read_constrained_uint(0, 5)? as usize]
+        } else {
+            0
+        };
+        let _add_spec_emission = r.read_constrained_uint(1, 32)?;
+
+        // Optional mbsfn-SubframeConfigList
+        if mbsfn_present {
+            let mbsfn_count = r.read_constrained_uint(1, 8)? as usize;
+            for _ in 0..mbsfn_count {
+                let _period = r.read_constrained_uint(0, 5)?;
+                let _offset = r.read_constrained_uint(0, 7)?;
+                if !r.read_bit()? {
+                    // oneFrame BIT STRING (SIZE(6))
+                    r.skip_bits(6)?;
+                } else {
+                    // fourFrames BIT STRING (SIZE(24))
+                    r.skip_bits(24)?;
+                }
+            }
+        }
+
+        // timeAlignmentTimerCommon (0..=7 -> 3b)
+        let _tat = r.read_constrained_uint(0, 7)?;
+
         Ok(Self {
             ul_earfcn,
             ul_bw_prb,
             prach_config_index,
             root_seq_index,
+            high_speed_flag,
             zero_correlation_zone,
+            prach_freq_offset,
             t300_ms,
             t301_ms,
             t310_ms,
@@ -641,7 +1172,7 @@ impl RrcConnectionRequest {
     }
 }
 
-/// `DL-CCCH-Message` carrying `RRCConnectionSetup`.
+/// `DL-CCCH-Message` carrying `RRCConnectionSetup` (TS 36.331 `c1`/`criticalExtensions` framing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RrcConnectionSetup {
     pub rrc_transaction_id: u8,
@@ -657,10 +1188,16 @@ impl RrcConnectionSetup {
             return Err(LteError::InvalidArg);
         }
         let mut w = BitWriter::new(out);
-        // DL-CCCH c1(0) + rrcConnectionSetup(3 -> 11)
+        // DL-CCCH-MessageType: c1(0) + rrcConnectionSetup(3)
         w.write_bit(false)?;
         w.write_bits(3, 2)?;
+        // rrc-TransactionIdentifier (0..=3)
         w.write_constrained_uint(self.rrc_transaction_id as u32, 0, 3)?;
+        // criticalExtensions: c1(0) + rrcConnectionSetup-r8(0 out of 8)
+        w.write_bit(false)?;
+        w.write_bits(0, 3)?;
+        // rrcConnectionSetup-r8-IEs: nonCriticalExtension OPTIONAL (absent)
+        w.write_bool(false)?;
         w.write_bits(self.srb1_t_poll_retransmit_ms as u64, 10)?;
         w.write_bits(self.srb1_t_reordering_ms as u64, 8)?;
         w.write_bits(self.srb1_max_retx_threshold as u64, 5)?;
@@ -679,6 +1216,10 @@ impl RrcConnectionSetup {
             return Err(LteError::ParseError);
         }
         let rrc_transaction_id = r.read_constrained_uint(0, 3)? as u8;
+        if r.read_bit()? || r.read_bits(3)? != 0 {
+            return Err(LteError::ParseError);
+        }
+        let _non_crit_ext = r.read_bool()?;
         let srb1_t_poll_retransmit_ms = r.read_bits(10)? as u16;
         let srb1_t_reordering_ms = r.read_bits(8)? as u16;
         let srb1_max_retx_threshold = r.read_bits(5)? as u8;
@@ -730,19 +1271,19 @@ impl NasContainer {
     }
 }
 
-// DL-DCCH message tags (4 bits after c1=0).
+// DL-DCCH message tags (4 bits after c1=0, TS 36.331 §6.2.1).
+const DL_DCCH_DL_INFO_TRANSFER: u64 = 1;
 const DL_DCCH_RECONFIG: u64 = 4;
 const DL_DCCH_RELEASE: u64 = 5;
 const DL_DCCH_SECURITY_MODE_CMD: u64 = 6;
-const DL_DCCH_DL_INFO_TRANSFER: u64 = 1;
 
-// UL-DCCH message tags (4 bits after c1=0).
-const UL_DCCH_SETUP_COMPLETE: u64 = 4;
+// UL-DCCH message tags (4 bits after c1=0, TS 36.331 §6.2.1).
 const UL_DCCH_RECONFIG_COMPLETE: u64 = 2;
+const UL_DCCH_SETUP_COMPLETE: u64 = 4;
 const UL_DCCH_SECURITY_MODE_COMPLETE: u64 = 5;
 const UL_DCCH_UL_INFO_TRANSFER: u64 = 9;
 
-/// `UL-DCCH-Message`: `RRCConnectionSetupComplete`.
+/// `UL-DCCH-Message`: `RRCConnectionSetupComplete` (exact TS 36.331 §6.2.2 UPER layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RrcConnectionSetupComplete {
     pub rrc_transaction_id: u8,
@@ -759,9 +1300,16 @@ impl RrcConnectionSetupComplete {
             return Err(LteError::InvalidArg);
         }
         let mut w = BitWriter::new(out);
+        // UL-DCCH: c1(0) + rrcConnectionSetupComplete(4)
         w.write_bit(false)?;
         w.write_bits(UL_DCCH_SETUP_COMPLETE, 4)?;
         w.write_constrained_uint(self.rrc_transaction_id as u32, 0, 3)?;
+        // criticalExtensions: c1(0) + rrcConnectionSetupComplete-r8(0 out of 4)
+        w.write_bit(false)?;
+        w.write_bits(0, 2)?;
+        // RRCConnectionSetupComplete-r8-IEs optional bitmap: registeredMME=0, nonCriticalExtension=0
+        w.write_bool(false)?;
+        w.write_bool(false)?;
         w.write_constrained_uint(self.selected_plmn_identity as u32, 1, MAX_PLMN_LIST as u32)?;
         w.write_octet_string(self.dedicated_info_nas.as_slice())?;
         w.finish()
@@ -773,7 +1321,27 @@ impl RrcConnectionSetupComplete {
             return Err(LteError::ParseError);
         }
         let rrc_transaction_id = r.read_constrained_uint(0, 3)? as u8;
+        if r.read_bit()? || r.read_bits(2)? != 0 {
+            return Err(LteError::ParseError);
+        }
+        let registered_mme_present = r.read_bool()?;
+        let _non_crit_ext = r.read_bool()?;
         let selected_plmn_identity = r.read_constrained_uint(1, MAX_PLMN_LIST as u32)? as u8;
+        if registered_mme_present {
+            // RegisteredMME: plmn-Identity OPTIONAL (1b) + mmegi (16b) + mmec (8b)
+            if r.read_bool()? {
+                if r.read_bool()? {
+                    for _ in 0..3 {
+                        let _ = r.read_constrained_uint(0, 9)?;
+                    }
+                }
+                let mnc_len = if r.read_bool()? { 3 } else { 2 };
+                for _ in 0..mnc_len {
+                    let _ = r.read_constrained_uint(0, 9)?;
+                }
+            }
+            r.skip_bits(24)?;
+        }
         let mut dedicated_info_nas = NasContainer::default();
         dedicated_info_nas.len = r.read_octet_string(&mut dedicated_info_nas.data)?;
         Ok(Self {
@@ -784,7 +1352,7 @@ impl RrcConnectionSetupComplete {
     }
 }
 
-/// `DL-DCCH-Message`: `SecurityModeCommand` (AS security activation).
+/// `DL-DCCH-Message`: `SecurityModeCommand` (exact TS 36.331 §6.2.2 UPER layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RrcSecurityModeCommand {
     pub rrc_transaction_id: u8,
@@ -798,11 +1366,23 @@ impl RrcSecurityModeCommand {
             return Err(LteError::InvalidArg);
         }
         let mut w = BitWriter::new(out);
+        // DL-DCCH: c1(0) + securityModeCommand(6)
         w.write_bit(false)?;
         w.write_bits(DL_DCCH_SECURITY_MODE_CMD, 4)?;
         w.write_constrained_uint(self.rrc_transaction_id as u32, 0, 3)?;
-        w.write_constrained_uint(self.cipher_algo as u32, 0, 3)?;
-        w.write_constrained_uint(self.integrity_algo as u32, 0, 3)?;
+        // criticalExtensions: c1(0) + securityModeCommand-r8(0 out of 4)
+        w.write_bit(false)?;
+        w.write_bits(0, 2)?;
+        // SecurityModeCommand-r8-IEs: nonCriticalExtension OPTIONAL (absent)
+        w.write_bool(false)?;
+        // SecurityConfigSMC: ext=0
+        w.write_bit(false)?;
+        // SecurityAlgorithmConfig: cipheringAlgorithm (ext=0 + 3b root 0..=7),
+        // integrityProtAlgorithm (ext=0 + 3b root 0..=7)
+        w.write_bit(false)?;
+        w.write_constrained_uint(self.cipher_algo as u32, 0, 7)?;
+        w.write_bit(false)?;
+        w.write_constrained_uint(self.integrity_algo as u32, 0, 7)?;
         w.finish()
     }
 
@@ -812,9 +1392,20 @@ impl RrcSecurityModeCommand {
             return Err(LteError::ParseError);
         }
         let rrc_transaction_id = r.read_constrained_uint(0, 3)? as u8;
+        if r.read_bit()? || r.read_bits(2)? != 0 {
+            return Err(LteError::ParseError);
+        }
+        let _non_crit_ext = r.read_bool()?;
+        let _smc_ext = r.read_bit()?;
+        if r.read_bit()? {
+            return Err(LteError::Unsupported);
+        }
         let cipher_algo =
-            CipherAlgo::from_u8(r.read_constrained_uint(0, 3)? as u8).ok_or(LteError::ParseError)?;
-        let integrity_algo = IntegrityAlgo::from_u8(r.read_constrained_uint(0, 3)? as u8)
+            CipherAlgo::from_u8(r.read_constrained_uint(0, 7)? as u8).ok_or(LteError::ParseError)?;
+        if r.read_bit()? {
+            return Err(LteError::Unsupported);
+        }
+        let integrity_algo = IntegrityAlgo::from_u8(r.read_constrained_uint(0, 7)? as u8)
             .ok_or(LteError::ParseError)?;
         Ok(Self {
             rrc_transaction_id,
@@ -824,7 +1415,7 @@ impl RrcSecurityModeCommand {
     }
 }
 
-/// `UL-DCCH-Message`: `SecurityModeComplete`.
+/// `UL-DCCH-Message`: `SecurityModeComplete` (exact TS 36.331 §6.2.2 UPER layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RrcSecurityModeComplete {
     pub rrc_transaction_id: u8,
@@ -836,9 +1427,13 @@ impl RrcSecurityModeComplete {
             return Err(LteError::InvalidArg);
         }
         let mut w = BitWriter::new(out);
+        // UL-DCCH: c1(0) + securityModeComplete(5)
         w.write_bit(false)?;
         w.write_bits(UL_DCCH_SECURITY_MODE_COMPLETE, 4)?;
         w.write_constrained_uint(self.rrc_transaction_id as u32, 0, 3)?;
+        // criticalExtensions: securityModeComplete-r8(0) + nonCriticalExtension OPTIONAL (0)
+        w.write_bit(false)?;
+        w.write_bool(false)?;
         w.finish()
     }
 
@@ -847,9 +1442,12 @@ impl RrcSecurityModeComplete {
         if r.read_bit()? || r.read_bits(4)? != UL_DCCH_SECURITY_MODE_COMPLETE {
             return Err(LteError::ParseError);
         }
-        Ok(Self {
-            rrc_transaction_id: r.read_constrained_uint(0, 3)? as u8,
-        })
+        let rrc_transaction_id = r.read_constrained_uint(0, 3)? as u8;
+        if r.read_bit()? {
+            return Err(LteError::ParseError);
+        }
+        let _non_crit_ext = r.read_bool()?;
+        Ok(Self { rrc_transaction_id })
     }
 }
 
@@ -863,7 +1461,7 @@ pub struct DrbToAddMod {
     pub logical_channel_id: u8,
 }
 
-/// `DL-DCCH-Message`: `RRCConnectionReconfiguration`.
+/// `DL-DCCH-Message`: `RRCConnectionReconfiguration` (TS 36.331 `c1`/`criticalExtensions` framing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RrcConnectionReconfiguration {
     pub rrc_transaction_id: u8,
@@ -877,9 +1475,13 @@ impl RrcConnectionReconfiguration {
             return Err(LteError::InvalidArg);
         }
         let mut w = BitWriter::new(out);
+        // DL-DCCH: c1(0) + rrcConnectionReconfiguration(4)
         w.write_bit(false)?;
         w.write_bits(DL_DCCH_RECONFIG, 4)?;
         w.write_constrained_uint(self.rrc_transaction_id as u32, 0, 3)?;
+        // criticalExtensions: c1(0) + rrcConnectionReconfiguration-r8(0 out of 8)
+        w.write_bit(false)?;
+        w.write_bits(0, 3)?;
         if let Some(drb) = self.drb_to_add {
             if drb.drb_id == 0 || drb.drb_id > 32 || drb.eps_bearer_id > 15 {
                 return Err(LteError::InvalidArg);
@@ -911,6 +1513,9 @@ impl RrcConnectionReconfiguration {
             return Err(LteError::ParseError);
         }
         let rrc_transaction_id = r.read_constrained_uint(0, 3)? as u8;
+        if r.read_bit()? || r.read_bits(3)? != 0 {
+            return Err(LteError::ParseError);
+        }
         let drb_to_add = if r.read_bool()? {
             Some(DrbToAddMod {
                 eps_bearer_id: r.read_constrained_uint(0, 15)? as u8,
@@ -934,7 +1539,7 @@ impl RrcConnectionReconfiguration {
     }
 }
 
-/// `UL-DCCH-Message`: `RRCConnectionReconfigurationComplete`.
+/// `UL-DCCH-Message`: `RRCConnectionReconfigurationComplete` (exact TS 36.331 §6.2.2 UPER layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RrcConnectionReconfigurationComplete {
     pub rrc_transaction_id: u8,
@@ -946,9 +1551,13 @@ impl RrcConnectionReconfigurationComplete {
             return Err(LteError::InvalidArg);
         }
         let mut w = BitWriter::new(out);
+        // UL-DCCH: c1(0) + rrcConnectionReconfigurationComplete(2)
         w.write_bit(false)?;
         w.write_bits(UL_DCCH_RECONFIG_COMPLETE, 4)?;
         w.write_constrained_uint(self.rrc_transaction_id as u32, 0, 3)?;
+        // criticalExtensions: r8(0) + nonCriticalExtension OPTIONAL (0)
+        w.write_bit(false)?;
+        w.write_bool(false)?;
         w.finish()
     }
 
@@ -957,9 +1566,12 @@ impl RrcConnectionReconfigurationComplete {
         if r.read_bit()? || r.read_bits(4)? != UL_DCCH_RECONFIG_COMPLETE {
             return Err(LteError::ParseError);
         }
-        Ok(Self {
-            rrc_transaction_id: r.read_constrained_uint(0, 3)? as u8,
-        })
+        let rrc_transaction_id = r.read_constrained_uint(0, 3)? as u8;
+        if r.read_bit()? {
+            return Err(LteError::ParseError);
+        }
+        let _non_crit_ext = r.read_bool()?;
+        Ok(Self { rrc_transaction_id })
     }
 }
 
@@ -983,7 +1595,7 @@ impl ReleaseCause {
     }
 }
 
-/// `DL-DCCH-Message`: `RRCConnectionRelease`.
+/// `DL-DCCH-Message`: `RRCConnectionRelease` (exact TS 36.331 §6.2.2 UPER layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RrcConnectionRelease {
     pub rrc_transaction_id: u8,
@@ -996,10 +1608,20 @@ impl RrcConnectionRelease {
             return Err(LteError::InvalidArg);
         }
         let mut w = BitWriter::new(out);
+        // DL-DCCH: c1(0) + rrcConnectionRelease(5)
         w.write_bit(false)?;
         w.write_bits(DL_DCCH_RELEASE, 4)?;
         w.write_constrained_uint(self.rrc_transaction_id as u32, 0, 3)?;
-        w.write_constrained_uint(self.release_cause as u32, 0, 2)?;
+        // criticalExtensions: c1(0) + rrcConnectionRelease-r8(0 out of 4)
+        w.write_bit(false)?;
+        w.write_bits(0, 2)?;
+        // RRCConnectionRelease-r8-IEs optional bitmap:
+        // redirectedCarrierInfo, idleModeMobilityControlInfo, nonCriticalExtension
+        w.write_bool(false)?;
+        w.write_bool(false)?;
+        w.write_bool(false)?;
+        // releaseCause ENUMERATED (4 values: 0..=3)
+        w.write_constrained_uint(self.release_cause as u32, 0, 3)?;
         w.finish()
     }
 
@@ -1008,14 +1630,21 @@ impl RrcConnectionRelease {
         if r.read_bit()? || r.read_bits(4)? != DL_DCCH_RELEASE {
             return Err(LteError::ParseError);
         }
+        let rrc_transaction_id = r.read_constrained_uint(0, 3)? as u8;
+        if r.read_bit()? || r.read_bits(2)? != 0 {
+            return Err(LteError::ParseError);
+        }
+        // Optional bitmap (3 bits); optional redirection/mobility IEs follow releaseCause
+        r.skip_bits(3)?;
+        let release_cause = ReleaseCause::from_idx(r.read_constrained_uint(0, 3)?)?;
         Ok(Self {
-            rrc_transaction_id: r.read_constrained_uint(0, 3)? as u8,
-            release_cause: ReleaseCause::from_idx(r.read_constrained_uint(0, 2)?)?,
+            rrc_transaction_id,
+            release_cause,
         })
     }
 }
 
-/// `DL-DCCH-Message`: `DLInformationTransfer` carrying a NAS PDU.
+/// `DL-DCCH-Message`: `DLInformationTransfer` carrying a NAS PDU (exact TS 36.331 §6.2.2 UPER).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DlInformationTransfer {
     pub rrc_transaction_id: u8,
@@ -1028,9 +1657,17 @@ impl DlInformationTransfer {
             return Err(LteError::InvalidArg);
         }
         let mut w = BitWriter::new(out);
+        // DL-DCCH: c1(0) + dlInformationTransfer(1)
         w.write_bit(false)?;
         w.write_bits(DL_DCCH_DL_INFO_TRANSFER, 4)?;
         w.write_constrained_uint(self.rrc_transaction_id as u32, 0, 3)?;
+        // criticalExtensions: c1(0) + dlInformationTransfer-r8(0 out of 4)
+        w.write_bit(false)?;
+        w.write_bits(0, 2)?;
+        // DLInformationTransfer-r8-IEs: nonCriticalExtension OPTIONAL (absent)
+        w.write_bool(false)?;
+        // dedicatedInfoType CHOICE (3 alternatives): dedicatedInfoNAS(0)
+        w.write_constrained_uint(0, 0, 2)?;
         w.write_octet_string(self.dedicated_info_nas.as_slice())?;
         w.finish()
     }
@@ -1041,6 +1678,13 @@ impl DlInformationTransfer {
             return Err(LteError::ParseError);
         }
         let rrc_transaction_id = r.read_constrained_uint(0, 3)? as u8;
+        if r.read_bit()? || r.read_bits(2)? != 0 {
+            return Err(LteError::ParseError);
+        }
+        let _non_crit_ext = r.read_bool()?;
+        if r.read_constrained_uint(0, 2)? != 0 {
+            return Err(LteError::Unsupported);
+        }
         let mut dedicated_info_nas = NasContainer::default();
         dedicated_info_nas.len = r.read_octet_string(&mut dedicated_info_nas.data)?;
         Ok(Self {
@@ -1050,7 +1694,7 @@ impl DlInformationTransfer {
     }
 }
 
-/// `UL-DCCH-Message`: `ULInformationTransfer` carrying a NAS PDU.
+/// `UL-DCCH-Message`: `ULInformationTransfer` carrying a NAS PDU (exact TS 36.331 §6.2.2 UPER).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UlInformationTransfer {
     pub dedicated_info_nas: NasContainer,
@@ -1059,8 +1703,16 @@ pub struct UlInformationTransfer {
 impl UlInformationTransfer {
     pub fn encode(&self, out: &mut [u8]) -> LteResult<usize> {
         let mut w = BitWriter::new(out);
+        // UL-DCCH: c1(0) + ulInformationTransfer(9)
         w.write_bit(false)?;
         w.write_bits(UL_DCCH_UL_INFO_TRANSFER, 4)?;
+        // criticalExtensions: c1(0) + ulInformationTransfer-r8(0 out of 4)
+        w.write_bit(false)?;
+        w.write_bits(0, 2)?;
+        // ULInformationTransfer-r8-IEs: nonCriticalExtension OPTIONAL (absent)
+        w.write_bool(false)?;
+        // dedicatedInfoType CHOICE (3 alternatives): dedicatedInfoNAS(0)
+        w.write_constrained_uint(0, 0, 2)?;
         w.write_octet_string(self.dedicated_info_nas.as_slice())?;
         w.finish()
     }
@@ -1069,6 +1721,13 @@ impl UlInformationTransfer {
         let mut r = BitReader::new(bytes);
         if r.read_bit()? || r.read_bits(4)? != UL_DCCH_UL_INFO_TRANSFER {
             return Err(LteError::ParseError);
+        }
+        if r.read_bit()? || r.read_bits(2)? != 0 {
+            return Err(LteError::ParseError);
+        }
+        let _non_crit_ext = r.read_bool()?;
+        if r.read_constrained_uint(0, 2)? != 0 {
+            return Err(LteError::Unsupported);
         }
         let mut dedicated_info_nas = NasContainer::default();
         dedicated_info_nas.len = r.read_octet_string(&mut dedicated_info_nas.data)?;

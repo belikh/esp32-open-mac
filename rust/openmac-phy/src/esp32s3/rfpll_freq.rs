@@ -19,13 +19,22 @@ use crate::__phy_s3_printf;
 // 1. Hardware Frequency Memory & Sequencer Control (from phy_hw_freq.o)
 // ==========================================================================
 
+/// Maximum hardware-register poll iterations before aborting a busy wait.
+const HW_BUSY_SPIN_LIMIT: u32 = 100_000;
+
 #[cfg_attr(
     all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3),
     no_mangle
 )]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 pub unsafe extern "C" fn wait_freq_set_busy() {
-    while (read32(0x6000_e168) as i32) < 0 {}
+    let mut spins = 0u32;
+    while (read32(0x6000_e168) as i32) < 0 {
+        spins += 1;
+        if spins >= HW_BUSY_SPIN_LIMIT {
+            break;
+        }
+    }
 }
 
 #[cfg_attr(
@@ -498,11 +507,11 @@ pub unsafe extern "C" fn set_chan_freq_sw_start(a: u8, b: i16, c: u8) {
 
     let mut retry = 3u8;
     while retry != 0 {
-        while (read32(0x6000_e168) as i32) < 0 {}
+        wait_freq_set_busy();
         set_bits32(0x6000_e0c4, 0x0000_0100);
         clear_bits32(0x6000_e0c4, 0x0000_0100);
         delay_us(1);
-        while (read32(0x6000_e168) as i32) < 0 {}
+        wait_freq_set_busy();
         let cur = (read32(0x6000_e170) >> 17) & 0x7f;
         if cur == (a as u32) {
             break;
@@ -549,14 +558,15 @@ pub unsafe extern "C" fn write_rfpll_sdm(sdm: *const u8) {
     no_mangle
 )]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
-pub unsafe extern "C" fn wait_rfpll_cal_end() {
+pub unsafe extern "C" fn wait_rfpll_cal_end() -> bool {
     let rm = rom().i2c_readReg_Mask.unwrap();
     for _ in 0..100u8 {
         delay_us(20);
         if rm(98, 1, 7, 1, 1) != 0 {
-            break;
+            return true;
         }
     }
+    false
 }
 
 #[cfg_attr(
@@ -805,7 +815,7 @@ pub unsafe extern "C" fn set_rfpll_freq(a: u8, freq: u16, off: i16, sdm: *mut u8
     rfpll_set_freq(freq, a, off, sdm as *mut i8);
     write_rfpll_sdm(sdm);
     restart_cal();
-    wait_rfpll_cal_end();
+    let _ = wait_rfpll_cal_end();
     delay_us(5);
     let _ = rfpll_cap_init_cal();
 }
@@ -983,8 +993,13 @@ pub unsafe extern "C" fn get_pll_ref_code() {}
 )]
 pub unsafe extern "C" fn wait_hw_freq_busy() {
     let mut waited = 0u8;
+    let mut spins = 0u32;
     while (read32(0x6000_e168) as i32) < 0 {
         waited = 1;
+        spins += 1;
+        if spins >= HW_BUSY_SPIN_LIMIT {
+            break;
+        }
     }
     if waited != 0 {
         delay_us(50);
