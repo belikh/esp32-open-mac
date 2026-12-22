@@ -1,0 +1,15 @@
+[package]
+name = "openmac-metering"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room no_std utility-metering protocol codecs (EN 13757-4 W-MBus and Dutch P1/DSMR v4/v5)"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+
+[dependencies]

@@ -33,6 +33,12 @@ members = [
     "rust/openmac-pager",
     "rust/openmac-dmx",
     "rust/openmac-ir",
+    "rust/openmac-beacon",
+    "rust/openmac-timesig",
+    "rust/openmac-adsb-client",
+    "rust/openmac-metering",
+    "rust/openmac-building-rf",
+    "rust/openmac-components",
 ]
 
 [profile.release]

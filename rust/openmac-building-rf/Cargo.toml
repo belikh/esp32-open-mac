@@ -1,0 +1,17 @@
+[package]
+name = "openmac-building-rf"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room no_std building-automation RF codecs (Somfy RTS, CAME, Dooya, EnOcean ERP1, KNX-RF/eNet)"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+# Off by default: gates every RF transmit/encode path for laboratory use only.
+tx-lab = []
+
+[dependencies]
