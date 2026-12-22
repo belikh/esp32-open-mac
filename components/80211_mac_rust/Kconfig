@@ -1,2 +1,23 @@
 # OpenMAC 802.11 Rust MAC component
 # The unified Rust MAC stack (librust_crate.a) is always built and linked.
+
+menu "OpenMAC SDR & LTE Lab Options"
+
+    config OPENMAC_RESERVE_ALL_BANKS
+        bool "Reserve all three 64 KiB SRAM dump/DAC banks (192 KiB)"
+        default n
+        depends on IDF_TARGET_ESP32S3
+        help
+            Forwards the reserve-all-banks Cargo feature to openmac-firmware
+            (0x3fcb_0000..0x3fce_0000) for continuous 3-bank TDD TX/RX ping-pong.
+
+    config OPENMAC_TX_LAB
+        bool "Enable tx-lab shielded/cabled RF transmit feature"
+        default n
+        depends on IDF_TARGET_ESP32S3
+        help
+            Forwards tx-lab to openmac-firmware (openmac-sdr/tx-lab,
+            openmac-lte/tx-lab, and openmac-app/tx-lab). Hardware emission
+            remains gated at runtime by TxPermit.
+
+endmenu
