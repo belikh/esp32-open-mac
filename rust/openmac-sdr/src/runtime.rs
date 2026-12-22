@@ -662,7 +662,10 @@ mod device {
             let c16 = slice::from_raw_parts_mut(c16_ptr, fft_n);
             let db = slice::from_raw_parts_mut(db_ptr, fft_n);
             for i in 0..fft_n {
-                c16[i] = C16::from_iq_sample(IqSample::from_raw(bank_ptr.add(i).read_volatile()));
+                let mut s = IqSample::from_raw(bank_ptr.add(i).read_volatile());
+                // ESP32-S3 DUMP_CONFIG_IQ hardware conjugates Q (R = -1); negate to report true RF sign.
+                s.q = s.q.saturating_neg();
+                c16[i] = C16::from_iq_sample(s);
             }
             let dc = remove_dc_offset(c16);
             if let Some(edge) = detect_burst_edge(c16, rate, 100) {
@@ -703,6 +706,37 @@ mod device {
                         (peak_db.unsigned_abs() % 10) as c_int,
                         peak_hz as c_int,
                     );
+                    if rate.hz() >= 12_000_000 {
+                        let mut neg5_db = i16::MIN;
+                        let mut pos5_db = i16::MIN;
+                        for (i, &v) in db.iter().enumerate() {
+                            let f = bin_freq_offset_hz(i, fft_n, rate.hz());
+                            if (-6_000_000..=-4_000_000).contains(&f) && v > neg5_db {
+                                neg5_db = v;
+                            } else if (4_000_000..=6_000_000).contains(&f) && v > pos5_db {
+                                pos5_db = v;
+                            }
+                        }
+                        if neg5_db > i16::MIN && pos5_db > i16::MIN {
+                            let neg5_dbc = neg5_db.saturating_sub(peak_db);
+                            let pos5_dbc = pos5_db.saturating_sub(peak_db);
+                            let snr_x10 = peak_db.saturating_sub(floor);
+                            printf(
+                                c"sdr zoh: neg5=%d.%d dBFS (%d.%d dBc) pos5=%d.%d dBFS (%d.%d dBc) snr=%d.%d dB\n"
+                                    .as_ptr(),
+                                (neg5_db / 10) as c_int,
+                                (neg5_db.unsigned_abs() % 10) as c_int,
+                                (neg5_dbc / 10) as c_int,
+                                (neg5_dbc.unsigned_abs() % 10) as c_int,
+                                (pos5_db / 10) as c_int,
+                                (pos5_db.unsigned_abs() % 10) as c_int,
+                                (pos5_dbc / 10) as c_int,
+                                (pos5_dbc.unsigned_abs() % 10) as c_int,
+                                (snr_x10 / 10) as c_int,
+                                (snr_x10.unsigned_abs() % 10) as c_int,
+                            );
+                        }
+                    }
                     let mut spark = [0u8; 33];
                     let levels = b" .:-=+*#%@";
                     let step = fft_n / 32;

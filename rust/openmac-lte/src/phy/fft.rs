@@ -380,3 +380,306 @@ pub fn ofdm_mod_slot(
     }
     Ok(())
 }
+
+/// Precomputed 7-bit reversal permutation for `128`-point FFT/IFFT (internal DRAM on Xtensa).
+
+/// Precomputed Q15 twiddle factors `e^(+j 2 pi k / 128)` for `k = 0..64` (internal DRAM on Xtensa).
+#[cfg_attr(target_arch = "xtensa", link_section = ".dram0.data")]
+static TWIDDLE_128_Q15: [(i16, i16); 64] = [
+    (32767, 0),
+    (32728, 1608),
+    (32609, 3212),
+    (32412, 4808),
+    (32137, 6393),
+    (31785, 7962),
+    (31356, 9512),
+    (30852, 11039),
+    (30273, 12539),
+    (29621, 14010),
+    (28898, 15446),
+    (28105, 16846),
+    (27245, 18204),
+    (26319, 19519),
+    (25329, 20787),
+    (24279, 22005),
+    (23170, 23170),
+    (22005, 24279),
+    (20787, 25329),
+    (19519, 26319),
+    (18204, 27245),
+    (16846, 28105),
+    (15446, 28898),
+    (14010, 29621),
+    (12539, 30273),
+    (11039, 30852),
+    (9512, 31356),
+    (7962, 31785),
+    (6393, 32137),
+    (4808, 32412),
+    (3212, 32609),
+    (1608, 32728),
+    (0, 32767),
+    (-1608, 32728),
+    (-3212, 32609),
+    (-4808, 32412),
+    (-6393, 32137),
+    (-7962, 31785),
+    (-9512, 31356),
+    (-11039, 30852),
+    (-12539, 30273),
+    (-14010, 29621),
+    (-15446, 28898),
+    (-16846, 28105),
+    (-18204, 27245),
+    (-19519, 26319),
+    (-20787, 25329),
+    (-22005, 24279),
+    (-23170, 23170),
+    (-24279, 22005),
+    (-25329, 20787),
+    (-26319, 19519),
+    (-27245, 18204),
+    (-28105, 16846),
+    (-28898, 15446),
+    (-29621, 14010),
+    (-30273, 12539),
+    (-30852, 11039),
+    (-31356, 9512),
+    (-31785, 7962),
+    (-32137, 6393),
+    (-32412, 4808),
+    (-32609, 3212),
+    (-32728, 1608),
+];
+
+/// Exact 56 non-trivial bit-reversal swap pairs `(i, j)` with `i < j` for `N = 128` (`.dram0.data`).
+#[cfg_attr(target_arch = "xtensa", link_section = ".dram0.data")]
+static BITREV_SWAPS_128: [(u8, u8); 56] = [
+    (1, 64), (2, 32), (3, 96), (4, 16), (5, 80), (6, 48), (7, 112), (9, 72),
+    (10, 40), (11, 104), (12, 24), (13, 88), (14, 56), (15, 120), (17, 68), (18, 36),
+    (19, 100), (21, 84), (22, 52), (23, 116), (25, 76), (26, 44), (27, 108), (29, 92),
+    (30, 60), (31, 124), (33, 66), (35, 98), (37, 82), (38, 50), (39, 114), (41, 74),
+    (43, 106), (45, 90), (46, 58), (47, 122), (49, 70), (51, 102), (53, 86), (55, 118),
+    (57, 78), (59, 110), (61, 94), (63, 126), (67, 97), (69, 81), (71, 113), (75, 105),
+    (77, 89), (79, 121), (83, 101), (87, 117), (91, 109), (95, 125), (103, 115), (111, 123),
+];
+
+/// Fast fixed-point Q15 `128`-point inverse FFT in place (branchless 56-pair bit-reversal,
+/// fused zero-multiply Stages 1+2, specialised Stage 3 (`sqrt(2)/2`), twiddle-hoisted Stages 4..=7
+/// with **Xtensa MAC16 packed butterflies** on ESP32-S3, `.dram0.data` LUTs, `.iram1.openmac`).
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
+pub fn ifft_128_q15(buf: &mut [(i16, i16); 128]) {
+    unsafe {
+        let bp = buf.as_mut_ptr();
+        let tw = TWIDDLE_128_Q15.as_ptr();
+
+        // Branchless bit-reversal swap using exact 56-pair table in internal DRAM.
+        let sw = BITREV_SWAPS_128.as_ptr();
+        let mut s = 0usize;
+        while s < 56 {
+            let (i, j) = *sw.add(s);
+            let a = *bp.add(i as usize);
+            *bp.add(i as usize) = *bp.add(j as usize);
+            *bp.add(j as usize) = a;
+            s += 1;
+        }
+
+        // Fused Stages 1 & 2: 4-point zero-multiply radix-4 (scaling >> 2 exact).
+        let mut base = 0usize;
+        while base < 128 {
+            let x0 = *bp.add(base);
+            let x1 = *bp.add(base + 1);
+            let x2 = *bp.add(base + 2);
+            let x3 = *bp.add(base + 3);
+            let (r0, i0) = (x0.0 as i32, x0.1 as i32);
+            let (r1, i1) = (x1.0 as i32, x1.1 as i32);
+            let (r2, i2) = (x2.0 as i32, x2.1 as i32);
+            let (r3, i3) = (x3.0 as i32, x3.1 as i32);
+            let a0r = r0 + r1;
+            let a0i = i0 + i1;
+            let a1r = r0 - r1;
+            let a1i = i0 - i1;
+            let a2r = r2 + r3;
+            let a2i = i2 + i3;
+            let a3r = r2 - r3;
+            let a3i = i2 - i3;
+            // (a3r + j*a3i) * j = (-a3i + j*a3r)
+            *bp.add(base) = (((a0r + a2r) >> 2) as i16, ((a0i + a2i) >> 2) as i16);
+            *bp.add(base + 1) = (((a1r - a3i) >> 2) as i16, ((a1i + a3r) >> 2) as i16);
+            *bp.add(base + 2) = (((a0r - a2r) >> 2) as i16, ((a0i - a2i) >> 2) as i16);
+            *bp.add(base + 3) = (((a1r + a3i) >> 2) as i16, ((a1i - a3r) >> 2) as i16);
+            base += 4;
+        }
+
+        // Specialised Stage 3 (len = 8): twiddles {1, (c,c), +j, (-c,c)}, c = 23170.
+        // 75% fewer multiplies and zero twiddle loads.
+        const SQRT2_2_Q15: i32 = 23170;
+        let mut base = 0usize;
+        while base < 128 {
+            // k = 0: w = 1
+            let u0 = *bp.add(base);
+            let v0 = *bp.add(base + 4);
+            let (ur, ui) = (u0.0 as i32, u0.1 as i32);
+            let (vr, vi) = (v0.0 as i32, v0.1 as i32);
+            *bp.add(base) = (((ur + vr) >> 1) as i16, ((ui + vi) >> 1) as i16);
+            *bp.add(base + 4) = (((ur - vr) >> 1) as i16, ((ui - vi) >> 1) as i16);
+
+            // k = 1: w = (c, c) -> t = ((vr - vi)*c, (vr + vi)*c)
+            let u1 = *bp.add(base + 1);
+            let v1 = *bp.add(base + 5);
+            let (ur, ui) = (u1.0 as i32, u1.1 as i32);
+            let (vr, vi) = (v1.0 as i32, v1.1 as i32);
+            let tr = ((vr - vi) * SQRT2_2_Q15 + (1 << 14)) >> 15;
+            let ti = ((vr + vi) * SQRT2_2_Q15 + (1 << 14)) >> 15;
+            *bp.add(base + 1) = (((ur + tr) >> 1) as i16, ((ui + ti) >> 1) as i16);
+            *bp.add(base + 5) = (((ur - tr) >> 1) as i16, ((ui - ti) >> 1) as i16);
+
+            // k = 2: w = +j -> t = (-vi, vr)
+            let u2 = *bp.add(base + 2);
+            let v2 = *bp.add(base + 6);
+            let (ur, ui) = (u2.0 as i32, u2.1 as i32);
+            let (vr, vi) = (v2.0 as i32, v2.1 as i32);
+            *bp.add(base + 2) = (((ur - vi) >> 1) as i16, ((ui + vr) >> 1) as i16);
+            *bp.add(base + 6) = (((ur + vi) >> 1) as i16, ((ui - vr) >> 1) as i16);
+
+            // k = 3: w = (-c, c) -> t = (-(vr + vi)*c, (vr - vi)*c)
+            let u3 = *bp.add(base + 3);
+            let v3 = *bp.add(base + 7);
+            let (ur, ui) = (u3.0 as i32, u3.1 as i32);
+            let (vr, vi) = (v3.0 as i32, v3.1 as i32);
+            let tr = (-(vr + vi) * SQRT2_2_Q15 + (1 << 14)) >> 15;
+            let ti = ((vr - vi) * SQRT2_2_Q15 + (1 << 14)) >> 15;
+            *bp.add(base + 3) = (((ur + tr) >> 1) as i16, ((ui + ti) >> 1) as i16);
+            *bp.add(base + 7) = (((ur - tr) >> 1) as i16, ((ui - ti) >> 1) as i16);
+
+            base += 8;
+        }
+
+        // Stages 4..=7: len = 16, 32, 64, 128 — twiddle-hoisted, k = 0 and k = half/2 specialised.
+        let mut len = 16usize;
+        let mut step = 8usize;
+        let end_ptr = bp.add(128);
+        while len <= 128 {
+            let half = len >> 1;
+            let quarter = half >> 1;
+
+            // k = 0: w = 1 (zero multiplies).
+            let mut u_ptr = bp;
+            while (u_ptr as usize) < (end_ptr as usize) {
+                let v_ptr = u_ptr.add(half);
+                let u = *u_ptr;
+                let v = *v_ptr;
+                let (ur, ui) = (u.0 as i32, u.1 as i32);
+                let (vr, vi) = (v.0 as i32, v.1 as i32);
+                *u_ptr = (((ur + vr) >> 1) as i16, ((ui + vi) >> 1) as i16);
+                *v_ptr = (((ur - vr) >> 1) as i16, ((ui - vi) >> 1) as i16);
+                u_ptr = u_ptr.add(len);
+            }
+
+            // k = half/2: w = +j (zero multiplies).
+            let mut u_ptr = bp.add(quarter);
+            while (u_ptr as usize) < (end_ptr as usize) {
+                let v_ptr = u_ptr.add(half);
+                let u = *u_ptr;
+                let v = *v_ptr;
+                let (ur, ui) = (u.0 as i32, u.1 as i32);
+                let (vr, vi) = (v.0 as i32, v.1 as i32);
+                *u_ptr = (((ur - vi) >> 1) as i16, ((ui + vr) >> 1) as i16);
+                *v_ptr = (((ur + vi) >> 1) as i16, ((ui - vr) >> 1) as i16);
+                u_ptr = u_ptr.add(len);
+            }
+
+            // Remaining k in 1..half (skipping quarter).
+            let mut k = 1usize;
+            let mut tw_idx = step;
+            while k < half {
+                if k != quarter {
+                    let w = *tw.add(tw_idx);
+                    #[cfg(target_arch = "xtensa")]
+                    {
+                        let w_packed = ((w.0 as u16) as u32) | (((w.1 as u16) as u32) << 16);
+                        let mut up = bp.add(k) as *mut u32;
+                        let ep = end_ptr as *const u32;
+                        let half_bytes = half << 2;
+                        let step_bytes = len << 2;
+                        let half_q: i32 = 1 << 14;
+                        // 11 GPRs total; Xtensa MAC16 packed complex butterfly, zero spills.
+                        core::arch::asm!(
+                            "1:",
+                            "add {tmp}, {up}, {half_bytes}",
+                            "l32i.n {v}, {tmp}, 0",
+                            "mul.aa.ll {v}, {wp}",
+                            "muls.aa.hh {v}, {wp}",
+                            "rsr.acclo {tr}",
+                            "mul.aa.lh {v}, {wp}",
+                            "mula.aa.hl {v}, {wp}",
+                            "rsr.acclo {ti}",
+                            "l32i.n {u}, {up}, 0",
+                            "add {tr}, {tr}, {half_q}",
+                            "srai {tr}, {tr}, 15",
+                            "add {ti}, {ti}, {half_q}",
+                            "srai {ti}, {ti}, 15",
+                            "srai {v}, {u}, 16",
+                            "sext {u}, {u}, 15",
+                            "add.n {tmp}, {u}, {tr}",
+                            "sub {u}, {u}, {tr}",
+                            "srai {tmp}, {tmp}, 1",
+                            "srai {u}, {u}, 1",
+                            "extui {tr}, {tmp}, 0, 16",
+                            "extui {u}, {u}, 0, 16",
+                            "add.n {tmp}, {v}, {ti}",
+                            "sub {v}, {v}, {ti}",
+                            "srai {tmp}, {tmp}, 1",
+                            "srai {v}, {v}, 1",
+                            "slli {tmp}, {tmp}, 16",
+                            "or {tr}, {tr}, {tmp}",
+                            "s32i.n {tr}, {up}, 0",
+                            "slli {v}, {v}, 16",
+                            "or {u}, {u}, {v}",
+                            "add {tmp}, {up}, {half_bytes}",
+                            "s32i.n {u}, {tmp}, 0",
+                            "add.n {up}, {up}, {step_bytes}",
+                            "bltu {up}, {ep}, 1b",
+                            up = inout(reg) up,
+                            ep = in(reg) ep,
+                            half_bytes = in(reg) half_bytes,
+                            step_bytes = in(reg) step_bytes,
+                            wp = in(reg) w_packed,
+                            half_q = in(reg) half_q,
+                            u = out(reg) _,
+                            v = out(reg) _,
+                            tr = out(reg) _,
+                            ti = out(reg) _,
+                            tmp = out(reg) _,
+                            options(nostack),
+                        );
+                    }
+                    #[cfg(not(target_arch = "xtensa"))]
+                    {
+                        let wr = w.0 as i32;
+                        let wi = w.1 as i32;
+                        let mut u_ptr = bp.add(k);
+                        while (u_ptr as usize) < (end_ptr as usize) {
+                            let v_ptr = u_ptr.add(half);
+                            let u = *u_ptr;
+                            let v = *v_ptr;
+                            let ur = u.0 as i32;
+                            let ui = u.1 as i32;
+                            let vr = v.0 as i32;
+                            let vi = v.1 as i32;
+                            let tr = (vr * wr - vi * wi + (1 << 14)) >> 15;
+                            let ti = (vr * wi + vi * wr + (1 << 14)) >> 15;
+                            *u_ptr = (((ur + tr) >> 1) as i16, ((ui + ti) >> 1) as i16);
+                            *v_ptr = (((ur - tr) >> 1) as i16, ((ui - ti) >> 1) as i16);
+                            u_ptr = u_ptr.add(len);
+                        }
+                    }
+                }
+                k += 1;
+                tw_idx += step;
+            }
+            len <<= 1;
+            step >>= 1;
+        }
+    }
+}

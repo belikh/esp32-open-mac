@@ -15,6 +15,7 @@ pub mod fft;
 pub mod math;
 pub mod pbch;
 pub mod pdcch_pdsch;
+pub mod sync;
 pub mod turbo;
 pub mod viterbi;
 
@@ -25,8 +26,8 @@ pub use crs::{
 };
 pub use fft::{
     active_sc_to_fft_bin, fft_128, fft_inplace, fft_len_for_prb, fft_radix2_inplace, ifft_128,
-    ifft_inplace, ofdm_demod_slot, ofdm_demod_symbol, ofdm_demod_symbol_iq16, ofdm_mod_slot,
-    ofdm_mod_symbol, CyclicPrefix, N_SC_RB,
+    ifft_128_q15, ifft_inplace, ofdm_demod_slot, ofdm_demod_symbol, ofdm_demod_symbol_iq16,
+    ofdm_mod_slot, ofdm_mod_symbol, CyclicPrefix, N_SC_RB,
 };
 pub use math::{
     abs_f32, apply_cfo_correction_slice, clamp_f32, llr_f32_to_i16, llr_f32_to_i8, ln_f32,
@@ -43,15 +44,21 @@ pub use pdcch_pdsch::{
     dci_1a_len_fdd, dci_1c_len, decode_dci_0, decode_dl_data_subframe, decode_dl_subframe_tb,
     decode_pcfich, decode_pdcch_grants, decode_pdsch_from_llrs, decode_pdsch_tb, decode_riv,
     demap_16qam_soft, demap_64qam_soft, demap_pdsch_llrs, demap_pdsch_llrs_4port,
-    demap_pdsch_llrs_4port_with_syms, demap_pdsch_llrs_with_syms, demap_qpsk_soft,
+    demap_pdsch_llrs_4port_with_syms, demap_pdsch_llrs_4port_with_syms_duplex,
+    demap_pdsch_llrs_with_syms, demap_pdsch_llrs_with_syms_duplex, demap_qpsk_soft,
     dl_code_block_geometry, encode_dci_0, encode_dci_1a_duplex, encode_dci_bits,
     encode_dl_data_subframe, encode_dl_sib_subframe, encode_pcfich_symbols, encode_pdcch_dci,
-    encode_riv, lookup_tbs_bits, map_64qam_symbol, map_bits_to_symbols, mcs_to_mod_itbs_dl,
+    encode_phich_into_grid, encode_riv, is_pdsch_excluded_re_duplex, lookup_tbs_bits,
+    map_64qam_symbol, map_bits_to_symbols, mcs_to_mod_itbs_dl,
     mcs_to_mod_itbs_ul, num_phich_groups, parse_dci_1a_duplex, parse_dci_bits, pcfich_c_init,
     pcfich_reg_starts, tdd_subframe_kind, Dci0Grant, DciFormat, DciGrant, DecodedDci,
-    DlCodeBlockGeometry, Modulation, PdcchRegCoord, TddSubframeKind, TransportBlockMeta,
+    DlCodeBlockGeometry, Modulation, PdcchRegCoord, PhichHi, TddSubframeKind, TransportBlockMeta,
     CFI_CODEWORDS, DCI_1C_TBS_TABLE, P_RNTI, SI_RNTI, TBS_NPRB6_TABLE,
     TDD_DWPTS_SYMBOLS_NORMAL_CP,
+};
+pub use sync::{
+    encode_pbch_subframe0_duplex, encode_tdd_special_subframe, generate_pss_freq,
+    generate_sss_freq, inject_tdd_sync_into_grid, sss_m0_m1, PSS_ROOTS, SYNC_ACTIVE_SCS,
 };
 pub use turbo::{
     crc24_bits, crc24_bytes, crc24a_bits, crc24a_bytes, crc24b_bits, crc24b_bytes,

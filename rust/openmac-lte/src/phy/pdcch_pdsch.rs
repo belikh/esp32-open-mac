@@ -1288,6 +1288,120 @@ pub fn decode_pcfich_4port(
     Ok(finish_pcfich_decode(llrs, pci, subframe_idx))
 }
 
+/// One PHICH HARQ indicator entry (`3GPP TS 36.211 §6.9`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhichHi {
+    /// PHICH group index `n_group^PHICH` (`0..num_phich_groups`).
+    pub n_group: u8,
+    /// Orthogonal sequence index `n_seq^PHICH` (`0..=7` normal CP, `0..=3` extended CP).
+    pub n_seq: u8,
+    /// `true` = ACK (`HI = 1`), `false` = NACK (`HI = 0`).
+    pub ack: bool,
+}
+
+/// Encodes and adds one or more PHICH HARQ indicators into a 1-port normal-CP DL resource grid
+/// (`3GPP TS 36.211 §6.9.1–6.9.3`: 3× repetition, `N_SF^PHICH = 4` Table 6.9.1-2 orthogonal cover,
+/// Gold scrambling `c_init = (floor(n_s / 2) + 1) * (2 * N_ID^cell + 1) * 2^9 + N_ID^cell`).
+///
+/// Returns the number of PHICH entries encoded.
+pub fn encode_phich_into_grid(
+    entries: &[PhichHi],
+    pci: u16,
+    subframe_idx: u8,
+    n_rb_dl: usize,
+    mib: &Mib,
+    cp: CyclicPrefix,
+    grid_buf: &mut [Complex32],
+) -> LteResult<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    if cp != CyclicPrefix::Normal {
+        return Err(LteError::Unsupported);
+    }
+    let phich_groups = num_phich_groups(mib, n_rb_dl, cp);
+    if phich_groups == 0 {
+        return Err(LteError::InvalidArg);
+    }
+    let n_sc = n_rb_dl * N_SC_RB;
+    if grid_buf.len() < n_sc {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    // TS 36.211 Table 6.9.1-2 orthogonal sequences for N_SF^PHICH = 4.
+    const W_PHICH_4: [[Complex32; 4]; 8] = [
+        [Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0)],
+        [Complex32::new(1.0, 0.0), Complex32::new(-1.0, 0.0), Complex32::new(1.0, 0.0), Complex32::new(-1.0, 0.0)],
+        [Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0), Complex32::new(-1.0, 0.0), Complex32::new(-1.0, 0.0)],
+        [Complex32::new(1.0, 0.0), Complex32::new(-1.0, 0.0), Complex32::new(-1.0, 0.0), Complex32::new(1.0, 0.0)],
+        [Complex32::new(0.0, 1.0), Complex32::new(0.0, 1.0), Complex32::new(0.0, 1.0), Complex32::new(0.0, 1.0)],
+        [Complex32::new(0.0, 1.0), Complex32::new(0.0, -1.0), Complex32::new(0.0, 1.0), Complex32::new(0.0, -1.0)],
+        [Complex32::new(0.0, 1.0), Complex32::new(0.0, 1.0), Complex32::new(0.0, -1.0), Complex32::new(0.0, -1.0)],
+        [Complex32::new(0.0, 1.0), Complex32::new(0.0, -1.0), Complex32::new(0.0, -1.0), Complex32::new(0.0, 1.0)],
+    ];
+
+    // Collect non-PCFICH REG start subcarriers in symbol 0 (mirrors collect_pdcch_regs).
+    let mut free_reg_k0 = [0usize; 220];
+    let mut n0 = 0usize;
+    for prb in 0..n_rb_dl {
+        for half in 0..2usize {
+            let k0 = prb * N_SC_RB + half * 6;
+            if !is_pcfich_reg(pci, n_rb_dl, 0, k0) {
+                free_reg_k0[n0] = k0;
+                n0 += 1;
+            }
+        }
+    }
+    if n0 == 0 {
+        return Err(LteError::InvalidArg);
+    }
+
+    let c_init = ((subframe_idx as u32) + 1) * (2 * (pci as u32) + 1) * 512 + (pci as u32);
+    let mut gold = GoldSeq::new(c_init);
+    let mut scr = [0u8; 12];
+    for b in scr.iter_mut() {
+        *b = gold.next_bit();
+    }
+    let scale_hi = INV_SQRT2;
+    let slot0 = subframe_idx * 2;
+    let mut encoded = 0usize;
+
+    for e in entries {
+        let m = e.n_group as usize;
+        if m >= phich_groups || e.n_seq >= 8 {
+            continue;
+        }
+        // BPSK: HI=0 (NACK) -> +1, HI=1 (ACK) -> -1; 3x repetition => 3 bits -> 12 chips.
+        let z = if e.ack { -scale_hi } else { scale_hi };
+        let w = W_PHICH_4[e.n_seq as usize];
+        let mut d = [Complex32::ZERO; 12];
+        for i in 0..12usize {
+            let c_sgn = 1.0 - 2.0 * (scr[i] as f32);
+            d[i] = w[i & 3].scale(z * c_sgn);
+        }
+
+        // Map 3 quadruplets onto normal-CP symbol 0 REGs (TS 36.211 §6.9.3).
+        let base_n = (pci as usize) % n0;
+        for reg_i in 0..3usize {
+            let target = (base_n + m + (reg_i * n0) / 3) % n0;
+            let k0 = free_reg_k0[target];
+            let mut chip = 0usize;
+            for off in 0..6usize {
+                let k = (k0 + off) % n_sc;
+                if is_crs_re(pci, slot0, 0, k, 2, cp) {
+                    continue;
+                }
+                if chip < 4 {
+                    grid_buf[k] += d[reg_i * 4 + chip];
+                    chip += 1;
+                }
+            }
+        }
+        encoded += 1;
+    }
+    Ok(encoded)
+}
+
 /// Computes the number of PHICH groups `N_group_PHICH` (TS 36.211 §6.9).
 pub fn num_phich_groups(mib: &Mib, n_rb_dl: usize, cp: CyclicPrefix) -> usize {
     let (num, den) = mib.phich_ng_ratio();
@@ -2545,10 +2659,15 @@ pub fn demap_64qam_soft(y: Complex32, h: Complex32, noise_var: f32) -> [f32; 6] 
 }
 
 /// Returns `true` if PDSCH RE `(slot_idx, sym_in_slot, k)` must be skipped because it holds
-/// CRS or PBCH/PSS/SSS (in subframe 0 or 5 central 6 PRBs).
+/// CRS, PBCH, PSS, or SSS in the central 6 PRBs (3GPP TS 36.211 §6.11).
+///
+/// - When `is_tdd == false` (FDD): PSS/SSS occupy the last two symbols of slots `0` and `10`.
+/// - When `is_tdd == true` (TDD Frame Structure Type 2): SSS occupies the last symbol of slots
+///   `1` (`SF 0`) and `11` (`SF 5`), and PSS occupies symbol `2` of slots `2` (`SF 1 DwPTS`) and
+///   `12` (`SF 6 DwPTS`). Slots `0`/`10` symbols `5, 6` remain free for PDSCH.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn is_pdsch_excluded_re(
+pub fn is_pdsch_excluded_re_duplex(
     pci: u16,
     slot_idx: u8,
     sym_in_slot: usize,
@@ -2557,6 +2676,7 @@ fn is_pdsch_excluded_re(
     num_ports: u8,
     cp: CyclicPrefix,
     skip_sync_pbch: bool,
+    is_tdd: bool,
 ) -> bool {
     if is_crs_re(pci, slot_idx, sym_in_slot as u8, k, num_ports, cp) {
         return true;
@@ -2564,14 +2684,25 @@ fn is_pdsch_excluded_re(
     if skip_sync_pbch {
         let center_start = (n_rb_dl * N_SC_RB - 72) / 2;
         if k >= center_start && k < center_start + 72 {
-            // PBCH in slot 1 symbols 0..=3.
+            // PBCH in SF 0 slot 1 symbols 0..=3 (same for FDD and TDD).
             if slot_idx == 1 && sym_in_slot < 4 {
                 return true;
             }
-            // PSS/SSS in slot 0 and slot 10, last two symbols (normal: 5, 6; ext: 4, 5).
             let last = cp.symbols_per_slot();
-            if (slot_idx == 0 || slot_idx == 10) && sym_in_slot + 2 >= last {
-                return true;
+            if is_tdd {
+                // TDD SSS: last symbol of SF 0 (slot 1) and SF 5 (slot 11).
+                if (slot_idx == 1 || slot_idx == 11) && sym_in_slot + 1 == last {
+                    return true;
+                }
+                // TDD PSS: symbol 2 of DwPTS in SF 1 (slot 2) and SF 6 (slot 12).
+                if (slot_idx == 2 || slot_idx == 12) && sym_in_slot == 2 {
+                    return true;
+                }
+            } else {
+                // FDD PSS/SSS in slot 0 and slot 10, last two symbols (normal: 5, 6; ext: 4, 5).
+                if (slot_idx == 0 || slot_idx == 10) && sym_in_slot + 2 >= last {
+                    return true;
+                }
             }
         }
     }
@@ -2649,8 +2780,7 @@ fn demap_sfbc_pair(
 
 /// Extracts and soft-demaps PDSCH LLRs (descrambled with `c_init` for `rnti`), returning
 /// the number of LLRs written into `out_llrs` (`1`-port MRC and `2`-port SFBC) across
-/// `num_ctrl_syms..n_sym_dl` (supporting both `14`-symbol normal DL subframes and TDD DwPTS
-/// special subframes).
+/// `num_ctrl_syms..n_sym_dl` (FDD-default wrapper for [`demap_pdsch_llrs_with_syms_duplex`]).
 #[allow(clippy::too_many_arguments)]
 pub fn demap_pdsch_llrs_with_syms(
     rx_grid: &[Complex32],
@@ -2668,6 +2798,49 @@ pub fn demap_pdsch_llrs_with_syms(
     modulation: Modulation,
     cp: CyclicPrefix,
     skip_sync_pbch: bool,
+    out_llrs: &mut [f32],
+) -> LteResult<usize> {
+    demap_pdsch_llrs_with_syms_duplex(
+        rx_grid,
+        h0_grid,
+        h1_grid,
+        noise_var,
+        pci,
+        subframe_idx,
+        rnti,
+        n_rb_dl,
+        num_ctrl_syms,
+        n_sym_dl,
+        prb_start,
+        prb_len,
+        modulation,
+        cp,
+        skip_sync_pbch,
+        false,
+        out_llrs,
+    )
+}
+
+/// Duplex-aware variant of [`demap_pdsch_llrs_with_syms`], honouring TDD PSS/SSS RE positions
+/// (`is_tdd = true`: SSS on SF 0/5 sym 13, PSS on SF 1/6 DwPTS sym 2).
+#[allow(clippy::too_many_arguments)]
+pub fn demap_pdsch_llrs_with_syms_duplex(
+    rx_grid: &[Complex32],
+    h0_grid: &[Complex32],
+    h1_grid: Option<&[Complex32]>,
+    noise_var: f32,
+    pci: u16,
+    subframe_idx: u8,
+    rnti: u16,
+    n_rb_dl: usize,
+    num_ctrl_syms: usize,
+    n_sym_dl: usize,
+    prb_start: usize,
+    prb_len: usize,
+    modulation: Modulation,
+    cp: CyclicPrefix,
+    skip_sync_pbch: bool,
+    is_tdd: bool,
     out_llrs: &mut [f32],
 ) -> LteResult<usize> {
     let n_sym_slot = cp.symbols_per_slot();
@@ -2692,7 +2865,7 @@ pub fn demap_pdsch_llrs_with_syms(
         let mut have_prev = false;
 
         for k in k_start..k_end {
-            if is_pdsch_excluded_re(
+            if is_pdsch_excluded_re_duplex(
                 pci,
                 slot_idx,
                 sym_in_slot,
@@ -2701,6 +2874,7 @@ pub fn demap_pdsch_llrs_with_syms(
                 num_ports,
                 cp,
                 skip_sync_pbch,
+                is_tdd,
             ) {
                 continue;
             }
@@ -2790,7 +2964,7 @@ pub fn demap_pdsch_llrs(
 }
 
 /// Extracts and soft-demaps 4-port SFBC-FSTD PDSCH LLRs across `num_ctrl_syms..n_sym_dl`
-/// (supporting both full DL subframes and TDD DwPTS special subframes with `n_sym_dl >= 9`).
+/// (FDD-default wrapper for [`demap_pdsch_llrs_4port_with_syms_duplex`]).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn demap_pdsch_llrs_4port_with_syms(
@@ -2809,6 +2983,49 @@ pub fn demap_pdsch_llrs_4port_with_syms(
     modulation: Modulation,
     cp: CyclicPrefix,
     skip_sync_pbch: bool,
+    out_llrs: &mut [f32],
+) -> LteResult<usize> {
+    demap_pdsch_llrs_4port_with_syms_duplex(
+        rx_grid,
+        h0_grid,
+        h1_grid,
+        noise_var,
+        pci,
+        subframe_idx,
+        rnti,
+        n_rb_dl,
+        num_ctrl_syms,
+        n_sym_dl,
+        prb_start,
+        prb_len,
+        modulation,
+        cp,
+        skip_sync_pbch,
+        false,
+        out_llrs,
+    )
+}
+
+/// Duplex-aware variant of [`demap_pdsch_llrs_4port_with_syms`].
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn demap_pdsch_llrs_4port_with_syms_duplex(
+    rx_grid: &[Complex32],
+    h0_grid: &[Complex32],
+    h1_grid: &[Complex32],
+    noise_var: f32,
+    pci: u16,
+    subframe_idx: u8,
+    rnti: u16,
+    n_rb_dl: usize,
+    num_ctrl_syms: usize,
+    n_sym_dl: usize,
+    prb_start: usize,
+    prb_len: usize,
+    modulation: Modulation,
+    cp: CyclicPrefix,
+    skip_sync_pbch: bool,
+    is_tdd: bool,
     out_llrs: &mut [f32],
 ) -> LteResult<usize> {
     let n_sym_slot = cp.symbols_per_slot();
@@ -2897,7 +3114,7 @@ pub fn demap_pdsch_llrs_4port_with_syms(
         let mut pair_idx = 0usize;
 
         for k in k_start..k_end {
-            if is_pdsch_excluded_re(
+            if is_pdsch_excluded_re_duplex(
                 pci,
                 slot_idx,
                 sym_in_slot,
@@ -2906,6 +3123,7 @@ pub fn demap_pdsch_llrs_4port_with_syms(
                 4,
                 cp,
                 skip_sync_pbch,
+                is_tdd,
             ) {
                 continue;
             }
@@ -3553,7 +3771,7 @@ pub fn decode_dl_data_subframe(
     // 5. Demap PDSCH soft LLRs over `num_ctrl_syms..n_sym_dl`.
     let n_llrs = if num_ports == 4 {
         let h1_ref = h1_opt.ok_or(LteError::InvalidArg)?;
-        demap_pdsch_llrs_4port_with_syms(
+        demap_pdsch_llrs_4port_with_syms_duplex(
             &rx_grid[..n_sym_dl * n_sc],
             &h0_grid[..n_sym_dl * n_sc],
             h1_ref,
@@ -3569,10 +3787,11 @@ pub fn decode_dl_data_subframe(
             modulation,
             cp,
             skip_sync_pbch,
+            is_tdd,
             llrs_buf,
         )?
     } else {
-        demap_pdsch_llrs_with_syms(
+        demap_pdsch_llrs_with_syms_duplex(
             &rx_grid[..n_sym_dl * n_sc],
             &h0_grid[..n_sym_dl * n_sc],
             h1_opt,
@@ -3588,6 +3807,7 @@ pub fn decode_dl_data_subframe(
             modulation,
             cp,
             skip_sync_pbch,
+            is_tdd,
             llrs_buf,
         )?
     };
@@ -3904,7 +4124,7 @@ fn fill_dl_subframe_grids_ex(
         let sym_in_slot = sym % n_sym_slot;
         let mut sym_res = 0usize;
         for k in k_start..k_end {
-            if !is_pdsch_excluded_re(
+            if !is_pdsch_excluded_re_duplex(
                 pci,
                 slot_idx,
                 sym_in_slot,
@@ -3913,6 +4133,7 @@ fn fill_dl_subframe_grids_ex(
                 num_ports,
                 cp,
                 skip_sync_pbch,
+                is_tdd,
             ) {
                 sym_res += 1;
             }
@@ -4011,7 +4232,7 @@ fn fill_dl_subframe_grids_ex(
         let mut have_prev = false;
         let mut pair_idx = 0usize;
         for k in k_start..k_end {
-            if is_pdsch_excluded_re(
+            if is_pdsch_excluded_re_duplex(
                 pci,
                 slot_idx,
                 sym_in_slot,
@@ -4020,6 +4241,7 @@ fn fill_dl_subframe_grids_ex(
                 num_ports,
                 cp,
                 skip_sync_pbch,
+                is_tdd,
             ) {
                 continue;
             }
@@ -4211,25 +4433,60 @@ pub fn encode_dl_data_subframe(
         *s = Iq16::default();
     }
     let slot_samples = cp.slot_samples(n_fft);
-    let mut td_sym = [Complex32::ZERO; 2208];
+    let mut td_sym_small = [Complex32::ZERO; 160]; // covers 6-PRB normal (138) & extended (160) CP
     for sym in 0..n_sym_dl {
         let slot = sym / n_sym_slot;
         let sym_in_slot = sym % n_sym_slot;
         let cp_len = cp.cp_len(n_fft, sym_in_slot);
+        let sym_len = cp_len + n_fft;
         let base = sym * n_sc;
-        ofdm_mod_symbol(
-            &grid_buf[base..base + n_sc],
-            cp_len,
-            n_rb_dl,
-            fft_work,
-            &mut td_sym[..cp_len + n_fft],
-        )?;
         let out_off = slot * slot_samples + cp.symbol_offset_in_slot(n_fft, sym_in_slot);
-        for i in 0..(cp_len + n_fft) {
-            let re = clamp_f32(td_sym[i].re * scale, -32767.0, 32767.0);
-            let im = clamp_f32(td_sym[i].im * scale, -32767.0, 32767.0);
-            out_iq[out_off + i] = Iq16::new(re as i16, im as i16);
+        if sym_len <= td_sym_small.len() {
+            ofdm_mod_symbol(
+                &grid_buf[base..base + n_sc],
+                cp_len,
+                n_rb_dl,
+                fft_work,
+                &mut td_sym_small[..sym_len],
+            )?;
+            for i in 0..sym_len {
+                let re = clamp_f32(td_sym_small[i].re * scale, -32767.0, 32767.0);
+                let im = clamp_f32(td_sym_small[i].im * scale, -32767.0, 32767.0);
+                out_iq[out_off + i] = Iq16::new(re as i16, im as i16);
+            }
+        } else {
+            ofdm_mod_symbol_large_to_iq(
+                &grid_buf[base..base + n_sc],
+                cp_len,
+                n_rb_dl,
+                sym_len,
+                scale,
+                fft_work,
+                &mut out_iq[out_off..out_off + sym_len],
+            )?;
         }
+    }
+    Ok(())
+}
+
+/// Out-of-line fallback for `> 6 PRB` (`cp_len + n_fft > 160`) so 6-PRB callers keep a
+/// `~1.3 KiB` stack frame instead of reserving `17.9 KiB` on ESP32-S3.
+#[inline(never)]
+fn ofdm_mod_symbol_large_to_iq(
+    freq_grid: &[Complex32],
+    cp_len: usize,
+    n_rb_dl: usize,
+    sym_len: usize,
+    scale: f32,
+    fft_work: &mut [Complex32],
+    out_sym: &mut [Iq16],
+) -> LteResult<()> {
+    let mut td_sym = [Complex32::ZERO; 2208]; // max 2048 + 160 normal CP
+    ofdm_mod_symbol(freq_grid, cp_len, n_rb_dl, fft_work, &mut td_sym[..sym_len])?;
+    for i in 0..sym_len {
+        let re = clamp_f32(td_sym[i].re * scale, -32767.0, 32767.0);
+        let im = clamp_f32(td_sym[i].im * scale, -32767.0, 32767.0);
+        out_sym[i] = Iq16::new(re as i16, im as i16);
     }
     Ok(())
 }
@@ -4292,26 +4549,39 @@ pub fn encode_dl_sib_subframe(
         e_buf,
     )?;
 
-    // OFDM modulate the superposed port grid into `Iq16`.
+    // OFDM modulate the superposed port grid into `Iq16` (1.3 KiB 6-PRB stack buffer; >6-PRB out-of-line).
     let slot_samples = cp.slot_samples(n_fft);
-    let mut td_sym = [Complex32::ZERO; 2208]; // max 2048 + 160 normal CP
+    let mut td_sym_small = [Complex32::ZERO; 160];
     for sym in 0..n_sym_sf {
         let slot = sym / n_sym_slot;
         let sym_in_slot = sym % n_sym_slot;
         let cp_len = cp.cp_len(n_fft, sym_in_slot);
+        let sym_len = cp_len + n_fft;
         let base = sym * n_sc;
-        ofdm_mod_symbol(
-            &grid_buf[base..base + n_sc],
-            cp_len,
-            n_rb_dl,
-            fft_work,
-            &mut td_sym[..cp_len + n_fft],
-        )?;
         let out_off = slot * slot_samples + cp.symbol_offset_in_slot(n_fft, sym_in_slot);
-        for i in 0..(cp_len + n_fft) {
-            let re = clamp_f32(td_sym[i].re * scale, -32767.0, 32767.0);
-            let im = clamp_f32(td_sym[i].im * scale, -32767.0, 32767.0);
-            out_iq[out_off + i] = Iq16::new(re as i16, im as i16);
+        if sym_len <= td_sym_small.len() {
+            ofdm_mod_symbol(
+                &grid_buf[base..base + n_sc],
+                cp_len,
+                n_rb_dl,
+                fft_work,
+                &mut td_sym_small[..sym_len],
+            )?;
+            for i in 0..sym_len {
+                let re = clamp_f32(td_sym_small[i].re * scale, -32767.0, 32767.0);
+                let im = clamp_f32(td_sym_small[i].im * scale, -32767.0, 32767.0);
+                out_iq[out_off + i] = Iq16::new(re as i16, im as i16);
+            }
+        } else {
+            ofdm_mod_symbol_large_to_iq(
+                &grid_buf[base..base + n_sc],
+                cp_len,
+                n_rb_dl,
+                sym_len,
+                scale,
+                fft_work,
+                &mut out_iq[out_off..out_off + sym_len],
+            )?;
         }
     }
 

@@ -11,6 +11,7 @@
 //! Cellular RF transmission is never enabled by default; `tx-lab` stays off in firmware builds.
 
 #![cfg_attr(all(not(test), any(target_arch = "xtensa", target_os = "none")), no_std)]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 pub mod error;
 pub mod modem;

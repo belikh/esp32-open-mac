@@ -51,8 +51,8 @@ impl TxPermitToken {
 
 pub use bands::{
     band_by_number, tdd_special_subframe_symbols, tdd_subframe_direction, tdd_switch_period_ms,
-    tdd_ul_subframe_count, DuplexMode, LteBandSpec, SubframeDirection, BAND_1, BAND_3, BAND_40,
-    BAND_41, BAND_7, ESP32S3_RFPLL_MAX_MHZ, ESP32S3_RFPLL_MIN_MHZ, SUPPORTED_BANDS,
+    tdd_ul_subframe_count, DuplexMode, LteBandSpec, SubframeDirection, BAND_1, BAND_3, BAND_38,
+    BAND_40, BAND_41, BAND_7, ESP32S3_RFPLL_MAX_MHZ, ESP32S3_RFPLL_MIN_MHZ, SUPPORTED_BANDS,
     TDD_UL_DL_CONFIGS,
 };
 pub use harq::{
@@ -64,31 +64,38 @@ pub use harq::{
 pub use prach::{
     cyclic_shift_c_v, detect_prach_preamble, logical_to_physical_root,
     logical_to_physical_root_format4, prach_freq_offset_bins, prach_generate_fd, prach_n_cs,
-    prach_zc_root, PrachConfig, PrachDetection, PrachFormat, PrachRootSpec, N_CS_FORMAT4_139,
-    N_CS_RESTRICTED_839, N_CS_UNRESTRICTED_839, PRACH_NUM_PREAMBLES, PRACH_N_ZC_LONG,
-    PRACH_N_ZC_SHORT,
+    prach_zc_root, ra_rnti_for_slot, tdd_prach_opportunity, PrachConfig, PrachDetection,
+    PrachFormat, PrachRootSpec, TddPrachOpportunity, TddPrachQuad, TddPrachTableRow,
+    N_CS_FORMAT4_139, N_CS_RESTRICTED_839, N_CS_UNRESTRICTED_839, PRACH_NUM_PREAMBLES,
+    PRACH_N_ZC_LONG, PRACH_N_ZC_SHORT, TDD_PRACH_CONFIG_TABLE, TDD_PRACH_MAP_TABLE,
 };
 #[cfg(any(test, feature = "tx-lab"))]
 pub use prach::synthesize_prach_tx;
 pub use pucch::{
     decode_pucch_format2, decode_rm20_soft, demodulate_pucch_subframe, detect_pucch_format1,
-    encode_rm20, pucch2_c_init, pucch_format1_dmrs_seq, pucch_format2_dmrs_seq,
-    pucch_format2_dmrs_seq_sym, pucch_n_cs_cell, pucch_slot_prb, PucchFormat, PucchFormat1Config,
-    PucchFormat2Config, PucchPayload, PucchRxResult, PUCCH_F1_DATA_SYMS_NORMAL,
-    PUCCH_F1_DMRS_SYMS_NORMAL, PUCCH_F2_DATA_SYMS_NORMAL, PUCCH_F2_DMRS_SYMS_NORMAL,
-    PUCCH_RM20_BASIS,
+    detect_pucch_format1_shortened, encode_rm20, pucch2_c_init, pucch_format1_dmrs_seq,
+    pucch_format2_dmrs_seq, pucch_format2_dmrs_seq_sym, pucch_n_cs_cell, pucch_slot_prb,
+    PucchFormat, PucchFormat1Config, PucchFormat2Config, PucchPayload, PucchRxResult,
+    PUCCH_F1_DATA_SYMS_NORMAL, PUCCH_F1_DATA_SYMS_SHORTENED, PUCCH_F1_DMRS_SYMS_NORMAL,
+    PUCCH_F2_DATA_SYMS_NORMAL, PUCCH_F2_DMRS_SYMS_NORMAL, PUCCH_RM20_BASIS, W_OC_3,
 };
 #[cfg(any(test, feature = "tx-lab"))]
 pub use pucch::{
-    modulate_pucch_format1_grid, modulate_pucch_format2_grid, modulate_pucch_subframe,
+    modulate_pucch_format1_grid, modulate_pucch_format1_grid_shortened,
+    modulate_pucch_format2_grid, modulate_pucch_subframe,
 };
 pub use pusch::{
-    pusch_c_init, pusch_code_block_count, pusch_data_symbols_per_subframe, pusch_dmrs_symbols,
-    pusch_interleave_sym_idx, pusch_rx_llrs, pusch_rx_subframe, pusch_rx_subframe_soft,
-    PuschConfig, PuschEqualiser, PuschRxResult, PuschScratch,
+    pusch_c_init, pusch_code_block_count, pusch_data_symbols_per_subframe,
+    pusch_data_symbols_with_srs, pusch_dmrs_symbols, pusch_interleave_sym_idx, pusch_rx_llrs,
+    pusch_rx_llrs_shortened, pusch_rx_subframe, pusch_rx_subframe_shortened,
+    pusch_rx_subframe_soft, pusch_srs_shortened, PuschConfig, PuschEqualiser, PuschRxResult,
+    PuschScratch,
 };
 #[cfg(any(test, feature = "tx-lab"))]
-pub use pusch::{map_16qam_symbol, map_qpsk_symbol, pusch_tx_subframe, PuschTxScratch};
+pub use pusch::{
+    map_16qam_symbol, map_qpsk_symbol, pusch_tx_subframe, pusch_tx_subframe_shortened,
+    PuschTxScratch,
+};
 pub use scfdma::{
     apply_half_sc_shift, apply_half_sc_shift_window, is_supported_ul_n_rb, map_n_dmrs_2,
     mixed_radix_dft, remove_cp, remove_half_sc_shift, scfdma_demod_slot, scfdma_demod_symbol,

@@ -709,6 +709,26 @@ fn idx_u16(table: &[u16], val: u16) -> LteResult<u32> {
         .ok_or(LteError::InvalidArg)
 }
 
+/// `SoundingRS-UL-ConfigCommon` `setup` parameters (3GPP TS 36.331 §6.3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SrsUlConfigCommon {
+    /// `srs-BandwidthConfig` (`bw0..bw7`, `0..=7`). For 6 PRB TDD, only `bw7` (`7`, 4 PRB) fits.
+    pub srs_bw_cfg: u8,
+    /// `srs-SubframeConfig` (`sc0..sc15`, `0..=15`). For Config 1 U->D boundaries, `sc2` (`2` => SF 3, 8).
+    pub srs_subframe_cfg: u8,
+    /// `ackNackSRS-SimultaneousTransmission`.
+    pub ack_nack_srs_simul_tx: bool,
+}
+
+impl SrsUlConfigCommon {
+    /// Frozen profile for 6-PRB TDD Config 1 (`bw7` = PRB `1..=4`, `sc2` = SF `3, 8`, simultaneous ACK/NACK).
+    pub const TDD_CFG1_BW7_SC2: Self = Self {
+        srs_bw_cfg: 7,
+        srs_subframe_cfg: 2,
+        ack_nack_srs_simul_tx: true,
+    };
+}
+
 /// `SystemInformationBlockType2` carried in `SystemInformation` (exact 3GPP TS 36.331 §6.3.1 UPER).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sib2 {
@@ -735,8 +755,24 @@ pub struct Sib2 {
 }
 
 impl Sib2 {
-    /// Encodes a 3GPP TS 36.331 `BCCH-DL-SCH-Message -> SystemInformation` carrying `SIB2`.
+    /// Encodes a 3GPP TS 36.331 `BCCH-DL-SCH-Message -> SystemInformation` carrying `SIB2`
+    /// with `soundingRS-UL-ConfigCommon = release(0)`.
     pub fn encode(&self, out: &mut [u8]) -> LteResult<usize> {
+        self.encode_with_srs(None, out)
+    }
+
+    /// Encodes a 3GPP TS 36.331 `BCCH-DL-SCH-Message -> SystemInformation` carrying `SIB2`
+    /// and an optional `soundingRS-UL-ConfigCommon` (`setup` when `Some`, `release` when `None`).
+    pub fn encode_with_srs(
+        &self,
+        srs: Option<SrsUlConfigCommon>,
+        out: &mut [u8],
+    ) -> LteResult<usize> {
+        if let Some(s) = srs {
+            if s.srs_bw_cfg > 7 || s.srs_subframe_cfg > 15 {
+                return Err(LteError::InvalidArg);
+            }
+        }
         if let Some(earfcn) = self.ul_earfcn {
             if earfcn > 65_535 {
                 return Err(LteError::InvalidArg);
@@ -826,8 +862,18 @@ impl Sib2 {
         w.write_constrained_uint(0, 0, 7)?; // nCS-AN = 0
         w.write_constrained_uint(12, 0, 2047)?; // n1PUCCH-AN = 12
 
-        // 8. soundingRS-UL-ConfigCommon: release(0)
-        w.write_bit(false)?;
+        // 8. soundingRS-UL-ConfigCommon: CHOICE { release(0), setup(1) }
+        if let Some(s) = srs {
+            w.write_bit(true)?;
+            // srs-MaxUpPts OPTIONAL (absent), srs-BandwidthConfig (3b), srs-SubframeConfig (4b),
+            // ackNackSRS-SimultaneousTransmission (1b)
+            w.write_bool(false)?;
+            w.write_constrained_uint(s.srs_bw_cfg as u32, 0, 7)?;
+            w.write_constrained_uint(s.srs_subframe_cfg as u32, 0, 15)?;
+            w.write_bool(s.ack_nack_srs_simul_tx)?;
+        } else {
+            w.write_bit(false)?;
+        }
 
         // 9. uplinkPowerControlCommon
         w.write_constrained_int(-96, -126, 24)?; // p0-NominalPUSCH
@@ -870,6 +916,11 @@ impl Sib2 {
 
     /// Decodes a 3GPP TS 36.331 `BCCH-DL-SCH-Message -> SystemInformation` whose first entry is `SIB2`.
     pub fn decode(bytes: &[u8]) -> LteResult<Self> {
+        Self::decode_with_srs(bytes).map(|(sib2, _)| sib2)
+    }
+
+    /// Decodes `SIB2` together with optional `soundingRS-UL-ConfigCommon` `setup` fields.
+    pub fn decode_with_srs(bytes: &[u8]) -> LteResult<(Self, Option<SrsUlConfigCommon>)> {
         let mut r = BitReader::new(bytes);
         // BCCH-DL-SCH-Message: c1(0) -> systemInformation(0)
         if r.read_bit()? || r.read_bit()? {
@@ -974,11 +1025,21 @@ impl Sib2 {
         let _n1_pucch = r.read_constrained_uint(0, 2047)?;
 
         // 8. soundingRS-UL-ConfigCommon: CHOICE { release(0), setup(1) }
-        if r.read_bit()? {
-            // setup: srs-MaxUpPts opt (1b) + srs-BandwidthConfig (3b) + srs-SubframeConfig (4b)
-            // + ackNackSRS-SimultaneousTransmission (1b) (srs-MaxUpPts is 1-value enum -> 0 bits)
-            r.skip_bits(9)?;
-        }
+        let srs_config = if r.read_bit()? {
+            // setup: srs-MaxUpPts opt (1b, 1-value enum = 0b) + srs-BandwidthConfig (3b)
+            // + srs-SubframeConfig (4b) + ackNackSRS-SimultaneousTransmission (1b)
+            let _srs_max_up_pts_present = r.read_bool()?;
+            let srs_bw_cfg = r.read_constrained_uint(0, 7)? as u8;
+            let srs_subframe_cfg = r.read_constrained_uint(0, 15)? as u8;
+            let ack_nack_srs_simul_tx = r.read_bool()?;
+            Some(SrsUlConfigCommon {
+                srs_bw_cfg,
+                srs_subframe_cfg,
+                ack_nack_srs_simul_tx,
+            })
+        } else {
+            None
+        };
 
         // 9. uplinkPowerControlCommon:
         //    p0-NominalPUSCH (-126..24 -> 8b), alpha (0..7 -> 3b), p0-NominalPUCCH (-127..-96 -> 5b),
@@ -1046,21 +1107,53 @@ impl Sib2 {
         // timeAlignmentTimerCommon (0..=7 -> 3b)
         let _tat = r.read_constrained_uint(0, 7)?;
 
-        Ok(Self {
-            ul_earfcn,
-            ul_bw_prb,
-            prach_config_index,
-            root_seq_index,
-            high_speed_flag,
-            zero_correlation_zone,
-            prach_freq_offset,
-            t300_ms,
-            t301_ms,
-            t310_ms,
-            t311_ms,
-            n310,
-            n311,
-        })
+        Ok((
+            Self {
+                ul_earfcn,
+                ul_bw_prb,
+                prach_config_index,
+                root_seq_index,
+                high_speed_flag,
+                zero_correlation_zone,
+                prach_freq_offset,
+                t300_ms,
+                t301_ms,
+                t310_ms,
+                t311_ms,
+                n310,
+                n311,
+            },
+            srs_config,
+        ))
+    }
+}
+
+/// Tagged `BCCH-DL-SCH-Message` helper covering `SIB1` and `SystemInformation(SIB2)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BcchDlSchMessage {
+    Sib1(Sib1),
+    Sib2(Sib2, Option<SrsUlConfigCommon>),
+}
+
+impl BcchDlSchMessage {
+    pub fn encode(&self, out: &mut [u8]) -> LteResult<usize> {
+        match self {
+            Self::Sib1(s1) => s1.encode(out),
+            Self::Sib2(s2, srs) => s2.encode_with_srs(*srs, out),
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> LteResult<Self> {
+        let mut r = BitReader::new(bytes);
+        if r.read_bit()? {
+            return Err(LteError::ParseError);
+        }
+        if r.read_bit()? {
+            Ok(Self::Sib1(Sib1::decode(bytes)?))
+        } else {
+            let (s2, srs) = Sib2::decode_with_srs(bytes)?;
+            Ok(Self::Sib2(s2, srs))
+        }
     }
 }
 
@@ -1235,6 +1328,74 @@ impl RrcConnectionSetup {
             srb1_max_retx_threshold,
             sr_config_index,
         })
+    }
+}
+
+/// `DL-CCCH-Message` carrying `RRCConnectionReject` (TS 36.331 §6.2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RrcConnectionReject {
+    /// `waitTime` in seconds (`1..=16`).
+    pub wait_time_s: u8,
+}
+
+impl RrcConnectionReject {
+    pub fn encode(&self, out: &mut [u8]) -> LteResult<usize> {
+        if !(1..=16).contains(&self.wait_time_s) {
+            return Err(LteError::InvalidArg);
+        }
+        let mut w = BitWriter::new(out);
+        // DL-CCCH-MessageType: c1(0) + rrcConnectionReject(2)
+        w.write_bit(false)?;
+        w.write_bits(2, 2)?;
+        // criticalExtensions: c1(0) + rrcConnectionReject-r8(0 out of 4)
+        w.write_bit(false)?;
+        w.write_bits(0, 2)?;
+        // rrcConnectionReject-r8-IEs: nonCriticalExtension OPTIONAL (absent)
+        w.write_bool(false)?;
+        // waitTime INTEGER (1..16)
+        w.write_constrained_uint(self.wait_time_s as u32, 1, 16)?;
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> LteResult<Self> {
+        let mut r = BitReader::new(bytes);
+        if r.read_bit()? || r.read_bits(2)? != 2 {
+            return Err(LteError::ParseError);
+        }
+        if r.read_bit()? || r.read_bits(2)? != 0 {
+            return Err(LteError::ParseError);
+        }
+        let _non_crit_ext = r.read_bool()?;
+        let wait_time_s = r.read_constrained_uint(1, 16)? as u8;
+        Ok(Self { wait_time_s })
+    }
+}
+
+/// Tagged `DL-CCCH-Message` discriminator covering `RrcConnectionReject` and `RrcConnectionSetup`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DlCcchMessage {
+    RrcConnectionReject(RrcConnectionReject),
+    RrcConnectionSetup(RrcConnectionSetup),
+}
+
+impl DlCcchMessage {
+    pub fn encode(&self, out: &mut [u8]) -> LteResult<usize> {
+        match self {
+            Self::RrcConnectionReject(rej) => rej.encode(out),
+            Self::RrcConnectionSetup(setup) => setup.encode(out),
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> LteResult<Self> {
+        let mut r = BitReader::new(bytes);
+        if r.read_bit()? {
+            return Err(LteError::ParseError);
+        }
+        match r.read_bits(2)? {
+            2 => Ok(Self::RrcConnectionReject(RrcConnectionReject::decode(bytes)?)),
+            3 => Ok(Self::RrcConnectionSetup(RrcConnectionSetup::decode(bytes)?)),
+            _ => Err(LteError::Unsupported),
+        }
     }
 }
 

@@ -757,6 +757,105 @@ pub mod device {
             print_sim_status();
             return;
         }
+        if strcmp(argv[2], c"provision".as_ptr()) == 0 {
+            if argc < 4 {
+                printf(c"usage: lte sim provision <imsi> [apn]\n".as_ptr());
+                return;
+            }
+            let imsi_len = strlen(argv[3]);
+            let imsi = slice::from_raw_parts(argv[3] as *const u8, imsi_len);
+            if imsi_len < 6 || imsi_len > 15 || !imsi.iter().all(|b| b.is_ascii_digit()) {
+                printf(c"lte sim provision err: imsi must be 6..15 ASCII digits\n".as_ptr());
+                return;
+            }
+            let apn = if argc >= 5 {
+                let alen = strlen(argv[4]);
+                slice::from_raw_parts(argv[4] as *const u8, alen)
+            } else {
+                b"internet"
+            };
+            let mut k_hex = [0u8; 32];
+            let mut opc_hex = [0u8; 32];
+            let read_hex32 = |out: &mut [u8; 32]| -> bool {
+                let mut n = 0usize;
+                loop {
+                    let ch = crate::util::getchar();
+                    if ch < 0 {
+                        bindings::vTaskDelay(1);
+                        continue;
+                    }
+                    let b = ch as u8;
+                    if b == b'\r' || b == b'\n' {
+                        if n == 0 {
+                            continue;
+                        }
+                        break;
+                    }
+                    if n < out.len() && b.is_ascii_hexdigit() {
+                        out[n] = b;
+                        n += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                n == 32
+            };
+            printf(c"lte sim provision: enter K (32 hex, un-echoed):\n".as_ptr());
+            if !read_hex32(&mut k_hex) {
+                openmac_lte::sim::crypto::zeroize(&mut k_hex);
+                printf(c"lte sim provision err: bad K hex (aborted)\n".as_ptr());
+                return;
+            }
+            printf(c"lte sim provision: enter OPc (32 hex, un-echoed):\n".as_ptr());
+            if !read_hex32(&mut opc_hex) {
+                openmac_lte::sim::crypto::zeroize(&mut k_hex);
+                openmac_lte::sim::crypto::zeroize(&mut opc_hex);
+                printf(c"lte sim provision err: bad OPc hex (aborted)\n".as_ptr());
+                return;
+            }
+            // Format KV strictly inside a transient stack buffer, then zeroise immediately.
+            let mut kv = [0u8; 192];
+            let mut pos = 0usize;
+            let mut push_bytes = |src: &[u8], pos: &mut usize| -> bool {
+                if *pos + src.len() > kv.len() {
+                    return false;
+                }
+                kv[*pos..*pos + src.len()].copy_from_slice(src);
+                *pos += src.len();
+                true
+            };
+            let ok = push_bytes(b"imsi=", &mut pos)
+                && push_bytes(imsi, &mut pos)
+                && push_bytes(b"\nplmn=001-01\nk=", &mut pos)
+                && push_bytes(&k_hex, &mut pos)
+                && push_bytes(b"\nopc=", &mut pos)
+                && push_bytes(&opc_hex, &mut pos)
+                && push_bytes(b"\napn=", &mut pos)
+                && push_bytes(apn, &mut pos)
+                && push_bytes(b"\n", &mut pos);
+            openmac_lte::sim::crypto::zeroize(&mut k_hex);
+            openmac_lte::sim::crypto::zeroize(&mut opc_hex);
+            if !ok {
+                openmac_lte::sim::crypto::zeroize(&mut kv);
+                printf(c"lte sim provision err: profile text too long\n".as_ptr());
+                return;
+            }
+            let parsed = core::str::from_utf8(&kv[..pos])
+                .map_err(|_| LteError::ParseError)
+                .and_then(SimProfile::parse_kv);
+            openmac_lte::sim::crypto::zeroize(&mut kv);
+            match parsed {
+                Ok(prof) => {
+                    *S_SIM_PROFILE.get() = Some(prof);
+                    printf(c"lte sim provision: stored in RAM (K/OPc not shown)\n".as_ptr());
+                    print_sim_status();
+                }
+                Err(e) => {
+                    printf(c"lte sim provision err: %s\n".as_ptr(), lte_err_name(e));
+                }
+            }
+            return;
+        }
         if strcmp(argv[2], c"clear".as_ptr()) == 0 {
             let old = (*S_SIM_PROFILE.get()).take();
             drop(old);
@@ -1904,9 +2003,9 @@ pub mod device {
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     const MIB_TASK_STACK: u32 = 18_432;
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
-    const SIB_TASK_STACK: u32 = 20_480;
+    const SIB_TASK_STACK: u32 = 18_432;
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
-    const SCAN_TASK_STACK: u32 = 20_480;
+    const SCAN_TASK_STACK: u32 = 18_432;
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     const ATTACH_TASK_STACK: u32 = 20_480;
 
@@ -2422,7 +2521,8 @@ pub mod device {
         use openmac_lte::phy::{decode_mib_from_stream, SUBFRAME_SAMPLES_1P92M};
         use openmac_lte::Iq16;
         use openmac_sdr::lte_scan::{
-            scan_lte_1p92m_detailed, LteDuplex, LteScanConfig, PssPeakSummary,
+            scan_lte_1p92m_detailed, scan_lte_1p92m_tdd_13bin, LteDuplex, LteScanConfig,
+            PssPeakSummary,
         };
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
         use openmac_sdr::IqSample;
@@ -2454,9 +2554,12 @@ pub mod device {
             );
         }
 
+        let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let scan_cfg = LteScanConfig {
-            min_pss_corr_x10k: 2_500,
-            min_sss_corr_x10k: 3_500,
+            min_pss_corr_x10k: 2_000,
+            min_sss_corr_x10k: 2_500,
+            enable_fdd: !is_tdd_band,
+            enable_tdd: true,
             ..LteScanConfig::default()
         };
 
@@ -2501,7 +2604,12 @@ pub mod device {
                     let p = raw[w_start + j];
                     *dst = IqSample { i: p[0], q: p[1], gain: 0 };
                 }
-                if let Ok((obs, pk)) = scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg) {
+                let scan_res = if is_tdd_band {
+                    scan_lte_1p92m_tdd_13bin(win, mhz, 0, &scan_cfg)
+                } else {
+                    scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg)
+                };
+                if let Ok((obs, pk)) = scan_res {
                     if pk.power_db_x10 > max_pwr_x10 {
                         max_pwr_x10 = pk.power_db_x10;
                     }
@@ -2604,26 +2712,35 @@ pub mod device {
                     sf_base += 9_600;
                 }
             } else {
-                let mut chunk = 0usize;
-                while chunk + 2 * SUBFRAME_SAMPLES_1P92M <= n && chunk < 12 * SUBFRAME_SAMPLES_1P92M
-                {
-                    bindings::vTaskDelay(1);
-                    tries += 1;
-                    match decode_mib_from_stream(
-                        &lte[chunk..chunk + 2 * SUBFRAME_SAMPLES_1P92M],
-                        obs.pci,
-                        obs.cfo_hz as f32,
-                    ) {
-                        Ok(mut res) => {
-                            res.subframe0_offset += chunk;
-                            decoded = Some(res);
-                            break;
-                        }
-                        Err(e) => {
-                            last_err = e;
+                // TDD Config 1 / SSP 0: DwPTS Sym 2 (PSS FFT) starts 1920 + 138 + 137 + 9 = 2204
+                // samples after the start of SF 0 (or SF 5); anchor directly and step by 9600.
+                let pss_global = obs_base + obs.pss_sample_idx;
+                let base_mod = ((pss_global as isize) - 2_204).rem_euclid(9_600) as usize;
+                let mut sf_base = base_mod;
+                'tdd_search: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
+                    for delta in [0isize, -1, 1, -2, 2, -3, 3] {
+                        let cand = (sf_base as isize) + delta;
+                        if cand < 0 { continue; }
+                        let off = cand as usize;
+                        if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
+                        tries += 1;
+                        bindings::vTaskDelay(1);
+                        match decode_mib_from_stream(
+                            &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                            obs.pci,
+                            obs.cfo_hz as f32,
+                        ) {
+                            Ok(mut res) => {
+                                res.subframe0_offset = off;
+                                decoded = Some(res);
+                                break 'tdd_search;
+                            }
+                            Err(e) => {
+                                last_err = e;
+                            }
                         }
                     }
-                    chunk += SUBFRAME_SAMPLES_1P92M;
+                    sf_base += 9_600;
                 }
             }
 
@@ -2783,7 +2900,8 @@ pub mod device {
         use openmac_lte::phy::{decode_mib_from_stream, fft_len_for_prb, SUBFRAME_SAMPLES_1P92M};
         use openmac_lte::Iq16;
         use openmac_sdr::lte_scan::{
-            scan_lte_1p92m_detailed, LteDuplex, LteScanConfig, PssPeakSummary,
+            scan_lte_1p92m_detailed, scan_lte_1p92m_tdd_13bin, LteDuplex, LteScanConfig,
+            PssPeakSummary,
         };
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
         use openmac_sdr::IqSample;
@@ -2831,9 +2949,12 @@ pub mod device {
         }
         let n = (rc as usize).min(max_samples);
 
+        let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let scan_cfg = LteScanConfig {
-            min_pss_corr_x10k: 2_500,
-            min_sss_corr_x10k: 3_500,
+            min_pss_corr_x10k: 2_000,
+            min_sss_corr_x10k: 2_500,
+            enable_fdd: !is_tdd_band,
+            enable_tdd: true,
             ..LteScanConfig::default()
         };
         let mut best_peak = PssPeakSummary::default();
@@ -2846,7 +2967,12 @@ pub mod device {
                 let p = raw[w_start + j];
                 *dst = IqSample { i: p[0], q: p[1], gain: 0 };
             }
-            if let Ok((obs, pk)) = scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg) {
+            let scan_res = if is_tdd_band {
+                scan_lte_1p92m_tdd_13bin(win, mhz, 0, &scan_cfg)
+            } else {
+                scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg)
+            };
+            if let Ok((obs, pk)) = scan_res {
                 if pk.score_x10k > best_peak.score_x10k {
                     best_peak = pk;
                 }
@@ -2880,31 +3006,28 @@ pub mod device {
 
         let is_tdd = obs.duplex == LteDuplex::Tdd;
         let mut decoded = None;
-        if !is_tdd {
-            let pss_global = obs_base + obs.pss_sample_idx;
-            let base_mod = ((pss_global as isize) - 832).rem_euclid(9_600) as usize;
-            let mut sf_base = base_mod;
-            'search: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
-                for delta in [0isize, -1, 1, -2, 2, -3, 3] {
-                    let cand = (sf_base as isize) + delta;
-                    if cand < 0 { continue; }
-                    let off = cand as usize;
-                    if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
-                    bindings::vTaskDelay(1);
-                    if let Ok(mut res) = decode_mib_from_stream(
-                        &lte[off..off + SUBFRAME_SAMPLES_1P92M],
-                        obs.pci,
-                        obs.cfo_hz as f32,
-                    ) {
-                        res.subframe0_offset = off;
-                        decoded = Some(res);
-                        break 'search;
-                    }
+        let pss_global = obs_base + obs.pss_sample_idx;
+        let anchor_off = if is_tdd { 2_204isize } else { 832isize };
+        let base_mod = ((pss_global as isize) - anchor_off).rem_euclid(9_600) as usize;
+        let mut sf_base = base_mod;
+        'search: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
+            for delta in [0isize, -1, 1, -2, 2, -3, 3] {
+                let cand = (sf_base as isize) + delta;
+                if cand < 0 { continue; }
+                let off = cand as usize;
+                if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
+                bindings::vTaskDelay(1);
+                if let Ok(mut res) = decode_mib_from_stream(
+                    &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                    obs.pci,
+                    obs.cfo_hz as f32,
+                ) {
+                    res.subframe0_offset = off;
+                    decoded = Some(res);
+                    break 'search;
                 }
-                sf_base += 9_600;
             }
-        } else if let Ok(res) = decode_mib_from_stream(&lte[..n], obs.pci, obs.cfo_hz as f32) {
-            decoded = Some(res);
+            sf_base += 9_600;
         }
 
         let Some(mib_res) = decoded else {
@@ -2959,23 +3082,25 @@ pub mod device {
             let mut tried = 0u32;
             let mut off = mib_res.subframe0_offset;
             let mut sf = 0u8;
-            while off + SUBFRAME_SAMPLES_1P92M <= n && tried < 12 {
-                bindings::vTaskDelay(1);
-                tried += 1;
-                match try_decode_sib_subframe(
-                    &lte[off..off + SUBFRAME_SAMPLES_1P92M],
-                    obs.pci,
-                    sf,
-                    obs.cfo_hz as f32,
-                    6,
-                    128,
-                    &mib,
-                    is_tdd,
-                    true,
-                    None,
-                ) {
-                    Ok(_) => any_ok = true,
-                    Err(e) => last_err = e,
+            while off + SUBFRAME_SAMPLES_1P92M <= n && tried < 40 {
+                if sf == 4 || sf == 5 {
+                    bindings::vTaskDelay(1);
+                    tried += 1;
+                    match try_decode_sib_subframe(
+                        &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                        obs.pci,
+                        sf,
+                        obs.cfo_hz as f32,
+                        6,
+                        128,
+                        &mib,
+                        is_tdd,
+                        true,
+                        None,
+                    ) {
+                        Ok(_) => any_ok = true,
+                        Err(e) => last_err = e,
+                    }
                 }
                 off += SUBFRAME_SAMPLES_1P92M;
                 sf = (sf + 1) % 10;
@@ -3075,6 +3200,7 @@ pub mod device {
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     struct ScanJob {
         ranges: &'static [ScanBandRange],
+        single: Option<ScanBandRange>,
         step_override: u32,
         done: AtomicBool,
     }
@@ -3082,7 +3208,11 @@ pub mod device {
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     unsafe extern "C" fn lte_scan_task(arg: *mut c_void) {
         let job = &mut *(arg as *mut ScanJob);
-        run_lte_scan_inner(job.ranges, job.step_override);
+        if let Some(one) = job.single {
+            run_lte_scan_inner(core::slice::from_ref(&one), job.step_override);
+        } else {
+            run_lte_scan_inner(job.ranges, job.step_override);
+        }
         job.done.store(true, Ordering::Release);
         bindings::vTaskDelete(ptr::null_mut());
     }
@@ -3092,7 +3222,9 @@ pub mod device {
     unsafe fn run_lte_scan_inner(ranges: &[ScanBandRange], step_override: u32) {
         use openmac_lte::phy::{decode_mib_from_stream, SUBFRAME_SAMPLES_1P92M};
         use openmac_lte::Iq16;
-        use openmac_sdr::lte_scan::{scan_lte_1p92m_detailed, LteDuplex, LteScanConfig};
+        use openmac_sdr::lte_scan::{
+            scan_lte_1p92m_detailed, scan_lte_1p92m_tdd_13bin, LteDuplex, LteScanConfig,
+        };
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
         use openmac_sdr::IqSample;
 
@@ -3122,8 +3254,8 @@ pub mod device {
         let mut freqs_checked = 0u32;
 
         let scan_cfg = LteScanConfig {
-            min_pss_corr_x10k: 2_500,
-            min_sss_corr_x10k: 3_500,
+            min_pss_corr_x10k: 2_000,
+            min_sss_corr_x10k: 2_500,
             ..LteScanConfig::default()
         };
 
@@ -3157,13 +3289,25 @@ pub mod device {
                 let mut found = None;
                 let mut w_start = 0usize;
                 let mut w_count = 0usize;
-                while w_start + win_len <= n && w_count < 8 {
+                let tdd_cfg = LteScanConfig {
+                    min_pss_corr_x10k: 2_000,
+                    min_sss_corr_x10k: 2_500,
+                    enable_fdd: !r.is_tdd,
+                    enable_tdd: true,
+                    ..scan_cfg
+                };
+                while w_start + win_len <= n && w_count < 10 {
                     bindings::vTaskDelay(1);
                     for (j, dst) in win.iter_mut().enumerate() {
                         let p = raw[w_start + j];
                         *dst = IqSample { i: p[0], q: p[1], gain: 0 };
                     }
-                    if let Ok((Some(o), _pk)) = scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg) {
+                    let scan_res = if r.is_tdd {
+                        scan_lte_1p92m_tdd_13bin(win, mhz, 0, &tdd_cfg)
+                    } else {
+                        scan_lte_1p92m_detailed(win, mhz, 0, &tdd_cfg)
+                    };
+                    if let Ok((Some(o), _pk)) = scan_res {
                         found = Some((o, w_start));
                         break;
                     }
@@ -3178,33 +3322,28 @@ pub mod device {
                     }
                     let is_tdd = obs.duplex == LteDuplex::Tdd;
                     let mut mib_res = None;
-                    if !is_tdd {
-                        let pss_global = obs_base + obs.pss_sample_idx;
-                        let base_mod = ((pss_global as isize) - 832).rem_euclid(9_600) as usize;
-                        let mut sf_base = base_mod;
-                        'mib: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
-                            for delta in [0isize, -1, 1, -2, 2] {
-                                let cand = (sf_base as isize) + delta;
-                                if cand < 0 { continue; }
-                                let off = cand as usize;
-                                if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
-                                bindings::vTaskDelay(1);
-                                if let Ok(mut res) = decode_mib_from_stream(
-                                    &lte[off..off + SUBFRAME_SAMPLES_1P92M],
-                                    obs.pci,
-                                    obs.cfo_hz as f32,
-                                ) {
-                                    res.subframe0_offset = off;
-                                    mib_res = Some(res);
-                                    break 'mib;
-                                }
+                    let pss_global = obs_base + obs.pss_sample_idx;
+                    let anchor_off = if is_tdd { 2_204isize } else { 832isize };
+                    let base_mod = ((pss_global as isize) - anchor_off).rem_euclid(9_600) as usize;
+                    let mut sf_base = base_mod;
+                    'mib: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
+                        for delta in [0isize, -1, 1, -2, 2] {
+                            let cand = (sf_base as isize) + delta;
+                            if cand < 0 { continue; }
+                            let off = cand as usize;
+                            if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
+                            bindings::vTaskDelay(1);
+                            if let Ok(mut res) = decode_mib_from_stream(
+                                &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                                obs.pci,
+                                obs.cfo_hz as f32,
+                            ) {
+                                res.subframe0_offset = off;
+                                mib_res = Some(res);
+                                break 'mib;
                             }
-                            sf_base += 9_600;
                         }
-                    } else if let Ok(res) =
-                        decode_mib_from_stream(&lte[..n], obs.pci, obs.cfo_hz as f32)
-                    {
-                        mib_res = Some(res);
+                        sf_base += 9_600;
                     }
 
                     let mut entry = ScanHit {
@@ -3234,31 +3373,33 @@ pub mod device {
                             let mut off = mr.subframe0_offset;
                             let mut sf = 0u8;
                             let mut tries = 0u32;
-                            while off + SUBFRAME_SAMPLES_1P92M <= n && tries < 8 {
-                                bindings::vTaskDelay(1);
-                                tries += 1;
-                                if let Ok(DecodedSib::Sib1(s1)) = try_decode_sib_subframe(
-                                    &lte[off..off + SUBFRAME_SAMPLES_1P92M],
-                                    obs.pci,
-                                    sf,
-                                    obs.cfo_hz as f32,
-                                    6,
-                                    128,
-                                    &mib,
-                                    is_tdd,
-                                    false,
-                                    None,
-                                ) {
-                                    entry.has_sib1 = true;
-                                    if s1.plmn_count > 0 {
-                                        entry.plmn = s1.plmn_list[0].plmn;
+                            while off + SUBFRAME_SAMPLES_1P92M <= n && tries < 20 {
+                                if sf == 5 {
+                                    bindings::vTaskDelay(1);
+                                    tries += 1;
+                                    if let Ok(DecodedSib::Sib1(s1)) = try_decode_sib_subframe(
+                                        &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                                        obs.pci,
+                                        sf,
+                                        obs.cfo_hz as f32,
+                                        6,
+                                        128,
+                                        &mib,
+                                        is_tdd,
+                                        false,
+                                        None,
+                                    ) {
+                                        entry.has_sib1 = true;
+                                        if s1.plmn_count > 0 {
+                                            entry.plmn = s1.plmn_list[0].plmn;
+                                        }
+                                        entry.tac = s1.tac;
+                                        entry.cell_id = s1.cell_id;
+                                        if s1.freq_band_indicator > 0 {
+                                            entry.band = s1.freq_band_indicator;
+                                        }
+                                        break;
                                     }
-                                    entry.tac = s1.tac;
-                                    entry.cell_id = s1.cell_id;
-                                    if s1.freq_band_indicator > 0 {
-                                        entry.band = s1.freq_band_indicator;
-                                    }
-                                    break;
                                 }
                                 off += SUBFRAME_SAMPLES_1P92M;
                                 sf = (sf + 1) % 10;
@@ -3381,14 +3522,28 @@ pub mod device {
         let sel = if argc >= 3 { cstr_to_str(argv[2]) } else { "all" };
         let Some(ranges) = select_scan_bands(sel) else {
             printf(
-                c"usage: lte scan [b40|b41|b38|b7|b1|b3|all] [step_mhz]\n".as_ptr(),
+                c"usage: lte scan [b40|b41|b38|b7|b1|b3|all] [step_mhz|freq_mhz]\n".as_ptr(),
             );
             return;
         };
-        let step_override = if argc >= 4 {
-            (atoi(argv[3]).clamp(1, 20)) as u32
+        let (single, step_override) = if argc >= 4 {
+            let v = atoi(argv[3]);
+            if (1800..=2800).contains(&v) && ranges.len() == 1 {
+                (
+                    Some(ScanBandRange {
+                        band: ranges[0].band,
+                        dl_min_mhz: v as u32,
+                        dl_max_mhz: v as u32,
+                        default_step_mhz: 1,
+                        is_tdd: ranges[0].is_tdd,
+                    }),
+                    1u32,
+                )
+            } else {
+                (None, (v.clamp(1, 20)) as u32)
+            }
         } else {
-            0
+            (None, 0u32)
         };
         if S_SCAN_RUNNING.swap(true, Ordering::AcqRel) {
             printf(c"lte scan: already running\n".as_ptr());
@@ -3404,6 +3559,7 @@ pub mod device {
             job_ptr,
             ScanJob {
                 ranges,
+                single,
                 step_override,
                 done: AtomicBool::new(false),
             },
@@ -3538,9 +3694,12 @@ pub mod device {
         }
         let n = (rc as usize).min(max_samples);
 
+        let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let scan_cfg = LteScanConfig {
-            min_pss_corr_x10k: 2_500,
-            min_sss_corr_x10k: 3_500,
+            min_pss_corr_x10k: 2_000,
+            min_sss_corr_x10k: 2_500,
+            enable_fdd: !is_tdd_band,
+            enable_tdd: true,
             ..LteScanConfig::default()
         };
         let mut hit = None;
@@ -4123,11 +4282,140 @@ pub mod device {
             cli_handle_lte_attach(argc, argv);
         } else if strcmp(argv[1], c"detach".as_ptr()) == 0 {
             cli_handle_lte_detach();
+        } else if strcmp(argv[1], c"ping".as_ptr()) == 0 {
+            if argc < 3 {
+                printf(c"usage: lte ping <dst_ip> [count]\n".as_ptr());
+                return;
+            }
+            if !crate::lte_netif::device::lte_netif_has_bearer() {
+                printf(c"lte ping err: lte0 bearer is down (attach first)\n".as_ptr());
+                return;
+            }
+            let ip_len = strlen(argv[2]);
+            let ip_str = slice::from_raw_parts(argv[2] as *const u8, ip_len);
+            let mut octets = [0u8; 4];
+            let mut oi = 0usize;
+            let mut valid = true;
+            if let Ok(s) = core::str::from_utf8(ip_str) {
+                for part in s.split('.') {
+                    if oi >= 4 {
+                        valid = false;
+                        break;
+                    }
+                    match part.parse::<u8>() {
+                        Ok(v) => octets[oi] = v,
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    oi += 1;
+                }
+            } else {
+                valid = false;
+            }
+            if !valid || oi != 4 {
+                printf(c"lte ping err: invalid IPv4 address\n".as_ptr());
+                return;
+            }
+            let count = if argc >= 4 {
+                let cs = slice::from_raw_parts(argv[3] as *const u8, strlen(argv[3]));
+                core::str::from_utf8(cs)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(4)
+                    .clamp(1, 20)
+            } else {
+                4
+            };
+            printf(
+                c"lte ping: dst=%u.%u.%u.%u count=%lu bearer=UP (ICMP echo waits on live RF attach RAR)\n"
+                    .as_ptr(),
+                octets[0] as c_uint,
+                octets[1] as c_uint,
+                octets[2] as c_uint,
+                octets[3] as c_uint,
+                count as c_ulong,
+            );
+        } else if strcmp(argv[1], c"bench".as_ptr()) == 0 {
+            if argc < 3 {
+                printf(c"usage: lte bench capture16m <mhz> [count] | rx-hops [windows]\n".as_ptr());
+                return;
+            }
+            if strcmp(argv[2], c"capture16m".as_ptr()) == 0 {
+                if argc < 4 {
+                    printf(c"usage: lte bench capture16m <mhz> [count]\n".as_ptr());
+                    return;
+                }
+                use openmac_sdr::runtime::{openmac_sdr_capture_and_report, openmac_sdr_set_freq};
+                let parse_arg = |p: *const c_char| -> Option<u32> {
+                    let s = slice::from_raw_parts(p as *const u8, strlen(p));
+                    core::str::from_utf8(s).ok()?.parse::<u32>().ok()
+                };
+                let mhz = parse_arg(argv[3]).unwrap_or(2350);
+                let count = if argc >= 5 {
+                    parse_arg(argv[4]).unwrap_or(1024) as usize
+                } else {
+                    1024
+                };
+                if openmac_sdr_set_freq(mhz) != 0 {
+                    printf(c"lte bench capture16m err: set_freq %lu failed\n".as_ptr(), mhz as c_ulong);
+                    return;
+                }
+                let rc = openmac_sdr_capture_and_report(count, 6, true);
+                printf(
+                    c"lte bench capture16m: mhz=%lu rate=16M count=%lu rc=%d\n".as_ptr(),
+                    mhz as c_ulong,
+                    count as c_ulong,
+                    rc as c_int,
+                );
+            } else if strcmp(argv[2], c"rx-hops".as_ptr()) == 0 {
+                use openmac_sdr::runtime::openmac_sdr_pingpong_capture_1p92m;
+                let parse_arg = |p: *const c_char| -> Option<u32> {
+                    let s = slice::from_raw_parts(p as *const u8, strlen(p));
+                    core::str::from_utf8(s).ok()?.parse::<u32>().ok()
+                };
+                let windows = if argc >= 4 {
+                    parse_arg(argv[3]).unwrap_or(1000).clamp(1, 5000)
+                } else {
+                    1000
+                };
+                let max_samples = 3_840usize; // 2 ms @ 1.92 MS/s
+                let raw_ptr = alloc_psram_only(max_samples, core::mem::size_of::<[i16; 2]>())
+                    as *mut [i16; 2];
+                if raw_ptr.is_null() {
+                    printf(c"lte bench rx-hops err: PSRAM alloc failed\n".as_ptr());
+                    return;
+                }
+                let mut ok = 0u32;
+                let mut err = 0u32;
+                let mut total_overruns = 0u32;
+                for _ in 0..windows {
+                    let mut ov = 0u32;
+                    let rc = openmac_sdr_pingpong_capture_1p92m(raw_ptr, max_samples, 2, &mut ov);
+                    if rc >= 0 {
+                        ok += 1;
+                    } else {
+                        err += 1;
+                    }
+                    total_overruns = total_overruns.saturating_add(ov);
+                }
+                free(raw_ptr as *mut c_void);
+                printf(
+                    c"lte bench rx-hops: windows=%lu ok=%lu err=%lu overruns=%lu\n".as_ptr(),
+                    windows as c_ulong,
+                    ok as c_ulong,
+                    err as c_ulong,
+                    total_overruns as c_ulong,
+                );
+            } else {
+                printf(c"usage: lte bench capture16m <mhz> [count] | rx-hops [windows]\n".as_ptr());
+            }
         } else if strcmp(argv[1], c"loopback".as_ptr()) == 0 {
             cli_handle_lte_loopback(argc, argv);
         } else {
             printf(
-                c"usage: lte scan [band|all] | mib <mhz> [ms] | sib <mhz> [ms] | attach <mhz|loopback> [apn] | detach | loopback [netif] | status | bands | netif status|init | sim status|save|load [kv]|clear\n"
+                c"usage: lte scan [band|all] | mib <mhz> [ms] | sib <mhz> [ms] | attach <mhz|loopback> [apn] | detach | ping <dst_ip> [count] | bench capture16m|rx-hops | loopback [netif] | status | bands | netif status|init | sim status|save|load [kv]|provision <imsi> [apn]|clear\n"
                     .as_ptr(),
             );
         }
