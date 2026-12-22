@@ -3174,6 +3174,7 @@ pub mod device {
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     struct ScanJob {
         ranges: &'static [ScanBandRange],
+        single: Option<ScanBandRange>,
         step_override: u32,
         done: AtomicBool,
     }
@@ -3181,7 +3182,11 @@ pub mod device {
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     unsafe extern "C" fn lte_scan_task(arg: *mut c_void) {
         let job = &mut *(arg as *mut ScanJob);
-        run_lte_scan_inner(job.ranges, job.step_override);
+        if let Some(one) = job.single {
+            run_lte_scan_inner(core::slice::from_ref(&one), job.step_override);
+        } else {
+            run_lte_scan_inner(job.ranges, job.step_override);
+        }
         job.done.store(true, Ordering::Release);
         bindings::vTaskDelete(ptr::null_mut());
     }
@@ -3480,14 +3485,28 @@ pub mod device {
         let sel = if argc >= 3 { cstr_to_str(argv[2]) } else { "all" };
         let Some(ranges) = select_scan_bands(sel) else {
             printf(
-                c"usage: lte scan [b40|b41|b38|b7|b1|b3|all] [step_mhz]\n".as_ptr(),
+                c"usage: lte scan [b40|b41|b38|b7|b1|b3|all] [step_mhz|freq_mhz]\n".as_ptr(),
             );
             return;
         };
-        let step_override = if argc >= 4 {
-            (atoi(argv[3]).clamp(1, 20)) as u32
+        let (single, step_override) = if argc >= 4 {
+            let v = atoi(argv[3]);
+            if (1800..=2800).contains(&v) && ranges.len() == 1 {
+                (
+                    Some(ScanBandRange {
+                        band: ranges[0].band,
+                        dl_min_mhz: v as u32,
+                        dl_max_mhz: v as u32,
+                        default_step_mhz: 1,
+                        is_tdd: ranges[0].is_tdd,
+                    }),
+                    1u32,
+                )
+            } else {
+                (None, (v.clamp(1, 20)) as u32)
+            }
         } else {
-            0
+            (None, 0u32)
         };
         if S_SCAN_RUNNING.swap(true, Ordering::AcqRel) {
             printf(c"lte scan: already running\n".as_ptr());
@@ -3503,6 +3522,7 @@ pub mod device {
             job_ptr,
             ScanJob {
                 ranges,
+                single,
                 step_override,
                 done: AtomicBool::new(false),
             },
