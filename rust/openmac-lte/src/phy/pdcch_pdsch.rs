@@ -4433,25 +4433,60 @@ pub fn encode_dl_data_subframe(
         *s = Iq16::default();
     }
     let slot_samples = cp.slot_samples(n_fft);
-    let mut td_sym = [Complex32::ZERO; 2208];
+    let mut td_sym_small = [Complex32::ZERO; 160]; // covers 6-PRB normal (138) & extended (160) CP
     for sym in 0..n_sym_dl {
         let slot = sym / n_sym_slot;
         let sym_in_slot = sym % n_sym_slot;
         let cp_len = cp.cp_len(n_fft, sym_in_slot);
+        let sym_len = cp_len + n_fft;
         let base = sym * n_sc;
-        ofdm_mod_symbol(
-            &grid_buf[base..base + n_sc],
-            cp_len,
-            n_rb_dl,
-            fft_work,
-            &mut td_sym[..cp_len + n_fft],
-        )?;
         let out_off = slot * slot_samples + cp.symbol_offset_in_slot(n_fft, sym_in_slot);
-        for i in 0..(cp_len + n_fft) {
-            let re = clamp_f32(td_sym[i].re * scale, -32767.0, 32767.0);
-            let im = clamp_f32(td_sym[i].im * scale, -32767.0, 32767.0);
-            out_iq[out_off + i] = Iq16::new(re as i16, im as i16);
+        if sym_len <= td_sym_small.len() {
+            ofdm_mod_symbol(
+                &grid_buf[base..base + n_sc],
+                cp_len,
+                n_rb_dl,
+                fft_work,
+                &mut td_sym_small[..sym_len],
+            )?;
+            for i in 0..sym_len {
+                let re = clamp_f32(td_sym_small[i].re * scale, -32767.0, 32767.0);
+                let im = clamp_f32(td_sym_small[i].im * scale, -32767.0, 32767.0);
+                out_iq[out_off + i] = Iq16::new(re as i16, im as i16);
+            }
+        } else {
+            ofdm_mod_symbol_large_to_iq(
+                &grid_buf[base..base + n_sc],
+                cp_len,
+                n_rb_dl,
+                sym_len,
+                scale,
+                fft_work,
+                &mut out_iq[out_off..out_off + sym_len],
+            )?;
         }
+    }
+    Ok(())
+}
+
+/// Out-of-line fallback for `> 6 PRB` (`cp_len + n_fft > 160`) so 6-PRB callers keep a
+/// `~1.3 KiB` stack frame instead of reserving `17.9 KiB` on ESP32-S3.
+#[inline(never)]
+fn ofdm_mod_symbol_large_to_iq(
+    freq_grid: &[Complex32],
+    cp_len: usize,
+    n_rb_dl: usize,
+    sym_len: usize,
+    scale: f32,
+    fft_work: &mut [Complex32],
+    out_sym: &mut [Iq16],
+) -> LteResult<()> {
+    let mut td_sym = [Complex32::ZERO; 2208]; // max 2048 + 160 normal CP
+    ofdm_mod_symbol(freq_grid, cp_len, n_rb_dl, fft_work, &mut td_sym[..sym_len])?;
+    for i in 0..sym_len {
+        let re = clamp_f32(td_sym[i].re * scale, -32767.0, 32767.0);
+        let im = clamp_f32(td_sym[i].im * scale, -32767.0, 32767.0);
+        out_sym[i] = Iq16::new(re as i16, im as i16);
     }
     Ok(())
 }
@@ -4514,26 +4549,39 @@ pub fn encode_dl_sib_subframe(
         e_buf,
     )?;
 
-    // OFDM modulate the superposed port grid into `Iq16`.
+    // OFDM modulate the superposed port grid into `Iq16` (1.3 KiB 6-PRB stack buffer; >6-PRB out-of-line).
     let slot_samples = cp.slot_samples(n_fft);
-    let mut td_sym = [Complex32::ZERO; 2208]; // max 2048 + 160 normal CP
+    let mut td_sym_small = [Complex32::ZERO; 160];
     for sym in 0..n_sym_sf {
         let slot = sym / n_sym_slot;
         let sym_in_slot = sym % n_sym_slot;
         let cp_len = cp.cp_len(n_fft, sym_in_slot);
+        let sym_len = cp_len + n_fft;
         let base = sym * n_sc;
-        ofdm_mod_symbol(
-            &grid_buf[base..base + n_sc],
-            cp_len,
-            n_rb_dl,
-            fft_work,
-            &mut td_sym[..cp_len + n_fft],
-        )?;
         let out_off = slot * slot_samples + cp.symbol_offset_in_slot(n_fft, sym_in_slot);
-        for i in 0..(cp_len + n_fft) {
-            let re = clamp_f32(td_sym[i].re * scale, -32767.0, 32767.0);
-            let im = clamp_f32(td_sym[i].im * scale, -32767.0, 32767.0);
-            out_iq[out_off + i] = Iq16::new(re as i16, im as i16);
+        if sym_len <= td_sym_small.len() {
+            ofdm_mod_symbol(
+                &grid_buf[base..base + n_sc],
+                cp_len,
+                n_rb_dl,
+                fft_work,
+                &mut td_sym_small[..sym_len],
+            )?;
+            for i in 0..sym_len {
+                let re = clamp_f32(td_sym_small[i].re * scale, -32767.0, 32767.0);
+                let im = clamp_f32(td_sym_small[i].im * scale, -32767.0, 32767.0);
+                out_iq[out_off + i] = Iq16::new(re as i16, im as i16);
+            }
+        } else {
+            ofdm_mod_symbol_large_to_iq(
+                &grid_buf[base..base + n_sc],
+                cp_len,
+                n_rb_dl,
+                sym_len,
+                scale,
+                fft_work,
+                &mut out_iq[out_off..out_off + sym_len],
+            )?;
         }
     }
 
