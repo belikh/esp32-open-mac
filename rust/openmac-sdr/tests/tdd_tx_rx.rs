@@ -126,6 +126,27 @@ fn tdd_resample_1p92m_to_5m_to_40m_all_7_slices_with_seams() {
     }
     let corr = (dot_re.hypot(dot_im)) / (e_ref.sqrt() * e_rx.sqrt());
     assert!(corr > 0.96, "full 7-slice seam roundtrip correlation too low: {corr:.4}");
+
+    // Measure 1.92 MHz image rejection directly on the 5.00 MS/s resampled tone (+180 kHz).
+    // At 5.00 MS/s, the 1.92 MHz image sits at 1.92 - 0.18 = 1.74 MHz and 1.92 + 0.18 = 2.10 MHz.
+    let mut sig_re = 0.0f64;
+    let mut sig_im = 0.0f64;
+    let mut img_re = 0.0f64;
+    let mut img_im = 0.0f64;
+    let n_dft = 2_000usize;
+    let start_dft = 100usize;
+    for k in 0..n_dft {
+        let s = IqSample::from_raw(buf_5m[start_dft + k]);
+        let (x, y) = (s.i as f64, s.q as f64);
+        let a_sig = -2.0 * PI * 180_000.0 * (k as f64) / 5_000_000.0;
+        let a_img = -2.0 * PI * (180_000.0 - 1_920_000.0) * (k as f64) / 5_000_000.0;
+        sig_re += x * a_sig.cos() - y * a_sig.sin();
+        sig_im += x * a_sig.sin() + y * a_sig.cos();
+        img_re += x * a_img.cos() - y * a_img.sin();
+        img_im += x * a_img.sin() + y * a_img.cos();
+    }
+    let rej_db = 20.0 * (sig_re.hypot(sig_im) / img_re.hypot(img_im).max(1e-9)).log10();
+    assert!(rej_db >= 30.0, "1.92 MHz image rejection {rej_db:.2} dB < 30 dB");
 }
 
 #[test]

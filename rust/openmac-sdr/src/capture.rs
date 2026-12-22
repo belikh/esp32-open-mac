@@ -2004,7 +2004,8 @@ impl Boxcar8Decimator {
 
 /// Precomputed Q15 Catmull-Rom 24-phase cubic weights (`24:25`, sum = `32_768` per row).
 /// Eliminates all divisions, modulo, and polynomial evaluations inside the hot loop (`HW-1`).
-const CUBIC_24_25_Q15: [[i16; 4]; 24] = [
+#[cfg_attr(target_arch = "xtensa", link_section = ".dram0.data")]
+static CUBIC_24_25_Q15: [[i16; 4]; 24] = [
     [0, 32767, 0, 0],
     [-627, 32629, 793, -27],
     [-1147, 32227, 1792, -104],

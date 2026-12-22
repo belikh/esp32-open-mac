@@ -381,11 +381,13 @@ pub fn ofdm_mod_slot(
     Ok(())
 }
 
-/// Precomputed 7-bit reversal permutation for `128`-point FFT/IFFT.
-const BITREV_128: [u8; 128] = [0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120, 4, 68, 36, 100, 20, 84, 52, 116, 12, 76, 44, 108, 28, 92, 60, 124, 2, 66, 34, 98, 18, 82, 50, 114, 10, 74, 42, 106, 26, 90, 58, 122, 6, 70, 38, 102, 22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126, 1, 65, 33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121, 5, 69, 37, 101, 21, 85, 53, 117, 13, 77, 45, 109, 29, 93, 61, 125, 3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 43, 107, 27, 91, 59, 123, 7, 71, 39, 103, 23, 87, 55, 119, 15, 79, 47, 111, 31, 95, 63, 127];
+/// Precomputed 7-bit reversal permutation for `128`-point FFT/IFFT (internal DRAM on Xtensa).
+#[cfg_attr(target_arch = "xtensa", link_section = ".dram0.data")]
+static BITREV_128: [u8; 128] = [0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120, 4, 68, 36, 100, 20, 84, 52, 116, 12, 76, 44, 108, 28, 92, 60, 124, 2, 66, 34, 98, 18, 82, 50, 114, 10, 74, 42, 106, 26, 90, 58, 122, 6, 70, 38, 102, 22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126, 1, 65, 33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121, 5, 69, 37, 101, 21, 85, 53, 117, 13, 77, 45, 109, 29, 93, 61, 125, 3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 43, 107, 27, 91, 59, 123, 7, 71, 39, 103, 23, 87, 55, 119, 15, 79, 47, 111, 31, 95, 63, 127];
 
-/// Precomputed Q15 twiddle factors `e^(+j 2 pi k / 128)` for `k = 0..64` (IFFT).
-const TWIDDLE_128_Q15: [(i16, i16); 64] = [
+/// Precomputed Q15 twiddle factors `e^(+j 2 pi k / 128)` for `k = 0..64` (internal DRAM on Xtensa).
+#[cfg_attr(target_arch = "xtensa", link_section = ".dram0.data")]
+static TWIDDLE_128_Q15: [(i16, i16); 64] = [
     (32767, 0),
     (32728, 1608),
     (32609, 3212),
@@ -452,68 +454,95 @@ const TWIDDLE_128_Q15: [(i16, i16); 64] = [
     (-32728, 1608),
 ];
 
-/// Fast fixed-point Q15 `128`-point inverse FFT in place (zero `f32`, zero trig calls,
-/// `.iram1.openmac` on Xtensa ESP32-S3, `HW-1`).
+/// Fast fixed-point Q15 `128`-point inverse FFT in place (zero `f32`, zero trig calls, zero
+/// bounds checks, internal DRAM LUTs, `.iram1.openmac` on Xtensa ESP32-S3, `HW-1`).
 ///
-/// Each of the 7 radix-2 stages applies `>> 1` scaling to prevent overflow (`total = 1/128`,
-/// matching standard normalised IFFT).
+/// Stages 1 (`w = 1`) and 2 (`w in {1, +j}`) execute zero multiplications.
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 pub fn ifft_128_q15(buf: &mut [(i16, i16); 128]) {
-    // Bit-reversal swap using precomputed LUT.
-    let mut i = 0usize;
-    while i < 128 {
-        let j = BITREV_128[i] as usize;
-        if i < j {
-            buf.swap(i, j);
+    unsafe {
+        let bp = buf.as_mut_ptr();
+        let br = BITREV_128.as_ptr();
+        let tw = TWIDDLE_128_Q15.as_ptr();
+
+        // Bit-reversal swap using internal-DRAM LUT (zero bounds checks).
+        let mut i = 0usize;
+        while i < 128 {
+            let j = *br.add(i) as usize;
+            if i < j {
+                let a = *bp.add(i);
+                *bp.add(i) = *bp.add(j);
+                *bp.add(j) = a;
+            }
+            i += 1;
         }
-        i += 1;
-    }
 
-    // Stage 1 (len=2, half=1, w=1).
-    let mut base = 0usize;
-    while base < 128 {
-        let (ur, ui) = (buf[base].0 as i32, buf[base].1 as i32);
-        let (vr, vi) = (buf[base + 1].0 as i32, buf[base + 1].1 as i32);
-        buf[base] = (((ur + vr) >> 1) as i16, ((ui + vi) >> 1) as i16);
-        buf[base + 1] = (((ur - vr) >> 1) as i16, ((ui - vi) >> 1) as i16);
-        base += 2;
-    }
-
-    // Stages 2..=7 (len = 4, 8, 16, 32, 64, 128).
-    let mut len = 4usize;
-    let mut step = 32usize; // 128 / 4
-    while len <= 128 {
-        let half = len >> 1;
+        // Stage 1: len = 2, half = 1, w = 1 (zero multiplies).
         let mut base = 0usize;
         while base < 128 {
-            let mut k = 0usize;
-            let mut tw_idx = 0usize;
-            while k < half {
-                let (wr, wi) = (
-                    TWIDDLE_128_Q15[tw_idx].0 as i32,
-                    TWIDDLE_128_Q15[tw_idx].1 as i32,
-                );
-                let u = buf[base + k];
-                let v = buf[base + k + half];
-                let (ur, ui) = (u.0 as i32, u.1 as i32);
-                let (vr, vi) = (v.0 as i32, v.1 as i32);
-                // Complex multiply v * w in Q15 (safe in i32: |v|<=32767, |w|<=32767 -> |prod|<=2.14e9).
-                let tr = (vr * wr - vi * wi + (1 << 14)) >> 15;
-                let ti = (vr * wi + vi * wr + (1 << 14)) >> 15;
-                buf[base + k] = (
-                    ((ur + tr) >> 1).clamp(-32767, 32767) as i16,
-                    ((ui + ti) >> 1).clamp(-32767, 32767) as i16,
-                );
-                buf[base + k + half] = (
-                    ((ur - tr) >> 1).clamp(-32767, 32767) as i16,
-                    ((ui - ti) >> 1).clamp(-32767, 32767) as i16,
-                );
-                k += 1;
-                tw_idx += step;
-            }
-            base += len;
+            let u = *bp.add(base);
+            let v = *bp.add(base + 1);
+            let (ur, ui) = (u.0 as i32, u.1 as i32);
+            let (vr, vi) = (v.0 as i32, v.1 as i32);
+            *bp.add(base) = (((ur + vr) >> 1) as i16, ((ui + vi) >> 1) as i16);
+            *bp.add(base + 1) = (((ur - vr) >> 1) as i16, ((ui - vi) >> 1) as i16);
+            base += 2;
         }
-        len <<= 1;
-        step >>= 1;
+
+        // Stage 2: len = 4, half = 2, w = {1, +j} (zero multiplies).
+        let mut base = 0usize;
+        while base < 128 {
+            // k = 0: w = 1
+            let u0 = *bp.add(base);
+            let v0 = *bp.add(base + 2);
+            let (ur, ui) = (u0.0 as i32, u0.1 as i32);
+            let (vr, vi) = (v0.0 as i32, v0.1 as i32);
+            *bp.add(base) = (((ur + vr) >> 1) as i16, ((ui + vi) >> 1) as i16);
+            *bp.add(base + 2) = (((ur - vr) >> 1) as i16, ((ui - vi) >> 1) as i16);
+            // k = 1: w = +j => v*w = (-vi, +vr)
+            let u1 = *bp.add(base + 1);
+            let v1 = *bp.add(base + 3);
+            let (ur, ui) = (u1.0 as i32, u1.1 as i32);
+            let (vr, vi) = (v1.0 as i32, v1.1 as i32);
+            *bp.add(base + 1) = (((ur - vi) >> 1) as i16, ((ui + vr) >> 1) as i16);
+            *bp.add(base + 3) = (((ur + vi) >> 1) as i16, ((ui - vr) >> 1) as i16);
+            base += 4;
+        }
+
+        // Stages 3..=7: len = 8, 16, 32, 64, 128 (raw pointers, zero bounds checks).
+        let mut len = 8usize;
+        let mut step = 16usize;
+        while len <= 128 {
+            let half = len >> 1;
+            let mut base = 0usize;
+            while base < 128 {
+                let mut u_ptr = bp.add(base);
+                let mut v_ptr = u_ptr.add(half);
+                let mut tw_ptr = tw;
+                let mut k = 0usize;
+                while k < half {
+                    let w = *tw_ptr;
+                    let wr = w.0 as i32;
+                    let wi = w.1 as i32;
+                    let u = *u_ptr;
+                    let v = *v_ptr;
+                    let ur = u.0 as i32;
+                    let ui = u.1 as i32;
+                    let vr = v.0 as i32;
+                    let vi = v.1 as i32;
+                    let tr = (vr * wr - vi * wi + (1 << 14)) >> 15;
+                    let ti = (vr * wi + vi * wr + (1 << 14)) >> 15;
+                    *u_ptr = (((ur + tr) >> 1) as i16, ((ui + ti) >> 1) as i16);
+                    *v_ptr = (((ur - tr) >> 1) as i16, ((ui - ti) >> 1) as i16);
+                    u_ptr = u_ptr.add(1);
+                    v_ptr = v_ptr.add(1);
+                    tw_ptr = tw_ptr.add(step);
+                    k += 1;
+                }
+                base += len;
+            }
+            len <<= 1;
+            step >>= 1;
+        }
     }
 }
