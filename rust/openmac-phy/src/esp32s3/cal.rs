@@ -1,6 +1,17 @@
 //! ESP32-S3 PHY calibration routines: analog RC/delay, temperature sensor,
 //! power detector, RX/TX gain tables, RX DC/IQ/spur/sat cal, TX DC/IQ/cap/pwrctrl
 //! cal (ported from `phy_s3_cal.c`).
+//!
+//! # Safety contract (ported C API mirror)
+//!
+//! The `pub unsafe` entry points in this module mirror an ESP-IDF / legacy C
+//! API one-for-one. The caller's contract is that C API's contract: initialised
+//! PHY/COEX state, valid register and buffer arguments, and the correct chip
+//! variant. Per-function `# Safety` sections are omitted by design; the
+//! module-wide `clippy::missing_safety_doc` allow below records that decision.
+//! Code adding Rust-side invariants beyond the C contract must document them
+//! inline.
+#![allow(clippy::missing_safety_doc)]
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 

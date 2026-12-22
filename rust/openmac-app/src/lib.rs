@@ -136,7 +136,7 @@ pub use mac::device::*;
 pub use main_app::device::*;
 pub use ota_server::{
     openmac_ota_consttime_eq, openmac_ota_find_header, openmac_ota_parse_hex_sha256,
-    openmac_ota_parse_request_line,
+    openmac_ota_parse_request_line, openmac_ota_token_policy, OtaTokenPolicy, OTA_TOKEN_MAX_LEN,
 };
 #[cfg(openmac_has_app_bindings)]
 pub use ota_server::device::*;

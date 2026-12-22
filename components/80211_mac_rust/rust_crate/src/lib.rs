@@ -410,6 +410,26 @@ pub struct InfraStack<IO: MacBackendIo> {
     pub ba_scratch: BaRxScratch,
 }
 
+/// Mutually-exclusive storage for the two MAC stack variants.
+///
+/// # Safety (invariant contract)
+///
+/// This union is only sound while **both** of the following hold:
+///
+/// 1. `MeshNode<IO>` and `InfraStack<IO>` are Drop-free, zero-heap PODs that
+///    are valid initialised from all-zero bytes (fixed-array state machines,
+///    no `Vec`/`Box`/`Drop` impls — both types are `#![no_std]` with fixed
+///    arrays only).
+/// 2. Every access goes through [`MacRuntime::mesh`]/`mesh_mut`/`infra`/
+///    `infra_mut`, which gate on the `kind` discriminant being set
+///    *alongside* the zero-initialisation in `zero_storage_as_mesh`/
+///    `zero_storage_as_infra`.
+///
+/// Adding a field with a `Drop` impl, a heap pointer, or a non-zero
+/// initialisation invariant to either stack type silently breaks this union
+/// (the compiler cannot check it). If that ever becomes necessary, replace
+/// the raw zero-init with `MaybeUninit::<T>::zeroed()` plus a per-type
+/// `from_zeroed()` constructor so the requirement lives next to the type.
 #[repr(C)]
 union StackStorage<IO: MacBackendIo> {
     uninit: (),
@@ -566,6 +586,10 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
 
     fn zero_storage_as_mesh(&mut self) -> &mut MeshNode<IO> {
         unsafe {
+            // SAFETY: see the `StackStorage` invariant contract — `MeshNode`
+            // is a Drop-free POD valid from zeroed bytes, and `kind` is set
+            // immediately after the zero-init so no accessor can observe the
+            // intermediate state.
             core::ptr::write_bytes(&mut self.storage as *mut StackStorage<IO>, 0, 1);
             self.kind = ActiveKind::Mesh;
             &mut *self.storage.mesh
@@ -574,6 +598,9 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
 
     fn zero_storage_as_infra(&mut self) -> &mut InfraStack<IO> {
         unsafe {
+            // SAFETY: see the `StackStorage` invariant contract — `InfraStack`
+            // is a Drop-free POD valid from zeroed bytes, and `kind` is set
+            // immediately after the zero-init.
             core::ptr::write_bytes(&mut self.storage as *mut StackStorage<IO>, 0, 1);
             self.kind = ActiveKind::Infra;
             let infra = &mut *self.storage.infra;

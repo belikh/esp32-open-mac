@@ -356,6 +356,24 @@ pub mod device {
         SyncCell::new([0; core::mem::size_of::<idf::sockaddr_in>()]);
     static UDP_ENABLED: AtomicBool = AtomicBool::new(false);
 
+    /// Serialises `aquila_stream_start`/`aquila_stream_stop` against each other
+    /// and guards the socket-swap and retired-fd bookkeeping. The lock is
+    /// never held across `lwip_sendto`/`lwip_close`: a blocking send on a
+    /// congested network must not stall the other core inside a critical
+    /// section. Closes happen exclusively in the stream task's own context
+    /// (see [`drain_retired_fds`]).
+    static STREAM_LIFECYCLE: Spinlock = Spinlock::new();
+
+    /// Sockets retired by start/stop, awaiting a close by the stream task.
+    const UDP_RETIRED_SLOTS: usize = 4;
+    static UDP_RETIRED: SyncCell<[c_int; UDP_RETIRED_SLOTS]> = SyncCell::new([-1; UDP_RETIRED_SLOTS]);
+    static UDP_RETIRED_N: AtomicU32 = AtomicU32::new(0);
+    static UDP_RETIRED_OVERFLOW: AtomicU32 = AtomicU32::new(0);
+
+    /// Single-creator guard so concurrent `aquila_stream_start` calls cannot
+    /// both spawn a stream task.
+    static TASK_STARTING: AtomicBool = AtomicBool::new(false);
+
     static SEQ_COUNTER: SyncCell<u64> = SyncCell::new(0);
     static RX_TOTAL: AtomicU32 = AtomicU32::new(0);
     static RING_DROPS: AtomicU32 = AtomicU32::new(0);
@@ -551,6 +569,10 @@ pub mod device {
         while STREAM_RUNNING.load(Ordering::Relaxed) {
             let _ = idf::ulTaskGenericNotifyTake(0, rtos::PD_TRUE, pd_ms_to_ticks(5));
 
+            // Close sockets retired by start/stop in this (sequential) task
+            // context; any send that referenced them has already completed.
+            drain_retired_fds();
+
             let slot = &mut *TASK_SLOT.get();
             let wire_buf = &mut *WIRE_BUF.get();
             while pop_ring_slot(slot) {
@@ -656,14 +678,61 @@ pub mod device {
             }
         }
 
-        let fd = *UDP_FD.get();
-        if fd >= 0 {
-            idf::lwip_close(fd);
-            *UDP_FD.get() = -1;
-        }
+        // The registered socket was retired by `aquila_stream_stop` before
+        // RUNNING went false; drain anything left over, then retire our
+        // handle so a subsequent start observes a clean slate.
+        drain_retired_fds();
         UDP_ENABLED.store(false, Ordering::Relaxed);
         *STREAM_TASK.get() = ptr::null_mut();
         idf::vTaskDelete(ptr::null_mut());
+    }
+
+    /// Push a socket onto the retired list for the stream task to close in its
+    /// own context.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold [`STREAM_LIFECYCLE`]. `fd` must be an open socket
+    /// that is no longer registered in [`UDP_FD`].
+    unsafe fn retire_fd_locked(fd: c_int) {
+        let n = UDP_RETIRED_N.load(Ordering::Relaxed);
+        if (n as usize) < UDP_RETIRED_SLOTS {
+            let ring = UDP_RETIRED.get() as *mut c_int;
+            *ring.add(n as usize) = fd;
+            UDP_RETIRED_N.store(n + 1, Ordering::Relaxed);
+        } else {
+            // Pathological burst: the task has not run for several swaps.
+            // Closing here could race an in-flight send, so leak the fd and
+            // count the event instead (bounded: at most one fd per overflow).
+            UDP_RETIRED_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Close retired sockets in the caller's (stream task) context, outside
+    /// any lock. A send that read the fd before a swap completes before the
+    /// next drain, because the task is strictly sequential.
+    unsafe fn drain_retired_fds() {
+        loop {
+            STREAM_LIFECYCLE.enter();
+            let n = UDP_RETIRED_N.load(Ordering::Relaxed);
+            let fd = if n > 0 {
+                let ring = UDP_RETIRED.get() as *mut c_int;
+                let out = *ring.add(0);
+                for i in 0..(n as usize - 1) {
+                    *ring.add(i) = *ring.add(i + 1);
+                }
+                *ring.add(n as usize - 1) = -1;
+                UDP_RETIRED_N.store(n - 1, Ordering::Relaxed);
+                out
+            } else {
+                -1
+            };
+            STREAM_LIFECYCLE.exit();
+            if fd < 0 {
+                break;
+            }
+            idf::lwip_close(fd);
+        }
     }
 
     #[no_mangle]
@@ -674,13 +743,11 @@ pub mod device {
         if udp_port == 0 {
             udp_port = AQCI_DEFAULT_UDP_PORT;
         }
-        let old_fd = *UDP_FD.get();
-        if old_fd >= 0 {
-            idf::lwip_close(old_fd);
-            *UDP_FD.get() = -1;
-        }
-        UDP_ENABLED.store(false, Ordering::Relaxed);
 
+        // Validate and create the new socket BEFORE touching shared state, so
+        // a failure leaves the previous configuration intact.
+        let mut new_fd: c_int = -1;
+        let mut new_dst = [0u8; core::mem::size_of::<idf::sockaddr_in>()];
         if !udp_ip.is_null() && *udp_ip != 0 {
             let mut addr: idf::in_addr = core::mem::zeroed();
             if idf::ip4addr_aton(udp_ip, &mut addr as *mut _ as *mut _) == 0 {
@@ -694,14 +761,29 @@ pub mod device {
             if fd < 0 {
                 return idf::ESP_FAIL as idf::esp_err_t;
             }
-            let dst = UDP_DST.get() as *mut idf::sockaddr_in;
-            ptr::write_bytes(dst, 0, 1);
+            let dst = new_dst.as_mut_ptr() as *mut idf::sockaddr_in;
             (*dst).sin_family = idf::AF_INET as _;
             (*dst).sin_port = udp_port.to_be();
             (*dst).sin_addr = addr;
-            *UDP_FD.get() = fd;
-            UDP_ENABLED.store(true, Ordering::Relaxed);
+            new_fd = fd;
         }
+
+        // Swap under the lifecycle lock; the outgoing socket is retired (not
+        // closed here) so a send still in flight on it in the task can never
+        // race a close. The task closes retired sockets on its next drain.
+        STREAM_LIFECYCLE.enter();
+        let old_fd = *UDP_FD.get();
+        *UDP_FD.get() = new_fd;
+        ptr::copy_nonoverlapping(
+            new_dst.as_ptr(),
+            UDP_DST.get() as *mut u8,
+            core::mem::size_of::<idf::sockaddr_in>(),
+        );
+        UDP_ENABLED.store(new_fd >= 0, Ordering::Relaxed);
+        if old_fd >= 0 {
+            retire_fd_locked(old_fd);
+        }
+        STREAM_LIFECYCLE.exit();
 
         let cfg = idf::wifi_csi_config_t {
             lltf_en: true,
@@ -715,6 +797,16 @@ pub mod device {
         };
         let err = esp_wifi_set_csi_config(&cfg);
         if err != idf::ESP_OK as idf::esp_err_t {
+            // Roll the socket swap back so a failed start leaves no live fd
+            // behind (matches the old behaviour of disabling UDP on start).
+            STREAM_LIFECYCLE.enter();
+            let fd = *UDP_FD.get();
+            *UDP_FD.get() = -1;
+            UDP_ENABLED.store(false, Ordering::Relaxed);
+            if fd >= 0 {
+                retire_fd_locked(fd);
+            }
+            STREAM_LIFECYCLE.exit();
             return err;
         }
 
@@ -724,20 +816,58 @@ pub mod device {
             GLOBAL_MIN_US.load(Ordering::Relaxed),
         );
         STREAM_RUNNING.store(true, Ordering::Release);
-        if (*STREAM_TASK.get()).is_null() {
-            let ok = xTaskCreatePinnedToCore(
-                Some(aquila_stream_task),
-                c"aquila_csi".as_ptr(),
-                4096,
-                ptr::null_mut(),
-                4,
-                STREAM_TASK.get(),
-                0x7fff_ffff, // tskNO_AFFINITY
-            );
-            if ok != rtos::PD_TRUE {
-                STREAM_RUNNING.store(false, Ordering::Release);
-                return idf::ESP_ERR_NO_MEM as idf::esp_err_t;
+        // Single-creator guard with bounded retry: concurrent starts cannot
+        // both spawn a task, and a loser whose winner hit an allocation
+        // failure takes over creation instead of returning success while no
+        // task drains the ring. The running task re-reads UDP_FD/UDP_ENABLED
+        // every iteration, so reusing a live task is always safe.
+        let mut task_ready = false;
+        for _ in 0..3 {
+            if TASK_STARTING
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                // Another start holds the creator slot; wait for it to
+                // finish (bounded ~200 ms), then re-check the handle.
+                for _ in 0..40 {
+                    if !TASK_STARTING.load(Ordering::Acquire) {
+                        break;
+                    }
+                    idf::vTaskDelay(pd_ms_to_ticks(5));
+                }
+                if !(*STREAM_TASK.get()).is_null() {
+                    task_ready = true;
+                    break;
+                }
+                // Winner failed or raced: loop around and try to create.
+                continue;
             }
+            if (*STREAM_TASK.get()).is_null() {
+                let ok = xTaskCreatePinnedToCore(
+                    Some(aquila_stream_task),
+                    c"aquila_csi".as_ptr(),
+                    4096,
+                    ptr::null_mut(),
+                    4,
+                    STREAM_TASK.get(),
+                    0x7fff_ffff, // tskNO_AFFINITY
+                );
+                TASK_STARTING.store(false, Ordering::Release);
+                if ok != rtos::PD_TRUE {
+                    STREAM_RUNNING.store(false, Ordering::Release);
+                    return idf::ESP_ERR_NO_MEM as idf::esp_err_t;
+                }
+            } else {
+                TASK_STARTING.store(false, Ordering::Release);
+            }
+            task_ready = true;
+            break;
+        }
+        if !task_ready {
+            // Three attempts and still no task: report failure honestly
+            // instead of returning success with a dead stream.
+            STREAM_RUNNING.store(false, Ordering::Release);
+            return idf::ESP_ERR_NO_MEM as idf::esp_err_t;
         }
 
         openmac_csi_register_ext_cb(Some(aquila_csi_ext_callback), ptr::null_mut());
@@ -751,10 +881,39 @@ pub mod device {
         SWEEP_MODE.store(aquila_sweep_mode_t::AQUILA_SWEEP_OFF as u32, Ordering::Relaxed);
         BEACON_INTERVAL_MS.store(0, Ordering::Relaxed);
         DUMP_REMAINING.store(0, Ordering::Relaxed);
+
+        // Retire the socket under the lifecycle lock; the task closes it in
+        // its own context, so no send can race the close.
+        STREAM_LIFECYCLE.enter();
+        let fd = *UDP_FD.get();
+        *UDP_FD.get() = -1;
+        UDP_ENABLED.store(false, Ordering::Relaxed);
+        if fd >= 0 {
+            retire_fd_locked(fd);
+        }
+        STREAM_LIFECYCLE.exit();
+
         STREAM_RUNNING.store(false, Ordering::Release);
         let task = *STREAM_TASK.get();
         if !task.is_null() {
             idf::xTaskGenericNotify(task, 0, 0, idf::eNotifyAction_eIncrement, ptr::null_mut());
+            // Bounded join (~200 ms max): let the task retire its handle and
+            // drain retired fds before returning, so a subsequent start does
+            // not race its exit. If the task is wedged, log and continue
+            // rather than hang the caller; a later start then reuses the
+            // stale handle until the task finally exits (residual window).
+            for _ in 0..40 {
+                if (*STREAM_TASK.get()).is_null() {
+                    break;
+                }
+                idf::vTaskDelay(pd_ms_to_ticks(5));
+            }
+            if !(*STREAM_TASK.get()).is_null() {
+                printf(
+                    c"csi: stream task did not retire within 200 ms; start may reuse stale handle\n"
+                        .as_ptr(),
+                );
+            }
         }
         idf::ESP_OK as idf::esp_err_t
     }

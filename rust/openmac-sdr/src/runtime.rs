@@ -621,7 +621,11 @@ mod device {
                 return -1;
             }
         };
-        let bank_ptr = bank_base(2).unwrap() as *const u32;
+        let Ok(bank2_base) = bank_base(2) else {
+            printf(c"sdr cap err: invalid bank\n".as_ptr());
+            return -1;
+        };
+        let bank_ptr = bank2_base as *const u32;
         let (mut min_i, mut max_i) = (i16::MAX, i16::MIN);
         let (mut min_q, mut max_q) = (i16::MAX, i16::MIN);
         let mut gain_min = u8::MAX;
@@ -1015,8 +1019,19 @@ mod device {
             printf(c"sdr ring err: %s\n".as_ptr(), err_name(e));
             return -1;
         }
-        let bank_ptr = bank_base(2).unwrap() as *mut u32;
-        let owner_bit = bank_usage_bit(2).unwrap();
+        let Ok(bank2_base) = bank_base(2) else {
+            printf(c"sdr ring err: invalid bank\n".as_ptr());
+            return -1;
+        };
+        let Ok(owner_bit) = bank_usage_bit(2) else {
+            printf(c"sdr ring err: invalid bank\n".as_ptr());
+            return -1;
+        };
+        let bank_ptr = bank2_base as *mut u32;
+        // Single-writer assumption: `SRAM_USAGE_3_REG` bank ownership is only
+        // touched by SDR capture sessions while the session guard is held; a
+        // concurrent writer would race this save/restore (see the mmio module
+        // docs in openmac-idf-sys for the locked-RMW alternatives).
         let saved_owner = read32(SRAM_USAGE_3_REG);
         let saved_cfg = read32(DUMP_CONFIG_REG);
         let hold_us = (dur_ms_arg.clamp(1, 20) as i64) * 1_000;
@@ -1455,7 +1470,13 @@ mod device {
     #[cfg(any(feature = "reserve-two-banks", feature = "reserve-all-banks"))]
     #[inline]
     unsafe fn fill_pingpong_sentinel(bank_idx: usize, at: u32, count: usize) {
-        let base = bank_base(bank_idx).unwrap() as *mut u32;
+        // `bank_idx` comes from the ping-pong tracker (0..DUMP_BANKS); an
+        // invalid index is a programming error — skip the fill rather than
+        // panic under `panic = "abort"`.
+        let Ok(bank_base_addr) = bank_base(bank_idx) else {
+            return;
+        };
+        let base = bank_base_addr as *mut u32;
         let start = (at & DUMP_RING_MASK) as usize;
         let first = count.min(DUMP_BANK_WORDS - start);
         fill_words_unrolled(base.add(start), first, RING_SENTINEL);
@@ -1531,6 +1552,9 @@ mod device {
 
         let saved_ctrl = read32(DUMP_CTRL_REG);
         let saved_cfg = read32(DUMP_CONFIG_REG);
+        // Single-writer assumption: bank ownership in `SRAM_USAGE_3_REG` is
+        // only modified by SDR capture sessions while the session guard is
+        // held; a concurrent writer would race this save/restore.
         let saved_owner = read32(SRAM_USAGE_3_REG);
 
         let mut fail_diag: (u64, usize, u32, u32, u32, u32, u32, i64, u8) =
@@ -1546,10 +1570,15 @@ mod device {
             write32(DUMP_CTRL_REG, 0);
             write32(DUMP_CONFIG_REG, DUMP_CONFIG_IQ);
             write32(DUMP_CTRL_REG, ctrl_base);
-            write32(
-                SRAM_USAGE_3_REG,
-                apply_bank_owner(saved_owner, bank_usage_bit(tracker.active_bank()).unwrap()),
-            );
+            // Invalid bank index is a programming-error class, not a hardware
+            // overrun: `fail_diag`/`record_overrun` describe RF timing failures
+            // and are intentionally not populated here. Unreachable on healthy
+            // hardware (tracker indices are bounded by `DUMP_BANKS`); the
+            // closure's exit path still restores every register it touched.
+            let Ok(owner_bit) = bank_usage_bit(tracker.active_bank()) else {
+                return Err(-4);
+            };
+            write32(SRAM_USAGE_3_REG, apply_bank_owner(saved_owner, owner_bit));
             write32(DUMP_CTRL_REG, ctrl_base | DUMP_CTRL_ENABLE_BIT);
             let mut active_start_cyc = read_ccount();
             let mut active_origin = read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK;
@@ -1604,14 +1633,21 @@ mod device {
                 let next_bank = tracker.next_bank();
 
                 // Exclusively hand the alternate bank to the dump engine before reading `finished_bank`.
-                write32(
-                    SRAM_USAGE_3_REG,
-                    apply_bank_owner(saved_owner, bank_usage_bit(next_bank).unwrap()),
-                );
+                // Programming-error class (see the arming site above): no
+                // `fail_diag`/`record_overrun`; register restore still runs.
+                let Ok(next_owner_bit) = bank_usage_bit(next_bank) else {
+                    return Err(-4);
+                };
+                write32(SRAM_USAGE_3_REG, apply_bank_owner(saved_owner, next_owner_bit));
                 active_start_cyc = read_ccount();
                 active_origin = read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK;
 
-                let bank_ref = &*(bank_base(finished_bank).unwrap() as *const [u32; DUMP_BANK_WORDS]);
+                // Programming-error class (see the arming site above): no
+                // `fail_diag`/`record_overrun`; register restore still runs.
+                let Ok(finished_base) = bank_base(finished_bank) else {
+                    return Err(-4);
+                };
+                let bank_ref = &*(finished_base as *const [u32; DUMP_BANK_WORDS]);
                 let unit = match tracker.record_switch(
                     bank_ref,
                     finished_origin,

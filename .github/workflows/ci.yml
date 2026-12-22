@@ -130,6 +130,44 @@ jobs:
           ln -sfn "$HOME/.cache/esp-idf-src" "$IDF_PATH"
           cargo test --workspace --all-features
 
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install stable Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install audit tooling
+        run: |
+          set -euo pipefail
+          cargo install cargo-audit cargo-deny --locked
+
+      # Advisory checks run against the committed Cargo.lock. The runtime
+      # dependency surface of this workspace is zero (build-time only:
+      # bindgen/cc/clang-sys), but the lockfile still pins transitive build
+      # dependencies that can carry advisories. ESP-IDF/MbedTLS versions come
+      # from the pinned IDF checkout and are tracked separately via
+      # ESP_IDF_VERSION above.
+      - name: cargo audit (RustSec advisories)
+        run: |
+          set -euo pipefail
+          cargo audit
+
+      - name: cargo deny check advisories
+        run: |
+          set -euo pipefail
+          cargo deny check advisories
+
   firmware-build:
     runs-on: ubuntu-24.04
     env:

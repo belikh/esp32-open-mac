@@ -179,6 +179,41 @@ pub unsafe extern "C" fn openmac_ota_parse_hex_sha256(
     true
 }
 
+/// Maximum configured-token length that can be compared through the 128-byte
+/// stack buffers used by `check_auth_token` (127 characters + NUL terminator).
+pub const OTA_TOKEN_MAX_LEN: usize = 127;
+
+/// Authentication policy derived from the configured `CONFIG_OPENMAC_OTA_TOKEN`.
+///
+/// Operator policy is *warn and keep serving*: an unset token does not disable
+/// the server, but the device startup path must log a loud warning whenever the
+/// resolved policy is not [`OtaTokenPolicy::RequireToken`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtaTokenPolicy {
+    /// No token configured: the server runs unauthenticated (log ERROR at startup).
+    Unset,
+    /// A usable token is configured: `X-OTA-Token` must match on protected routes.
+    RequireToken,
+    /// A token is configured but longer than [`OTA_TOKEN_MAX_LEN`]; comparing it
+    /// would silently truncate (two distinct long tokens would share an
+    /// effective prefix), so authentication is disabled instead (log ERROR).
+    TooLong,
+}
+
+/// Classify a configured OTA token into its [`OtaTokenPolicy`].
+///
+/// Pure and host-testable; the device startup and per-request paths consume
+/// the result so the length rule lives in exactly one place.
+pub fn openmac_ota_token_policy(token: &str) -> OtaTokenPolicy {
+    if token.is_empty() {
+        OtaTokenPolicy::Unset
+    } else if token.len() > OTA_TOKEN_MAX_LEN {
+        OtaTokenPolicy::TooLong
+    } else {
+        OtaTokenPolicy::RequireToken
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn openmac_ota_consttime_eq(
     a: *const c_char,
@@ -272,24 +307,46 @@ pub mod device {
     }
 
     unsafe fn check_auth_token(headers: *const c_char) -> bool {
-        if sdkconfig::CONFIG_OPENMAC_OTA_TOKEN.is_empty() {
-            return true;
+        match openmac_ota_token_policy(sdkconfig::CONFIG_OPENMAC_OTA_TOKEN) {
+            // Operator policy (warn + keep serving): an unset or unusably long
+            // token does not disable the server. `openmac_ota_server_start`
+            // logs the loud ERROR warning at startup for both cases.
+            OtaTokenPolicy::Unset | OtaTokenPolicy::TooLong => true,
+            OtaTokenPolicy::RequireToken => {
+                let mut tok = [0 as c_char; 128];
+                if !openmac_ota_find_header(
+                    headers,
+                    c"X-OTA-Token".as_ptr(),
+                    tok.as_mut_ptr(),
+                    tok.len(),
+                ) {
+                    return false;
+                }
+                let mut expected = [0u8; 128];
+                let expected_c = copy_str_to_c(sdkconfig::CONFIG_OPENMAC_OTA_TOKEN, &mut expected);
+                openmac_ota_consttime_eq(tok.as_ptr(), expected_c)
+            }
         }
-        let mut tok = [0 as c_char; 128];
-        if !openmac_ota_find_header(headers, c"X-OTA-Token".as_ptr(), tok.as_mut_ptr(), tok.len()) {
-            return false;
-        }
-        let mut expected = [0u8; 128];
-        let expected_c = copy_str_to_c(sdkconfig::CONFIG_OPENMAC_OTA_TOKEN, &mut expected);
-        openmac_ota_consttime_eq(tok.as_ptr(), expected_c)
     }
 
     #[inline(never)]
     unsafe fn handle_get_status(fd: c_int) {
         let running = bindings::esp_ota_get_running_partition();
+        // `esp_app_get_description` may return NULL when the app descriptor
+        // component is disabled; fall back to placeholder fields instead of
+        // dereferencing.
         let desc = bindings::esp_app_get_description();
         let mut sha_hex = [0u8; 17];
-        format_hex(&(&(*desc).app_elf_sha256)[..8], &mut sha_hex);
+        if !desc.is_null() {
+            format_hex(&(&(*desc).app_elf_sha256)[..8], &mut sha_hex);
+        }
+        let version_p = if !desc.is_null() {
+            (*desc).version.as_ptr()
+        } else {
+            c"unknown".as_ptr()
+        };
+        let date_p = if !desc.is_null() { (*desc).date.as_ptr() } else { c"unknown".as_ptr() };
+        let time_p = if !desc.is_null() { (*desc).time.as_ptr() } else { c"unknown".as_ptr() };
 
         let mac = *ptr::addr_of!(iface_1_mac_addr);
         let node_id = ((mac[4] as u16) << 8) | (mac[5] as u16);
@@ -351,9 +408,9 @@ pub mod device {
             mac[5] as c_uint,
             node_id as c_uint,
             part_label,
-            (*desc).version.as_ptr(),
-            (*desc).date.as_ptr(),
-            (*desc).time.as_ptr(),
+            version_p,
+            date_p,
+            time_p,
             sha_hex.as_ptr() as *const c_char,
             pending_str,
             uptime_s as c_longlong,
@@ -501,16 +558,7 @@ pub mod device {
         initial_body: *const u8,
         initial_len: usize,
     ) {
-        if !check_auth_token(headers) {
-            send_http_response(
-                fd,
-                401,
-                c"Unauthorized".as_ptr(),
-                c"application/json".as_ptr(),
-                c"{\"ok\":false,\"error\":\"unauthorized\"}\n".as_ptr(),
-            );
-            return;
-        }
+        // Authentication is enforced centrally in `handle_client`.
 
         let mut cl_str = [0 as c_char; 32];
         if !openmac_ota_find_header(
@@ -541,26 +589,26 @@ pub mod device {
             return;
         }
 
-        let mut have_expected_sha = false;
+        // The integrity header is mandatory: without an out-of-band expected
+        // digest the server would trust whatever valid ESP image arrives,
+        // and a MITM on plain HTTP could substitute any self-consistent image.
         let mut expected_sha = [0u8; 32];
         let mut sha_hdr = [0 as c_char; 96];
-        if openmac_ota_find_header(
+        if !openmac_ota_find_header(
             headers,
             c"X-OTA-SHA256".as_ptr(),
             sha_hdr.as_mut_ptr(),
             sha_hdr.len(),
-        ) {
-            if !openmac_ota_parse_hex_sha256(sha_hdr.as_ptr(), expected_sha.as_mut_ptr()) {
-                send_http_response(
-                    fd,
-                    400,
-                    c"Bad Request".as_ptr(),
-                    c"application/json".as_ptr(),
-                    c"{\"ok\":false,\"error\":\"invalid X-OTA-SHA256\"}\n".as_ptr(),
-                );
-                return;
-            }
-            have_expected_sha = true;
+        ) || !openmac_ota_parse_hex_sha256(sha_hdr.as_ptr(), expected_sha.as_mut_ptr())
+        {
+            send_http_response(
+                fd,
+                400,
+                c"Bad Request".as_ptr(),
+                c"application/json".as_ptr(),
+                c"{\"ok\":false,\"error\":\"missing or invalid X-OTA-SHA256\"}\n".as_ptr(),
+            );
+            return;
         }
 
         let update_part = bindings::esp_ota_get_next_update_partition(ptr::null());
@@ -756,7 +804,7 @@ pub mod device {
             return;
         }
 
-        if have_expected_sha && actual_sha != expected_sha {
+        if actual_sha != expected_sha {
             let _ = bindings::esp_ota_abort(ota_hdl);
             bindings::esp_log_write(
                 bindings::esp_log_level_t_ESP_LOG_ERROR,
@@ -855,16 +903,7 @@ pub mod device {
         initial_body: *const u8,
         initial_len: usize,
     ) {
-        if !check_auth_token(headers) {
-            send_http_response(
-                fd,
-                401,
-                c"Unauthorized".as_ptr(),
-                c"application/json".as_ptr(),
-                c"{\"ok\":false,\"error\":\"unauthorized\"}\n".as_ptr(),
-            );
-            return;
-        }
+        // Authentication is enforced centrally in `handle_client`.
 
         if !sdkconfig::CONFIG_OPENMAC_BENCH_CLI {
             send_http_response(
@@ -1047,6 +1086,23 @@ pub mod device {
         let initial_body = buf.as_ptr().add(hdr_end + 4);
         let initial_len = used - (hdr_end + 4);
 
+        // Single authentication gate for every route. When a usable token is
+        // configured, even GET /status and GET /ble/scan require it (they
+        // disclose MAC, firmware build info and nearby BLE devices). With an
+        // unset/over-long token the operator policy keeps serving open; the
+        // startup warning in `openmac_ota_server_start` covers that case.
+        if !check_auth_token(headers) {
+            send_http_response(
+                fd,
+                401,
+                c"Unauthorized".as_ptr(),
+                c"application/json".as_ptr(),
+                c"{\"ok\":false,\"error\":\"unauthorized\"}\n".as_ptr(),
+            );
+            bindings::lwip_close(fd);
+            return;
+        }
+
         if strcmp(method.as_ptr(), c"GET".as_ptr()) == 0
             && strcmp(path.as_ptr(), c"/status".as_ptr()) == 0
         {
@@ -1222,6 +1278,26 @@ pub mod device {
             return bindings::APP_ESP_OK;
         }
 
+        // Operator policy is "warn and keep serving", so an unusable token
+        // configuration must be impossible to miss in the boot log.
+        match openmac_ota_token_policy(sdkconfig::CONFIG_OPENMAC_OTA_TOKEN) {
+            OtaTokenPolicy::Unset => bindings::esp_log_write(
+                bindings::esp_log_level_t_ESP_LOG_ERROR,
+                TAG,
+                c"E (%lu) %s: SECURITY WARNING: CONFIG_OPENMAC_OTA_TOKEN is EMPTY - the OTA/CLI/reboot server accepts UNAUTHENTICATED requests from any network peer. Set a token of 1..=127 characters.\n".as_ptr(),
+                bindings::esp_log_timestamp() as c_ulong,
+                TAG,
+            ),
+            OtaTokenPolicy::TooLong => bindings::esp_log_write(
+                bindings::esp_log_level_t_ESP_LOG_ERROR,
+                TAG,
+                c"E (%lu) %s: SECURITY WARNING: CONFIG_OPENMAC_OTA_TOKEN exceeds 127 characters; comparing it would silently truncate, so OTA authentication is DISABLED. Set a token of 1..=127 characters.\n".as_ptr(),
+                bindings::esp_log_timestamp() as c_ulong,
+                TAG,
+            ),
+            OtaTokenPolicy::RequireToken => {}
+        }
+
         let running = bindings::esp_ota_get_running_partition();
         let mut ota_state: bindings::esp_ota_img_states_t =
             bindings::esp_ota_img_states_t_ESP_OTA_IMG_UNDEFINED;
@@ -1308,18 +1384,26 @@ pub mod device {
             return;
         }
         let running = bindings::esp_ota_get_running_partition();
+        // NULL-safe: the app descriptor can be absent when that component is disabled.
         let desc = bindings::esp_app_get_description();
         let mut sha_hex = [0u8; 17];
-        format_hex(&(&(*desc).app_elf_sha256)[..8], &mut sha_hex);
+        if !desc.is_null() {
+            format_hex(&(&(*desc).app_elf_sha256)[..8], &mut sha_hex);
+        }
         let part_label = if !running.is_null() {
             (*running).label.as_ptr()
+        } else {
+            c"unknown".as_ptr()
+        };
+        let version_p = if !desc.is_null() {
+            (*desc).version.as_ptr()
         } else {
             c"unknown".as_ptr()
         };
         printf(
             c"ota status: partition=%s version=%s sha256=%s pending_verify=%d port=%d\n".as_ptr(),
             part_label,
-            (*desc).version.as_ptr(),
+            version_p,
             sha_hex.as_ptr() as *const c_char,
             if S_PENDING_VERIFY.load(Ordering::Relaxed) { 1 } else { 0 },
             sdkconfig::CONFIG_OPENMAC_OTA_PORT as c_int,

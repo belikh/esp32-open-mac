@@ -3,6 +3,17 @@
 //! All ISR-reachable functions are placed in `.iram1.openmac` and state statics
 //! in `.dram1.openmac` because `wifi_interrupt_handler` -> `openmac_csi_isr_latch_rx_gain`
 //! invokes them from interrupt context.
+//!
+//! # Safety contract (ported C API mirror)
+//!
+//! The `pub unsafe` entry points in this module mirror an ESP-IDF / legacy C
+//! API one-for-one. The caller's contract is that C API's contract: initialised
+//! PHY/COEX state, valid register and buffer arguments, and the correct chip
+//! variant. Per-function `# Safety` sections are omitted by design; the
+//! module-wide `clippy::missing_safety_doc` allow below records that decision.
+//! Code adding Rust-side invariants beyond the C contract must document them
+//! inline.
+#![allow(clippy::missing_safety_doc)]
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use openmac_idf_sys::mmio::{read32, write32};

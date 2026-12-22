@@ -1,4 +1,15 @@
 //! ESP32 RF / baseband calibration routines and calibration data serialisation.
+//!
+//! # Safety contract (ported C API mirror)
+//!
+//! The `pub unsafe` entry points in this module mirror an ESP-IDF / legacy C
+//! API one-for-one. The caller's contract is that C API's contract: initialised
+//! PHY/COEX state, valid register and buffer arguments, and the correct chip
+//! variant. Per-function `# Safety` sections are omitted by design; the
+//! module-wide `clippy::missing_safety_doc` allow below records that decision.
+//! Code adding Rust-side invariants beyond the C contract must document them
+//! inline.
+#![allow(clippy::missing_safety_doc)]
 
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};

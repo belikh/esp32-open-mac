@@ -1,5 +1,16 @@
 //! Clean-room pure-Rust replacement for `libbtbb.a` (`bt_bb_v2.o`) and
 //! `components/esp_phy/src/btbb_init.c` on ESP32-S3.
+//!
+//! # Safety contract (ported C API mirror)
+//!
+//! The `pub unsafe` entry points in this module mirror an ESP-IDF / legacy C
+//! API one-for-one. The caller's contract is that C API's contract: initialised
+//! PHY/COEX state, valid register and buffer arguments, and the correct chip
+//! variant. Per-function `# Safety` sections are omitted by design; the
+//! module-wide `clippy::missing_safety_doc` allow below records that decision.
+//! Code adding Rust-side invariants beyond the C contract must document them
+//! inline.
+#![allow(clippy::missing_safety_doc)]
 
 use core::sync::atomic::{AtomicU8, Ordering};
 use openmac_idf_sys::mmio::{clear_bits32, read32, rmw32, set_bits32, write32};

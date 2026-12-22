@@ -464,7 +464,11 @@ impl<'a> KdeIter<'a> {
     }
 
     pub fn next_kde(&mut self) -> Option<KeyDataElement<'a>> {
-        while self.pos < self.buf.len() {
+        // One KDE per call: every path below returns, and `self.pos` carries
+        // the advance across calls (callers loop with `while let Some(..)`).
+        // This was a `while` loop until clippy::never_loop proved it could
+        // never iterate more than once; `if` makes that explicit.
+        if self.pos < self.buf.len() {
             let id = self.buf[self.pos];
             // IEEE 802.11-2020 §12.7.2: 0xDD with zero length or trailing 0x00 is padding
             if id == KDE_EID && self.pos + 1 < self.buf.len() && self.buf[self.pos + 1] == 0 {

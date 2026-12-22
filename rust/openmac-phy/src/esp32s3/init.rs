@@ -1,5 +1,16 @@
 //! ESP32-S3 PHY initialisation, ROM table binding, calibration backup/check,
 //! wakeup/sleep lifecycle, and public PHY API wrappers (ported from `phy_s3_init.c`).
+//!
+//! # Safety contract (ported C API mirror)
+//!
+//! The `pub unsafe` entry points in this module mirror an ESP-IDF / legacy C
+//! API one-for-one. The caller's contract is that C API's contract: initialised
+//! PHY/COEX state, valid register and buffer arguments, and the correct chip
+//! variant. Per-function `# Safety` sections are omitted by design; the
+//! module-wide `clippy::missing_safety_doc` allow below records that decision.
+//! Code adding Rust-side invariants beyond the C contract must document them
+//! inline.
+#![allow(clippy::missing_safety_doc)]
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
@@ -253,6 +264,15 @@ pub unsafe extern "C" fn ram_phy_close_rf() {
 )]
 pub unsafe extern "C" fn phy_get_romfunc_addr() {
     let funcs = call_phy_get_romfuncs();
+    if funcs.is_null() {
+        // Without a table every `rom()` user would dereference null. Leave
+        // `g_phyFuns` null; the sanity stats stay at their reset values and
+        // downstream PHY operations degrade via the null-slot logging below.
+        crate::__phy_s3_printf!(
+            c"phy: ERROR: phy_get_romfuncs() returned NULL; PHY ROM table unavailable\n"
+        );
+        return;
+    }
     g_phyFuns = funcs;
 
     let f = &mut *funcs;
@@ -286,6 +306,11 @@ pub unsafe extern "C" fn phy_get_romfunc_addr() {
     f.spur_coef_cfg = Some(spur_coef_cfg_new);
     f.set_txcap_reg = Some(ram_set_txcap_reg);
     f.iq_est_enable = Some(ram_iq_est_enable);
+
+    // H2 hardening: log and stub-patch any slot the ROM left null so no
+    // `.unwrap()` on the table can panic (panic = "abort" would boot-loop).
+    // Runs after the RAM hook replacements above so those take precedence.
+    super::rom::phy_rom_init_sanity(f);
 
     call_rom_phy_param_addr(core::ptr::addr_of_mut!(phy_param) as *mut c_void);
 }

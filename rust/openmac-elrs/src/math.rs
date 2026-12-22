@@ -227,7 +227,13 @@ pub fn erf_f32(x: f32) -> f32 {
 }
 
 /// `no_std` natural logarithm `ln(x)` for positive finite `x`.
+///
+/// The range-reduction boundary below is a deliberate decimal approximation
+/// of sqrt(2) (7 decimal places); `f32::consts::SQRT_2` would change the
+/// reduction threshold by ~6e-8 for no benefit in a `no_std` ELRS link-layer
+/// math path, so `clippy::approx_constant` is allowed here.
 #[inline]
+#[allow(clippy::approx_constant)]
 pub fn ln_f32(x: f32) -> f32 {
     if x <= 0.0 {
         return -88.0;

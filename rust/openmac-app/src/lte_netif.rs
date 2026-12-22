@@ -425,6 +425,27 @@ pub mod device {
         input_fn: Some(lte_lwip_input),
     };
 
+    /// Project a field of the opaque lwIP `struct netif` at a build-time offset.
+    ///
+    /// # Safety
+    ///
+    /// - `netif` must be a valid, live pointer to an lwIP `struct netif`
+    ///   (callers null-check before use).
+    /// - `offset` must be one of the `bindings::APP_NETIF_*_OFF` constants.
+    ///   These are **not** hand-maintained: `build.rs` generates them as
+    ///   `offsetof(struct netif, <field>)` from the pinned ESP-IDF headers at
+    ///   build time (see the wrapper source in `build.rs`), so they track the
+    ///   exact struct layout this firmware compiles against.
+    /// - `T` must match the C field type at that offset (currently `u16` for
+    ///   `mtu`, `u8` for `flags`, function-pointer types for `output` /
+    ///   `linkoutput` / `input`, `*mut c_void` for `state`, `[c_char; 2]` for
+    ///   the first bytes of `name`).
+    ///
+    /// On an ESP-IDF upgrade, revalidate: the constants regenerate
+    /// automatically, but the `T` choices above must be re-checked against the
+    /// new headers (a type change at a still-valid offset is the one failure
+    /// mode compile-time asserts cannot catch while `bindings::netif` stays
+    /// opaque to bindgen).
     #[inline]
     unsafe fn netif_field_ptr<T>(netif: *mut bindings::netif, offset: usize) -> *mut T {
         (netif as *mut u8).add(offset) as *mut T
@@ -685,6 +706,9 @@ pub mod device {
         esp_netif: *mut bindings::esp_netif_t,
         args: *mut c_void,
     ) -> bindings::esp_err_t {
+        if esp_netif.is_null() || args.is_null() {
+            return bindings::APP_ESP_ERR_INVALID_ARG;
+        }
         let driver = args as *mut LteNetifDriver;
         (*driver).base.netif = esp_netif;
         let mut ifcfg: bindings::esp_netif_driver_ifconfig_t = mem::zeroed();

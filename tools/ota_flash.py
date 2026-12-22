@@ -111,8 +111,17 @@ def http_request(
         conn.close()
 
 
-def fetch_status(host: str, port: int, timeout: float = 8.0) -> dict:
-    status, body = http_request(host, port, "GET", "/status", timeout=timeout)
+def fetch_status(
+    host: str,
+    port: int,
+    timeout: float = 8.0,
+    headers: dict[str, str] | None = None,
+) -> dict:
+    # GET /status is auth-gated on the device whenever X-OTA-Token is
+    # configured, so the token header must be threaded through here too.
+    status, body = http_request(
+        host, port, "GET", "/status", timeout=timeout, headers=headers
+    )
     if status != 200:
         raise RuntimeError(f"GET /status returned {status}: {body.strip()}")
     return json.loads(body)
@@ -135,7 +144,7 @@ def main() -> int:
 
     with SshTunnel(args.via, args.host, args.port) as (h, p):
         if args.status:
-            st = fetch_status(h, p)
+            st = fetch_status(h, p, headers=auth_hdrs)
             print(json.dumps(st, indent=2))
             return 0
 
@@ -161,7 +170,7 @@ def main() -> int:
             return 1
         sha256_hex = hashlib.sha256(data).hexdigest()
 
-        before = fetch_status(h, p)
+        before = fetch_status(h, p, headers=auth_hdrs)
         print(
             f"before: partition={before.get('partition')} mac={before.get('mac')} "
             f"free_dma={before.get('free_dma')} B pending_verify={before.get('pending_verify')}"
@@ -187,7 +196,7 @@ def main() -> int:
         last_st: dict | None = None
         while time.monotonic() < deadline:
             try:
-                st = fetch_status(h, p, timeout=2.5)
+                st = fetch_status(h, p, timeout=2.5, headers=auth_hdrs)
                 last_st = st
                 if st.get("partition") != before.get("partition") and not st.get("pending_verify"):
                     print(

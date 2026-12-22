@@ -4,7 +4,7 @@ use core::ffi::{c_char, CStr};
 use core::ptr;
 use openmac_app::{
     openmac_ota_consttime_eq, openmac_ota_find_header, openmac_ota_parse_hex_sha256,
-    openmac_ota_parse_request_line,
+    openmac_ota_parse_request_line, openmac_ota_token_policy, OtaTokenPolicy, OTA_TOKEN_MAX_LEN,
 };
 
 fn cstr_from_buf(buf: &[c_char]) -> &str {
@@ -189,4 +189,32 @@ fn test_consttime_eq() {
         assert!(!openmac_ota_consttime_eq(c"abc123".as_ptr(), c"abc12".as_ptr()));
         assert!(!openmac_ota_consttime_eq(ptr::null(), c"abc".as_ptr()));
     }
+}
+
+#[test]
+fn test_token_policy_empty_is_unset() {
+    // Operator policy: an empty token keeps the server serving, but unauthenticated.
+    // The device startup path must log a loud warning in this case.
+    assert_eq!(openmac_ota_token_policy(""), OtaTokenPolicy::Unset);
+}
+
+#[test]
+fn test_token_policy_valid_range() {
+    assert_eq!(openmac_ota_token_policy("a"), OtaTokenPolicy::RequireToken);
+    let max_tok = "x".repeat(OTA_TOKEN_MAX_LEN);
+    assert_eq!(max_tok.len(), OTA_TOKEN_MAX_LEN);
+    assert_eq!(
+        openmac_ota_token_policy(&max_tok),
+        OtaTokenPolicy::RequireToken
+    );
+}
+
+#[test]
+fn test_token_policy_too_long_is_rejected_not_truncated() {
+    // A token longer than the comparison buffer must NOT be silently truncated
+    // (two distinct long tokens would otherwise share an effective prefix).
+    let over = "x".repeat(OTA_TOKEN_MAX_LEN + 1);
+    assert_eq!(openmac_ota_token_policy(&over), OtaTokenPolicy::TooLong);
+    let much_over = "x".repeat(4096);
+    assert_eq!(openmac_ota_token_policy(&much_over), OtaTokenPolicy::TooLong);
 }

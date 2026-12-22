@@ -1,10 +1,315 @@
 //! ESP32-S3 Mask ROM PHY function table, `phy_param` DRAM state block, and
 //! external ROM / ESP-IDF hook bindings.
+//!
+//! # Safety contract (ported C API mirror)
+//!
+//! The `pub unsafe` entry points in this module mirror an ESP-IDF / legacy C
+//! API one-for-one. The caller's contract is that C API's contract: initialised
+//! PHY/COEX state, valid register and buffer arguments, and the correct chip
+//! variant. Per-function `# Safety` sections are omitted by design; the
+//! module-wide `clippy::missing_safety_doc` allow below records that decision.
+//! Code adding Rust-side invariants beyond the C contract must document them
+//! inline. The stub-table machinery added by the H2 hardening
+//! ([`phy_rom_init_sanity`] and [`phy_rom_null_slot_count`]) documents its
+//! invariants per-function.
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
+#![allow(clippy::missing_safety_doc)]
 
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Number of function-pointer slots in [`PhyRomFuncs`] (offsets `0x000..=0x290`).
+pub const PHY_ROM_FUNC_SLOTS: usize = 165;
+
+/// Bumped every time a patched-in silent stub is invoked. A healthy chip
+/// never increments this; a non-zero value after init means RF operations ran
+/// against stubbed ROM slots.
+pub static PHY_STUB_HITS: AtomicU32 = AtomicU32::new(0);
+
+/// Number of ROM slots that were `None` when [`phy_rom_init_sanity`] ran.
+pub static PHY_ROM_NULLS_AT_INIT: AtomicU32 = AtomicU32::new(0);
+
+/// Count the slots of `f` that are still `None`.
+///
+/// Relies on `Option<unsafe extern "C" fn(..)>` being niche-optimised to a
+/// raw pointer with `None == null` (guaranteed for `Option<fn>` by rustc's
+/// niche layout rules); the `size_of::<PhyRomFuncs>() == 165 * ptr_sz` const
+/// assert below pins the representation size.
+///
+/// # Safety
+///
+/// `f` must point to a live `PhyRomFuncs` table.
+pub unsafe fn phy_rom_null_slot_count(f: &PhyRomFuncs) -> usize {
+    let slots = &*(f as *const PhyRomFuncs
+        as *const [*const c_void; PHY_ROM_FUNC_SLOTS]);
+    slots.iter().filter(|p| p.is_null()).count()
+}
+
+/// Defines one silent stub per ROM slot and a patch function that fills every
+/// `None` slot with its typed stub.
+///
+/// The signature list is the single source of truth: a typo fails compilation
+/// (each `f.$name = Some($name)` type-checks the stub against the field's
+/// exact fn type), and a missing entry is caught at runtime by the
+/// post-patch coverage check in [`phy_rom_init_sanity`].
+macro_rules! define_phy_rom_stubs {
+    // NOTE: the return type is captured as `tt`, not `ty`: a `ty` fragment
+    // may not be followed by `->` in a macro_rules matcher. All ROM stub
+    // return types are single idents (u8/u16/u32/i8/i16/i32), so `tt` is
+    // exact here.
+    ($( $name:ident : unsafe extern "C" fn ( $($arg:ident : $ty:ty),* ) $( -> $ret:tt )? ; )*) => {
+        $(
+            /// Silent stand-in for a ROM slot this chip revision left null.
+            /// Bumps [`PHY_STUB_HITS`] and returns the type's default (0),
+            /// so callers degrade instead of panicking under `panic = "abort"`.
+            #[inline(never)]
+            unsafe extern "C" fn $name($($arg: $ty),*) $( -> $ret )? {
+                if PHY_STUB_HITS.fetch_add(1, Ordering::Relaxed) == 0 {
+                    // First stub invocation since boot: the init-time sanity
+                    // line already printed the null-slot count, but this makes
+                    // ongoing stubbed-slot operation observable in the log
+                    // (a healthy chip never prints it).
+                    crate::__phy_s3_printf!(
+                        c"phy: WARN: stubbed ROM slot invoked (see init-time null-slot warning)\n"
+                    );
+                }
+                $( let _ = $arg; )*
+                // The `stringify!` keeps `$ret` inside the repetition:
+                // macro_rules requires every `$( ... )?` to repeat over a
+                // bound variable. It compiles to a discarded &'static str.
+                $( {
+                    let _ = stringify!($ret);
+                    return core::default::Default::default();
+                } )?
+            }
+        )*
+
+        /// Fill every `None` slot of `f` with its typed stub.
+        /// Returns the number of slots patched.
+        ///
+        /// # Safety
+        ///
+        /// `f` must point to a live, writable `PhyRomFuncs` table. Intended
+        /// to run once during PHY init, before any RF activity.
+        pub unsafe fn phy_rom_patch_null_slots(f: &mut PhyRomFuncs) -> usize {
+            let mut patched = 0usize;
+            $(
+                if f.$name.is_none() {
+                    f.$name = Some($name);
+                    patched += 1;
+                }
+            )*
+            patched
+        }
+    };
+}
+
+mod phy_rom_stubs {
+    use super::{c_void, Ordering, PhyRomFuncs, PHY_STUB_HITS};
+
+    define_phy_rom_stubs! {
+        disable_agc: unsafe extern "C" fn();
+        enable_agc: unsafe extern "C" fn();
+        disable_wifi_agc: unsafe extern "C" fn();
+        enable_wifi_agc: unsafe extern "C" fn();
+        phy_disable_cca: unsafe extern "C" fn();
+        phy_enable_cca: unsafe extern "C" fn();
+        pow_usr: unsafe extern "C" fn(a: i32, b: i32) -> u32;
+        set_loopback_gain: unsafe extern "C" fn(a: u8, b: u16, c: u8);
+        set_cal_rxdc: unsafe extern "C" fn(a: u8, b: u8, c: u8);
+        loopback_mode_en: unsafe extern "C" fn(en: u8);
+        get_data_sat: unsafe extern "C" fn(val: i32, max_val: i32, min_val: i32) -> i32;
+        write_gain_mem: unsafe extern "C" fn(a: u32, b: u32, idx: u8);
+        bt_index_to_bb: unsafe extern "C" fn(idx: u8) -> u8;
+        bt_bb_to_index: unsafe extern "C" fn(bb: u8) -> u8;
+        get_bbgain_db: unsafe extern "C" fn(idx: u8) -> i16;
+        set_tx_dig_gain: unsafe extern "C" fn(force_en: u8, gain: u16);
+        rx_gain_force: unsafe extern "C" fn(en: u8, gain: u8);
+        set_txclk_en: unsafe extern "C" fn(en: u8);
+        set_rxclk_en: unsafe extern "C" fn(en: u8);
+        spur_reg_write_one_tone: unsafe extern "C" fn(freq: u16, coef: u16);
+        spur_cal: unsafe extern "C" fn(a: u16, b: u8, c: u16, d: u8) -> i32;
+        spur_coef_cfg: unsafe extern "C" fn(chan: u8, bw: i8, a: u8, b: u8, c: u16, d: u16, e: u8) -> i32;
+        bb_wdg_test_en: unsafe extern "C" fn(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8);
+        mhz2ieee: unsafe extern "C" fn(freq_mhz: u16) -> u8;
+        bb_bss_cbw40_dig: unsafe extern "C" fn(cbw40: u8) -> u8;
+        cbw2040_cfg: unsafe extern "C" fn(cbw40: u8);
+        mac_tx_chan_offset: unsafe extern "C" fn(chan_off: u8) -> u8;
+        bb_bss_cbw40: unsafe extern "C" fn(chan_off: i8);
+        noise_floor_auto_set: unsafe extern "C" fn();
+        phy_get_noisefloor: unsafe extern "C" fn() -> i16;
+        check_noise_floor: unsafe extern "C" fn() -> i16;
+        read_hw_noisefloor: unsafe extern "C" fn() -> i16;
+        set_noise_floor: unsafe extern "C" fn(nf: i16) -> u8;
+        set_cca: unsafe extern "C" fn(a: u8, b: u8);
+        bb_wdt_rst_enable: unsafe extern "C" fn(en: u8);
+        bb_wdt_int_enable: unsafe extern "C" fn(en: u8);
+        bb_wdt_timeout_clear: unsafe extern "C" fn();
+        bb_wdt_get_status: unsafe extern "C" fn() -> u32;
+        phy_byte_to_word: unsafe extern "C" fn(bytes: *const u8) -> u32;
+        tx_paon_set: unsafe extern "C" fn();
+        i2cmst_reg_init: unsafe extern "C" fn();
+        iq_corr_enable: unsafe extern "C" fn();
+        fe_reg_init: unsafe extern "C" fn();
+        agc_reg_init: unsafe extern "C" fn(a: u8, b: u8);
+        bb_reg_init: unsafe extern "C" fn();
+        mac_enable_bb: unsafe extern "C" fn();
+        bb_wdg_cfg: unsafe extern "C" fn();
+        force_txon: unsafe extern "C" fn(on: u8);
+        fe_txrx_reset: unsafe extern "C" fn();
+        set_rx_comp: unsafe extern "C" fn(chan: u8, b: *const u8, c: *const u8, d: u8);
+        set_pbus_reg: unsafe extern "C" fn();
+        write_chan_freq: unsafe extern "C" fn(chan: u8);
+        phy_get_rx_freq: unsafe extern "C" fn(a: u8, b: u8) -> u16;
+        phy_xpd_rf: unsafe extern "C" fn();
+        set_xpd_sar: unsafe extern "C" fn(en: u8);
+        txbbgain_to_index: unsafe extern "C" fn(gain: u16) -> u16;
+        index_to_txbbgain: unsafe extern "C" fn(idx: u8) -> u16;
+        pwdet_sar2_init: unsafe extern "C" fn();
+        en_pwdet: unsafe extern "C" fn();
+        abs_temp: unsafe extern "C" fn(t: i32) -> i32;
+        iq_est_enable: unsafe extern "C" fn(a: u8, b: u16);
+        iq_est_disable: unsafe extern "C" fn();
+        dc_iq_est: unsafe extern "C" fn(a: u8, b: u16, out: *mut i32);
+        set_chan_cal_interp: unsafe extern "C" fn(tbl: *const i8, chan: u8) -> i8;
+        set_txcap_reg: unsafe extern "C" fn(txcap_tbl: *const u8, chan: u8);
+        linear_to_db: unsafe extern "C" fn(val: i32, shift: u8) -> i32;
+        wifi_11g_rate_chg: unsafe extern "C" fn(rate: u8) -> u8;
+        get_target_power_offset: unsafe extern "C" fn(idx: u8) -> i8;
+        write_txrate_power_offset: unsafe extern "C" fn();
+        get_rate_fcc_index: unsafe extern "C" fn(a: u8, b: *mut u8, c: u8, d: *mut u8);
+        get_rate_target_power: unsafe extern "C" fn(a: u8, b: u8) -> i8;
+        target_power_add_backoff: unsafe extern "C" fn(a: u8, b: u8, c: i8);
+        pkdet_vol_start: unsafe extern "C" fn() -> u16;
+        read_sar_dout: unsafe extern "C" fn(out: *mut u16);
+        read_sar2_code: unsafe extern "C" fn() -> u16;
+        get_sar2_vol: unsafe extern "C" fn(idx: u8) -> u16;
+        get_pll_vol: unsafe extern "C" fn(a: u8) -> u16;
+        phy_set_bbfreq_init: unsafe extern "C" fn();
+        get_pwctrl_correct: unsafe extern "C" fn(a: i32, b: i32, c: i32, d: i32) -> i32;
+        tx_pwctrl_bg_init: unsafe extern "C" fn();
+        get_phy_target_power: unsafe extern "C" fn(a: u8, b: u8, c: u8, d: u8) -> i8;
+        temp_to_power: unsafe extern "C" fn(temp: i16, init_temp: i16) -> i8;
+        phy_track_pll_cap: unsafe extern "C" fn(a: u8, b: u8, c: u8, d: u8, e: u8);
+        phy_pwdet_always_en: unsafe extern "C" fn(en: u8);
+        phy_pwdet_onetime_en: unsafe extern "C" fn();
+        get_i2c_read_mask: unsafe extern "C" fn(block: u8) -> u32;
+        get_i2c_mst0_mask: unsafe extern "C" fn(block: u8) -> u32;
+        get_i2c_hostid: unsafe extern "C" fn(block: u8) -> u8;
+        enter_critical_phy: unsafe extern "C" fn() -> u32;
+        exit_critical_phy: unsafe extern "C" fn(state: u32);
+        chip_i2c_readReg_org: unsafe extern "C" fn(block: u8, mask: u32, host_id: u8, reg: u8) -> u8;
+        chip_i2c_readReg: unsafe extern "C" fn(block: u8, host_id: u8, reg: u8) -> u8;
+        i2c_paral_set_mst0: unsafe extern "C" fn(a: u8, b: u8);
+        i2c_paral_set_read: unsafe extern "C" fn(a: u8, b: u8);
+        i2c_paral_read: unsafe extern "C" fn(b0: u8, r0: u8, m0: u8, d0: *mut u8, b1: u8, r1: u8, d1: *mut u8);
+        i2c_paral_write: unsafe extern "C" fn(b0: u8, r0: u8, d0: u8, b1: u8, r1: u8, d1: u8, wr_en: u8);
+        i2c_paral_write_num: unsafe extern "C" fn(b0: *const u8, r0: *const u8, d0: *const u8, b1: *const u8, r1: *const u8, d1: *const u8, count: u8, wr_en: u8);
+        i2c_paral_write_mask: unsafe extern "C" fn(b0: u8, r0: u8, msb0: u8, lsb0: u8, d0: u8, b1: u8, r1: u8, msb1: u8, lsb1: u8, d1: u8, wr_en: u8);
+        i2c_readReg: unsafe extern "C" fn(block: u8, host_id: u8, reg: u8) -> u8;
+        chip_i2c_writeReg: unsafe extern "C" fn(block: u8, host_id: u8, reg: u8, data: u8);
+        i2c_writeReg: unsafe extern "C" fn(block: u8, host_id: u8, reg: u8, data: u8);
+        i2c_readReg_Mask: unsafe extern "C" fn(block: u8, host_id: u8, reg: u8, msb: u8, lsb: u8) -> u8;
+        i2c_writeReg_Mask: unsafe extern "C" fn(block: u8, host_id: u8, reg: u8, msb: u8, lsb: u8, data: u8);
+        pbus_force_mode: unsafe extern "C" fn(en: u8);
+        pbus_rd_addr: unsafe extern "C" fn(a: u8, b: u8) -> u16;
+        pbus_rd_shift: unsafe extern "C" fn(a: u8, b: u8) -> u16;
+        pbus_force_test: unsafe extern "C" fn(bus_id: u8, bus_en: u8, val: u16) -> u16;
+        pbus_rd: unsafe extern "C" fn(a: u8, b: u8) -> u16;
+        pbus_debugmode: unsafe extern "C" fn();
+        pbus_workmode: unsafe extern "C" fn();
+        pbus_set_rxgain: unsafe extern "C" fn(gain: u16);
+        pbus_xpd_rx_off: unsafe extern "C" fn();
+        pbus_xpd_rx_on: unsafe extern "C" fn(en: u8);
+        pbus_xpd_tx_off: unsafe extern "C" fn();
+        pbus_xpd_tx_on: unsafe extern "C" fn(a: u16, b: u16);
+        pbus_set_dco: unsafe extern "C" fn(dco: *const u16);
+        bb_bss_cbw40_ana: unsafe extern "C" fn(cbw40: u8);
+        chan_to_freq: unsafe extern "C" fn(chan: i8) -> u16;
+        open_i2c_xpd: unsafe extern "C" fn();
+        dac_rate_set: unsafe extern "C" fn();
+        tsens_read_init: unsafe extern "C" fn();
+        tsens_code_read: unsafe extern "C" fn() -> i16;
+        tsens_index_to_dac: unsafe extern "C" fn(idx: u8) -> u8;
+        tsens_index_to_offset: unsafe extern "C" fn(idx: u8) -> i8;
+        tsens_dac_cal: unsafe extern "C" fn(a: i16, b: u8) -> i16;
+        code_to_temp: unsafe extern "C" fn(code: i16, dac_idx: u8) -> i16;
+        write_pll_cap_mem: unsafe extern "C" fn(a: u8, b: u8);
+        pll_correct_dcap: unsafe extern "C" fn(a: u8, b: u8);
+        phy_en_hw_set_freq: unsafe extern "C" fn();
+        phy_dis_hw_set_freq: unsafe extern "C" fn();
+        pll_vol_cal: unsafe extern "C" fn();
+        wrtie_pll_cap: unsafe extern "C" fn(cap: u16);
+        set_tx_gain_mem: unsafe extern "C" fn(mode: u8, count: u8, dig_gain: *const u8, b: *const u16, c: *const u16, d: *const u16);
+        bt_tx_dig_gain: unsafe extern "C" fn(gain: *const u8);
+        bt_get_tx_gain: unsafe extern "C" fn(a: *const u8, b: i8, c: i8, d: *const u8, e: *const u16, f: *const i16, g: *mut u8, h: *mut u8, i: i8, j: i8, k: u8);
+        get_chan_target_power: unsafe extern "C" fn(a: u8, b: u8, c: u8, d: *mut i8, e: u8, f: u8, g: u8);
+        get_tx_gain_value: unsafe extern "C" fn(a: i16, b: i16, c: i16, d: *mut i8, e: *mut i16, f: *mut i8, g: *const i16, h: u8);
+        wifi_tx_dig_gain: unsafe extern "C" fn(gain: *const u8);
+        wifi_get_tx_gain: unsafe extern "C" fn(chan: u8, b: *const u8, target_pwr: *const i8, d: i8, e: i8, f: *const u8, g: *const u16, h: *const u16, i_out: *mut u8, j_out: *mut u16, k_out: *mut u8, l: *const u8, bw: u8) -> i8;
+        fe_i2c_reg_renew: unsafe extern "C" fn();
+        wifi_agc_sat_gain: unsafe extern "C" fn(val: u32);
+        i2c_master_reset: unsafe extern "C" fn();
+        bt_filter_reg: unsafe extern "C" fn();
+        i2c_sar2_init_code: unsafe extern "C" fn(code: u16);
+        phy_bbpll_cal: unsafe extern "C" fn(en: u8);
+        phy_param_addr: unsafe extern "C" fn(param: *mut c_void);
+        phy_reg_init: unsafe extern "C" fn();
+        set_chan_reg: unsafe extern "C" fn(cbw40: u8);
+        phy_wakeup_init: unsafe extern "C" fn();
+        phy_i2c_init1: unsafe extern "C" fn();
+        tsens_temp_read: unsafe extern "C" fn() -> i16;
+        bt_track_pll_cap: unsafe extern "C" fn();
+        wifi_track_pll_cap: unsafe extern "C" fn();
+        wifi_set_tx_gain: unsafe extern "C" fn(chan: u8, bw: u8);
+        txpwr_cal_track: unsafe extern "C" fn(a: u8, b: u8, c: u8);
+        tx_pwctrl_background: unsafe extern "C" fn(a: u8, b: u8);
+        bt_set_tx_gain: unsafe extern "C" fn(a: u8);
+        noise_check_loop: unsafe extern "C" fn(a: u8, b: u8);
+        phy_close_rf: unsafe extern "C" fn();
+        phy_xpd_tsens: unsafe extern "C" fn();
+        phy_freq_mem_backup: unsafe extern "C" fn(backup_en: u8, mem: *mut u32);
+        phy_ant_init: unsafe extern "C" fn();
+        bt_track_tx_power: unsafe extern "C" fn(a: u8, b: u8);
+        wifi_track_tx_power: unsafe extern "C" fn(a: u8, b: u8);
+        phy_dig_reg_backup: unsafe extern "C" fn(backup_en: u8, mem: *mut u32) -> u8;
+    }
+}
+
+/// One-time ROM-table sanity pass, called from `phy_get_romfunc_addr` right
+/// after the RAM hook replacements.
+///
+/// Logs how many null slots the ROM left, patches each with a typed silent
+/// stub so no `.unwrap()` on the table can panic (under `panic = "abort"` a
+/// panic is a boot loop), and verifies the stub table covers every slot of
+/// [`PhyRomFuncs`].
+///
+/// # Safety
+///
+/// `f` must point to a live, writable PHY ROM function table.
+pub unsafe fn phy_rom_init_sanity(f: &mut PhyRomFuncs) {
+    let nulls = phy_rom_null_slot_count(f);
+    PHY_ROM_NULLS_AT_INIT.store(nulls as u32, Ordering::Relaxed);
+    if nulls > 0 {
+        crate::__phy_s3_printf!(
+            c"phy: WARN: ROM func table had %u null slot(s); patched with silent stubs\n",
+            nulls as u32
+        );
+    }
+    let patched = phy_rom_stubs::phy_rom_patch_null_slots(f);
+    debug_assert_eq!(patched, nulls);
+    let remain = phy_rom_null_slot_count(f);
+    if remain > 0 {
+        // The stub list drifted from PhyRomFuncs: these slots are still None
+        // and their call sites can still panic. Surface it loudly.
+        crate::__phy_s3_printf!(
+            c"phy: ERROR: %u slot(s) still null after stub patch - stub table out of sync with PhyRomFuncs\n",
+            remain as u32
+        );
+    }
+}
 
 /// ESP32-S3 Mask ROM PHY function table (`phy_get_romfuncs()` at `0x40005c58`).
 /// Layout matches `g_phyFuns_instance` (`0x3fcef3d8`, 165 slots, `0x000..0x290`).

@@ -716,6 +716,9 @@ fn e2e_2k_cofdm_64qam_r3_4() {
 
 #[cfg(feature = "tx-lab")]
 #[test]
+// The 0.7071 QPSK test vectors below are deliberate 4-decimal approximations
+// of 1/sqrt(2); the RMS assertion has far wider tolerance than the 6e-5 delta.
+#[allow(clippy::approx_constant)]
 fn dvbt_unit_rms_dac10_bounds_and_short_slice_guards() {
     use openmac_dvbt::cofdm::{demap_carrier_llrs, scale_to_iq16_dac10};
 

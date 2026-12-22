@@ -330,7 +330,12 @@ impl Constellation {
     }
 
     /// Inverse normalisation factor (`sqrt(2)`, `sqrt(10)`, `sqrt(42)`).
+    ///
+    /// Deliberate 8-significant-digit decimal approximations of the square
+    /// roots (const-fn context, `no_std`); `clippy::approx_constant` is
+    /// allowed here rather than pulling in `fN::consts` for a 1e-8 delta.
     #[inline]
+    #[allow(clippy::approx_constant)]
     pub const fn inv_norm_factor(self) -> f32 {
         match self {
             Self::Qpsk => 1.414_213_5,   // sqrt(2)

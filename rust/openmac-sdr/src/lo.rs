@@ -760,8 +760,12 @@ pub fn apply_xtal_ppb_to_phy_freq_mem(corr_ppb: i32) -> Result<i32, SdrError> {
         if delta_sdm == 0 {
             continue;
         }
-        // Safety: accesses ESP32-S3 hardware frequency memory registers via `openmac_idf_sys::mmio`.
-        unsafe {
+        // Safety: accesses ESP32-S3 hardware frequency memory registers via
+        // `openmac_idf_sys::mmio`. The whole address/read/write/strobe sequence
+        // runs under the MMIO RMW lock so no other core can interleave between
+        // the steps; the plain (unlocked) helpers are correct inside because
+        // `with_mmio_rmw_lock` already holds the lock.
+        openmac_idf_sys::mmio::with_mmio_rmw_lock(|| unsafe {
             rmw32(PHY_FREQ_MEM_CTRL_REG, PHY_FREQ_MEM_ADDR_MASK, addr);
             let word = read32(PHY_FREQ_MEM_DATA_REG);
             let cur_sdm = (word & 0x00ff_ffff) as i32;
@@ -769,7 +773,7 @@ pub fn apply_xtal_ppb_to_phy_freq_mem(corr_ppb: i32) -> Result<i32, SdrError> {
             write32(PHY_FREQ_MEM_WDATA_REG, (word & 0xff00_0000) | next_sdm);
             set_bits32(PHY_FREQ_MEM_CTRL_REG, PHY_FREQ_MEM_WR_STROBE_BIT);
             clear_bits32(PHY_FREQ_MEM_CTRL_REG, PHY_FREQ_MEM_WR_STROBE_BIT);
-        }
+        });
     }
 
     S_APPLIED_FREQ_MEM_PPB.store(corr_ppb, Ordering::Relaxed);

@@ -826,6 +826,17 @@ pub mod device {
         }
     }
 
+    /// Surface a non-zero `openmac-sdr` return code to the CLI operator. The
+    /// runtime normally prints a detailed reason already; this guarantees a
+    /// failed command is never silent at the CLI boundary.
+    #[allow(dead_code)]
+    #[inline]
+    unsafe fn sdr_rc(name: *const c_char, rc: c_int) {
+        if rc != 0 {
+            printf(c"sdr: %s failed (rc=%d)\n".as_ptr(), name, rc);
+        }
+    }
+
     #[inline(never)]
     unsafe fn cli_handle_sdr(argc: usize, argv: &[*mut c_char]) {
         #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
@@ -835,7 +846,7 @@ pub mod device {
                 runtime::openmac_sdr_print_status();
             } else if strcmp(argv[1], c"freq".as_ptr()) == 0 && argc >= 3 {
                 let mhz = atoi(argv[2]).max(0) as u32;
-                let _ = runtime::openmac_sdr_set_freq(mhz);
+                sdr_rc(c"freq".as_ptr(), runtime::openmac_sdr_set_freq(mhz));
             } else if strcmp(argv[1], c"sdm".as_ptr()) == 0 && argc >= 3 {
                 let mut hz = 0u64;
                 let mut p = argv[2];
@@ -848,63 +859,72 @@ pub mod device {
                     }
                     p = p.add(1);
                 }
-                let _ = runtime::openmac_sdr_set_sdm_hz(hz);
+                sdr_rc(c"sdm".as_ptr(), runtime::openmac_sdr_set_sdm_hz(hz));
             } else if strcmp(argv[1], c"fofs".as_ptr()) == 0 && argc >= 3 {
                 runtime::openmac_sdr_set_fofs(atoi(argv[2]));
             } else if strcmp(argv[1], c"gain".as_ptr()) == 0 && argc >= 3 {
                 if strcmp(argv[2], c"auto".as_ptr()) == 0 {
-                    let _ = runtime::openmac_sdr_set_gain(true, 40);
+                    sdr_rc(c"gain auto".as_ptr(), runtime::openmac_sdr_set_gain(true, 40));
                 } else {
-                    let _ = runtime::openmac_sdr_set_gain(false, atoi(argv[2]).clamp(0, 82) as u8);
+                    sdr_rc(
+                        c"gain".as_ptr(),
+                        runtime::openmac_sdr_set_gain(false, atoi(argv[2]).clamp(0, 82) as u8),
+                    );
                 }
             } else if strcmp(argv[1], c"bw".as_ptr()) == 0 && argc >= 3 {
-                let _ = runtime::openmac_sdr_set_bw(atoi(argv[2]).max(0) as u32);
+                sdr_rc(c"bw".as_ptr(), runtime::openmac_sdr_set_bw(atoi(argv[2]).max(0) as u32));
             } else if strcmp(argv[1], c"cap".as_ptr()) == 0 {
                 let n = if argc >= 3 { atoi(argv[2]).max(256) as usize } else { 1024 };
                 let r = if argc >= 4 { atoi(argv[3]).max(0) as u8 } else { 0 };
-                let _ = runtime::openmac_sdr_capture_and_report(n, r, false);
+                sdr_rc(c"cap".as_ptr(), runtime::openmac_sdr_capture_and_report(n, r, false));
             } else if strcmp(argv[1], c"spec".as_ptr()) == 0 {
                 let n = if argc >= 3 { atoi(argv[2]).max(256) as usize } else { 1024 };
                 let r = if argc >= 4 { atoi(argv[3]).max(0) as u8 } else { 0 };
-                let _ = runtime::openmac_sdr_capture_and_report(n, r, true);
+                sdr_rc(c"spec".as_ptr(), runtime::openmac_sdr_capture_and_report(n, r, true));
             } else if strcmp(argv[1], c"lte".as_ptr()) == 0 && argc >= 3 {
                 let dur = if argc >= 4 { atoi(argv[3]).max(0) as u32 } else { 0 };
-                let _ = runtime::openmac_sdr_lte_scan(atoi(argv[2]).max(0) as u32, dur);
+                sdr_rc(
+                    c"lte".as_ptr(),
+                    runtime::openmac_sdr_lte_scan(atoi(argv[2]).max(0) as u32, dur),
+                );
             } else if strcmp(argv[1], c"ring".as_ptr()) == 0 {
                 let dur = if argc >= 3 { atoi(argv[2]).max(2) as u32 } else { 20 };
-                let _ = runtime::openmac_sdr_ring_test(dur);
+                sdr_rc(c"ring".as_ptr(), runtime::openmac_sdr_ring_test(dur));
             } else if strcmp(argv[1], c"ctdo".as_ptr()) == 0 {
                 if argc >= 3 && strcmp(argv[2], c"apply".as_ptr()) == 0 {
-                    let _ = runtime::openmac_sdr_ctdo_apply();
+                    sdr_rc(c"ctdo apply".as_ptr(), runtime::openmac_sdr_ctdo_apply());
                 } else {
                     runtime::openmac_sdr_print_status();
                 }
             } else if strcmp(argv[1], c"vco".as_ptr()) == 0 {
-                let _ = runtime::openmac_sdr_vco_sweep();
+                sdr_rc(c"vco".as_ptr(), runtime::openmac_sdr_vco_sweep());
             } else if strcmp(argv[1], c"tx".as_ptr()) == 0 && argc >= 3 {
                 #[cfg(feature = "tx-lab")]
                 {
                     if strcmp(argv[2], c"status".as_ptr()) == 0 {
                         runtime::openmac_sdr_tx_status();
                     } else if strcmp(argv[2], c"stop".as_ptr()) == 0 {
-                        let _ = runtime::openmac_sdr_tx_abort();
+                        sdr_rc(c"tx stop".as_ptr(), runtime::openmac_sdr_tx_abort());
                     } else if strcmp(argv[2], c"permit".as_ptr()) == 0 {
                         if argc == 3 || (argc >= 4 && strcmp(argv[3], c"show".as_ptr()) == 0) {
                             runtime::openmac_sdr_tx_permit_show();
                         } else if argc >= 4 && strcmp(argv[3], c"revoke".as_ptr()) == 0 {
-                            let _ = runtime::openmac_sdr_tx_permit(0, 0, 0, 0, 0);
+                            sdr_rc(c"tx permit revoke".as_ptr(), runtime::openmac_sdr_tx_permit(0, 0, 0, 0, 0));
                         } else if argc >= 7 {
                             let e = atoi(argv[3]) != 0;
                             let s = atoi(argv[4]) != 0;
                             let a = atoi(argv[5]) != 0;
                             let k = atoi(argv[6]) != 0;
                             let p = if argc >= 8 { atoi(argv[7]) != 0 } else { false };
-                            let _ = runtime::openmac_sdr_tx_permit(
-                                e as c_int,
-                                s as c_int,
-                                a as c_int,
-                                k as c_int,
-                                p as c_int,
+                            sdr_rc(
+                                c"tx permit".as_ptr(),
+                                runtime::openmac_sdr_tx_permit(
+                                    e as c_int,
+                                    s as c_int,
+                                    a as c_int,
+                                    k as c_int,
+                                    p as c_int,
+                                ),
                             );
                         } else {
                             printf(c"usage: sdr tx permit show | revoke | <explicit> <shielded> <authorised> <ack> [allow_power]\n".as_ptr());
@@ -915,7 +935,7 @@ pub mod device {
                         let a = atoi(argv[5]).clamp(0, 511) as i16;
                         let step = if argc >= 7 { atoi(argv[6]).clamp(0, 17) as u8 } else { 0 };
                         let r = if argc >= 8 { atoi(argv[7]).max(0) as u8 } else { 0 };
-                        let _ = runtime::openmac_sdr_tx_cw(f, t, a, step, r);
+                        sdr_rc(c"tx cw".as_ptr(), runtime::openmac_sdr_tx_cw(f, t, a, step, r));
                     } else if strcmp(argv[2], c"twotone".as_ptr()) == 0 && argc >= 7 {
                         let f = atoi(argv[3]).max(0) as u32;
                         let t1 = atoi(argv[4]) as i32;
@@ -923,7 +943,10 @@ pub mod device {
                         let a = atoi(argv[6]).clamp(0, 511) as i16;
                         let step = if argc >= 8 { atoi(argv[7]).clamp(0, 17) as u8 } else { 0 };
                         let r = if argc >= 9 { atoi(argv[8]).max(0) as u8 } else { 0 };
-                        let _ = runtime::openmac_sdr_tx_twotone(f, t1, t2, a, step, r);
+                        sdr_rc(
+                            c"tx twotone".as_ptr(),
+                            runtime::openmac_sdr_tx_twotone(f, t1, t2, a, step, r),
+                        );
                     } else {
                         printf(c"usage: sdr tx status | stop | permit show|revoke|<e> <s> <a> <k> [p] | cw <mhz> <tone_hz> <amp> [step 0..17] [rate 0=80M|1=40M] | twotone <mhz> <t1> <t2> <amp> [step 0..17] [rate 0=80M|1=40M]\n".as_ptr());
                     }
@@ -937,13 +960,13 @@ pub mod device {
                 if strcmp(argv[2], c"regs".as_ptr()) == 0 {
                     runtime::openmac_sdr_probe_regs();
                 } else if strcmp(argv[2], c"lanes".as_ptr()) == 0 {
-                    let _ = runtime::openmac_sdr_probe_lanes();
+                    sdr_rc(c"probe lanes".as_ptr(), runtime::openmac_sdr_probe_lanes());
                 } else if strcmp(argv[2], c"ctrl".as_ptr()) == 0 {
-                    let _ = runtime::openmac_sdr_probe_ctrl();
+                    sdr_rc(c"probe ctrl".as_ptr(), runtime::openmac_sdr_probe_ctrl());
                 } else if strcmp(argv[2], c"coex".as_ptr()) == 0 {
-                    let _ = runtime::openmac_sdr_probe_coex();
+                    sdr_rc(c"probe coex".as_ptr(), runtime::openmac_sdr_probe_coex());
                 } else if strcmp(argv[2], c"deep".as_ptr()) == 0 {
-                    let _ = runtime::openmac_sdr_probe_deep();
+                    sdr_rc(c"probe deep".as_ptr(), runtime::openmac_sdr_probe_deep());
                 } else {
                     printf(c"usage: sdr probe regs | lanes | ctrl | coex | deep\n".as_ptr());
                 }
@@ -963,7 +986,12 @@ pub mod device {
         let mut sc: bindings::wifi_scan_config_t = mem::zeroed();
         sc.scan_type = bindings::wifi_scan_type_t_WIFI_SCAN_TYPE_ACTIVE;
         if argc >= 2 {
-            sc.channel = atoi(argv[1]) as u8;
+            let ch = atoi(argv[1]);
+            if !(1..=14).contains(&ch) {
+                printf(c"scan: channel must be 1..=14\n".as_ptr());
+                return;
+            }
+            sc.channel = ch as u8;
         }
         let err = esp_wifi_scan_start(&sc, true);
         if err == bindings::APP_ESP_OK {
@@ -1100,6 +1128,10 @@ pub mod device {
                 };
             }
             let err = esp_wifi_set_config(bindings::wifi_interface_t_WIFI_IF_STA, &mut cfg);
+            // Wipe the PSK from the stack copy once the driver has it.
+            for b in cfg.sta.password.iter_mut() {
+                *b = 0;
+            }
             printf(
                 c"esp_wifi_set_config(STA): %s\n".as_ptr(),
                 bindings::esp_err_to_name(err),
@@ -1127,16 +1159,40 @@ pub mod device {
                     argv[2],
                 );
                 cfg.ap.authmode = bindings::wifi_auth_mode_t_WIFI_AUTH_WPA2_PSK;
+            } else if argc >= 3 {
+                // Never silently downgrade to an open network: the operator
+                // asked for WPA2 and gave a passphrase WPA2 cannot use.
+                printf(
+                    c"ap: passphrase must be at least 8 characters for WPA2; refusing to create an OPEN network\n"
+                        .as_ptr(),
+                );
+                return;
             } else {
+                printf(
+                    c"ap: no passphrase given; creating OPEN network\n".as_ptr(),
+                );
                 cfg.ap.authmode = bindings::wifi_auth_mode_t_WIFI_AUTH_OPEN;
             }
             let err = esp_wifi_set_config(bindings::wifi_interface_t_WIFI_IF_AP, &mut cfg);
+            // Wipe the PSK from the stack copy once the driver has it.
+            for b in cfg.ap.password.iter_mut() {
+                *b = 0;
+            }
             printf(
                 c"esp_wifi_set_config(AP): %s\n".as_ptr(),
                 bindings::esp_err_to_name(err),
             );
         } else if strcmp(argv[0], c"deauth".as_ptr()) == 0 {
-            let aid: u16 = if argc >= 2 { atoi(argv[1]) as u16 } else { 0 };
+            let aid: u16 = if argc >= 2 {
+                let v = atoi(argv[1]);
+                if v < 0 || v > u16::MAX as i32 {
+                    printf(c"deauth: aid must be 0..=65535\n".as_ptr());
+                    return;
+                }
+                v as u16
+            } else {
+                0
+            };
             printf(
                 c"esp_wifi_deauth_sta(%u): %s\n".as_ptr(),
                 aid as c_uint,
@@ -1147,7 +1203,12 @@ pub mod device {
         } else if (strcmp(argv[0], c"chan".as_ptr()) == 0 || strcmp(argv[0], c"csa".as_ptr()) == 0)
             && argc >= 2
         {
-            let ch = atoi(argv[1]) as u8;
+            let ch_i = atoi(argv[1]);
+            if !(1..=14).contains(&ch_i) {
+                printf(c"chan/csa: channel must be 1..=14\n".as_ptr());
+                return;
+            }
+            let ch = ch_i as u8;
             let mut sec = bindings::wifi_second_chan_t_WIFI_SECOND_CHAN_NONE;
             if argc >= 3 {
                 if strcmp(argv[2], c"40+".as_ptr()) == 0 {
@@ -1418,6 +1479,10 @@ pub mod device {
         let mut copy = [0 as c_char; 160];
         copy_cstr_trunc(copy.as_mut_ptr() as *mut u8, copy.len(), line);
         cli_handle_line(copy.as_mut_ptr());
+        // The line may carry a WiFi/mesh passphrase; wipe the stack copy.
+        for b in copy.iter_mut() {
+            *b = 0;
+        }
     }
 
     unsafe extern "C" fn openmac_cli_task(_arg: *mut c_void) {
@@ -1435,6 +1500,11 @@ pub mod device {
                 buf[pos] = 0;
                 if pos > 0 {
                     cli_handle_line(buf.as_mut_ptr());
+                    // The line may carry a WiFi/mesh passphrase; wipe the
+                    // task-stack buffer so secrets do not persist in RAM.
+                    for b in buf.iter_mut() {
+                        *b = 0;
+                    }
                     pos = 0;
                 }
             } else if b == 0x08 || b == 0x7f {
@@ -1542,7 +1612,19 @@ pub mod device {
                 // Pin CLI to Core 1 so per-core `ccount` timing never jumps cores.
                 if cfg!(openmac_target_esp32s3) { 1 } else { bindings::APP_TSK_NO_AFFINITY },
             );
-            assert_eq!(cli_ok, bindings::APP_PD_PASS);
+            if cli_ok != bindings::APP_PD_PASS {
+                // A transient allocation failure must not abort the whole
+                // firmware into a boot loop; continue without the bench CLI.
+                bindings::esp_log_write(
+                    bindings::esp_log_level_t_ESP_LOG_WARN,
+                    TAG,
+                    c"W (%lu) %s: bench CLI task creation failed (rc=%d); continuing without CLI\n"
+                        .as_ptr(),
+                    bindings::esp_log_timestamp() as c_ulong,
+                    TAG,
+                    cli_ok as c_int,
+                );
+            }
         }
     }
 }
