@@ -1,0 +1,1984 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spectrum and waterfall viewer - esp32-open-mac</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../../dist/jupiter.css">
+  <style>
+    .wf-page {
+      padding-block: var(--jp-space-6) var(--jp-space-7);
+    }
+
+    .wf-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: var(--jp-space-4);
+      padding-block-end: var(--jp-space-5);
+      border-block-end: 1px solid var(--jp-border);
+      margin-block-end: var(--jp-space-5);
+    }
+
+    .wf-header__copy {
+      display: grid;
+      gap: var(--jp-space-2);
+      max-inline-size: var(--jp-measure);
+    }
+
+    .wf-header__meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--jp-space-3);
+    }
+
+    .wf-section {
+      margin-block-start: var(--jp-space-5);
+    }
+
+    .wf-toolbar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: var(--jp-space-3);
+      align-items: end;
+    }
+
+    .wf-toolbar__actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--jp-space-2);
+      align-items: center;
+    }
+
+    .wf-canvas-wrap {
+      position: relative;
+      inline-size: 100%;
+      background: var(--jp-bg);
+    }
+
+    .wf-canvas {
+      display: block;
+      inline-size: 100%;
+      cursor: crosshair;
+      touch-action: manipulation;
+    }
+
+    .wf-canvas--spectrum {
+      block-size: 16rem;
+    }
+
+    .wf-canvas--waterfall {
+      block-size: 18rem;
+    }
+
+    .wf-canvas:focus-visible {
+      outline: 2px solid var(--jp-accent);
+      outline-offset: -2px;
+    }
+
+    .wf-legend {
+      display: flex;
+      align-items: center;
+      gap: var(--jp-space-2);
+      font-family: var(--jp-font-mono);
+      font-size: var(--jp-fs-xs);
+      color: var(--jp-text-muted);
+    }
+
+    .wf-legend__swatch {
+      display: block;
+      inline-size: 6rem;
+      block-size: 0.75rem;
+      border: 1px solid var(--jp-border);
+      border-radius: var(--jp-radius-sm);
+    }
+
+    .wf-bar-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--jp-space-2);
+    }
+
+    .wf-panel-bar {
+      flex-wrap: wrap;
+      padding-block: var(--jp-space-1);
+      row-gap: var(--jp-space-1);
+    }
+
+    .wf-panel-bar .jp-panel__title {
+      flex: 1 1 10rem;
+    }
+
+    .wf-controls-grid {
+      display: grid;
+      gap: var(--jp-space-4);
+    }
+
+    .wf-pair {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--jp-space-3);
+    }
+
+    .wf-toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--jp-space-3);
+      min-block-size: var(--jp-control-h);
+      padding-block: var(--jp-space-1);
+      border-block-end: 1px solid var(--jp-border);
+    }
+
+    .wf-toggle-row:last-child {
+      border-block-end: 0;
+    }
+
+    .wf-duty-cell {
+      display: flex;
+      align-items: center;
+      gap: var(--jp-space-2);
+      min-inline-size: 7rem;
+    }
+
+    .wf-duty-track {
+      flex: 1;
+      block-size: 0.5rem;
+      background: var(--jp-surface);
+      border: 1px solid var(--jp-border);
+      border-radius: var(--jp-radius-sm);
+      overflow: hidden;
+    }
+
+    .wf-duty-fill {
+      block-size: 100%;
+      inline-size: 0%;
+      background: var(--jp-accent);
+    }
+
+    .wf-duty-fill--warn {
+      background: var(--jp-warn);
+    }
+
+    .wf-duty-fill--danger {
+      background: var(--jp-danger);
+    }
+
+    .wf-hex-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: var(--jp-space-2);
+      align-items: end;
+      margin-block-end: var(--jp-space-3);
+    }
+
+    .wf-visually-hidden {
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .wf-hidden {
+      display: none;
+    }
+
+    .wf-empty {
+      padding: var(--jp-space-4);
+      color: var(--jp-text-muted);
+      font-size: var(--jp-fs-xs);
+    }
+
+    @media (max-width: 640px) {
+      .wf-page {
+        padding-block: var(--jp-space-4) var(--jp-space-6);
+      }
+
+      .wf-toolbar,
+      .wf-hex-row {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .wf-canvas--spectrum {
+        block-size: 13rem;
+      }
+
+      .wf-canvas--waterfall {
+        block-size: 14rem;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="jp-container wf-page">
+    <header class="wf-header">
+      <div class="wf-header__copy">
+        <span class="jp-eyebrow">esp32-open-mac / G-12</span>
+        <h1>Spectrum and waterfall viewer</h1>
+        <p class="jp-muted">
+          Decodes live SPW1 binary frames with IEEE CRC-32 verification and spw1 JSON frames over WebSocket, or runs a deterministic local SPW1 loopback stream for bench verification.
+        </p>
+      </div>
+      <div class="wf-header__meta">
+        <span id="conn-badge" class="jp-badge jp-badge--info" role="status" aria-live="polite">Idle</span>
+        <label class="jp-inline" for="theme-select">
+          <span class="jp-label">Theme</span>
+          <select id="theme-select" class="jp-select" aria-label="Colour theme">
+            <option value="auto">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+        <label class="jp-inline" for="density-toggle">
+          <span class="jp-label">Compact</span>
+          <input id="density-toggle" class="jp-toggle" type="checkbox" aria-label="Compact density">
+        </label>
+      </div>
+    </header>
+
+    <section class="jp-panel" aria-label="Stream connection">
+      <div class="jp-panel__bar">
+        <span class="jp-panel__title">Stream source</span>
+        <span id="wire-mode-badge" class="jp-badge">No frames</span>
+      </div>
+      <div class="jp-panel__body jp-stack">
+        <div class="wf-toolbar">
+          <div class="jp-field">
+            <label class="jp-label" for="ws-url">WebSocket endpoint</label>
+            <input
+              id="ws-url"
+              class="jp-input jp-input--mono"
+              type="url"
+              value="ws://127.0.0.1:8080/ws/spectrum"
+              spellcheck="false"
+              autocomplete="off"
+            >
+          </div>
+          <div class="wf-toolbar__actions">
+            <button id="btn-connect" class="jp-btn jp-btn--primary" type="button">Connect</button>
+            <button id="btn-disconnect" class="jp-btn jp-btn--secondary" type="button" disabled>Disconnect</button>
+            <button id="btn-loopback" class="jp-btn jp-btn--secondary" type="button">Start loopback</button>
+            <button id="btn-step" class="jp-btn jp-btn--ghost" type="button">Step frame</button>
+            <button id="btn-pause" class="jp-btn jp-btn--ghost" type="button" aria-pressed="false">Pause</button>
+            <button id="btn-clear-peak" class="jp-btn jp-btn--ghost" type="button">Clear peak</button>
+          </div>
+        </div>
+        <div id="status-callout" class="jp-callout wf-hidden" role="status" aria-live="polite">
+          <span id="status-callout-title" class="jp-callout__title">Notice</span>
+          <p id="status-callout-body"></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="jp-grid wf-section" aria-label="Spectrum telemetry">
+      <article class="jp-stat jp-col-12 jp-sm-6 jp-lg-3">
+        <span class="jp-stat__label">Centre frequency</span>
+        <span id="stat-centre" class="jp-stat__value">--<small>MHz</small></span>
+        <span id="stat-span" class="jp-stat__meta"><span>Span --</span><span>Bins --</span></span>
+      </article>
+      <article class="jp-stat jp-col-12 jp-sm-6 jp-lg-3">
+        <span class="jp-stat__label">Noise floor</span>
+        <span id="stat-noise" class="jp-stat__value">--<small>dBFS</small></span>
+        <span id="stat-peak" class="jp-stat__meta"><span>Peak --</span><span>SNR --</span></span>
+      </article>
+      <article class="jp-stat jp-col-12 jp-sm-6 jp-lg-3">
+        <span class="jp-stat__label">Frame stream</span>
+        <span id="stat-fps" class="jp-stat__value">0.0<small>fps</small></span>
+        <span id="stat-seq" class="jp-stat__meta"><span>Seq --</span><span>Avg --</span></span>
+      </article>
+      <article class="jp-stat jp-col-12 jp-sm-6 jp-lg-3">
+        <span class="jp-stat__label">CRC integrity</span>
+        <span id="stat-crc" class="jp-stat__value">100.0<small>%</small></span>
+        <span id="stat-counts" class="jp-stat__meta"><span>Valid 0</span><span>Rejected 0</span></span>
+      </article>
+    </section>
+
+    <section class="jp-grid wf-section" aria-label="Spectrum analyser and controls">
+      <div class="jp-col-12 jp-lg-8 jp-stack">
+        <article class="jp-panel">
+          <div class="jp-panel__bar wf-panel-bar">
+            <span class="jp-panel__title">Live spectrum trace</span>
+            <div class="wf-bar-meta">
+              <span id="cursor-readout" class="jp-mono">Cursor: --</span>
+              <span id="flag-shifted-badge" class="jp-badge wf-hidden">FFT shifted</span>
+              <span id="flag-dropped-badge" class="jp-badge jp-badge--warn wf-hidden">Dropped</span>
+            </div>
+          </div>
+          <div class="jp-panel__body jp-panel__body--flush">
+            <div class="wf-canvas-wrap">
+              <canvas
+                id="spectrum-canvas"
+                class="wf-canvas wf-canvas--spectrum"
+                tabindex="0"
+                role="img"
+                aria-label="Live RF power spectrum trace in dBFS across frequency. Use Left and Right arrow keys to move the frequency cursor."
+              ></canvas>
+            </div>
+          </div>
+        </article>
+
+        <article class="jp-panel">
+          <div class="jp-panel__bar wf-panel-bar">
+            <span class="jp-panel__title">Waterfall spectrogram</span>
+            <div class="wf-legend">
+              <span id="legend-min">-110 dBFS</span>
+              <canvas id="legend-canvas" class="wf-legend__swatch" width="128" height="12" aria-hidden="true"></canvas>
+              <span id="legend-max">-10 dBFS</span>
+            </div>
+          </div>
+          <div class="jp-panel__body jp-panel__body--flush">
+            <div class="wf-canvas-wrap">
+              <canvas
+                id="waterfall-canvas"
+                class="wf-canvas wf-canvas--waterfall"
+                tabindex="0"
+                role="img"
+                aria-label="Scrolling time-frequency waterfall spectrogram coloured using active Jupiter design tokens."
+              ></canvas>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <aside class="jp-col-12 jp-lg-4 jp-stack" aria-label="Display settings and channel airtime">
+        <article class="jp-panel">
+          <div class="jp-panel__bar">
+            <span class="jp-panel__title">Display settings</span>
+          </div>
+          <div class="jp-panel__body wf-controls-grid">
+            <div class="jp-field">
+              <label class="jp-label" for="colour-scale">Colour scale</label>
+              <select id="colour-scale" class="jp-select">
+                <option value="spectrum">Jupiter spectrum</option>
+                <option value="thermal">Status thermal</option>
+                <option value="accent">Accent ramp</option>
+                <option value="monochrome">Monochrome ink</option>
+              </select>
+            </div>
+
+            <div class="wf-pair">
+              <div class="jp-field">
+                <label class="jp-label" for="floor-db">Floor (dBFS)</label>
+                <input id="floor-db" class="jp-input jp-input--mono" type="number" min="-120" max="-20" step="5" value="-110">
+              </div>
+              <div class="jp-field">
+                <label class="jp-label" for="ceil-db">Ceiling (dBFS)</label>
+                <input id="ceil-db" class="jp-input jp-input--mono" type="number" min="-100" max="0" step="5" value="-10">
+              </div>
+            </div>
+
+            <div class="wf-pair">
+              <div class="jp-field">
+                <label class="jp-label" for="loopback-wire">Loopback wire</label>
+                <select id="loopback-wire" class="jp-select">
+                  <option value="binary">SPW1 binary</option>
+                  <option value="json">spw1 JSON</option>
+                </select>
+              </div>
+              <div class="jp-field">
+                <label class="jp-label" for="loopback-bins">Loopback bins</label>
+                <select id="loopback-bins" class="jp-select">
+                  <option value="256">256</option>
+                  <option value="512" selected>512</option>
+                  <option value="1024">1024</option>
+                  <option value="2048">2048</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label class="wf-toggle-row" for="toggle-peak-hold">
+                <span>Peak hold trace</span>
+                <input id="toggle-peak-hold" class="jp-toggle" type="checkbox" checked>
+              </label>
+              <label class="wf-toggle-row" for="toggle-noise-line">
+                <span>Noise floor line</span>
+                <input id="toggle-noise-line" class="jp-toggle" type="checkbox" checked>
+              </label>
+            </div>
+          </div>
+        </article>
+
+        <article class="jp-panel">
+          <div class="jp-panel__bar">
+            <span class="jp-panel__title">Channel airtime</span>
+            <span id="airtime-count-badge" class="jp-badge">0 channels</span>
+          </div>
+          <div class="jp-panel__body jp-panel__body--flush">
+            <div class="jp-table-wrap">
+              <table class="jp-table">
+                <thead>
+                  <tr>
+                    <th scope="col" class="jp-num">Ch</th>
+                    <th scope="col" class="jp-num">Peak (dBFS)</th>
+                    <th scope="col" class="jp-num">Duty</th>
+                    <th scope="col">Occupancy</th>
+                  </tr>
+                </thead>
+                <tbody id="airtime-tbody">
+                  <tr>
+                    <td colspan="4" class="wf-empty">No channel airtime records in the active frame.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </article>
+      </aside>
+    </section>
+
+    <section class="jp-panel wf-section" aria-label="SPW1 wire frame inspector">
+      <div class="jp-panel__bar">
+        <span class="jp-panel__title">SPW1 wire inspector</span>
+        <span id="inspector-bytes" class="jp-mono">0 B</span>
+      </div>
+      <div class="jp-panel__body">
+        <div class="wf-hex-row">
+          <div class="jp-field">
+            <label class="jp-label" for="hex-frame-input">Verify raw SPW1 hex frame</label>
+            <input
+              id="hex-frame-input"
+              class="jp-input jp-input--mono"
+              type="text"
+              placeholder="Paste hex bytes, for example 5350573101..."
+              spellcheck="false"
+              autocomplete="off"
+            >
+          </div>
+          <button id="btn-decode-hex" class="jp-btn jp-btn--secondary" type="button">Decode hex</button>
+        </div>
+        <div class="jp-code">
+          <div class="jp-code__bar">
+            <span>Decoded header and trailer</span>
+            <button id="btn-copy-header" class="jp-code__copy" type="button">Copy</button>
+          </div>
+          <pre id="inspector-pre">Waiting for SPW1 frame...</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* ====================================================================
+       * 1. Exact SPW1 binary and JSON wire codec (Section 2 contract)
+       * ==================================================================== */
+
+      var SPW1_MAGIC_0 = 0x53; /* 'S' */
+      var SPW1_MAGIC_1 = 0x50; /* 'P' */
+      var SPW1_MAGIC_2 = 0x57; /* 'W' */
+      var SPW1_MAGIC_3 = 0x31; /* '1' */
+      var SPW1_VERSION = 1;
+      var SPW1_HEADER_LEN = 32;
+      var SPW1_TRAILER_LEN = 4;
+      var SPW1_MIN_FRAME_LEN = SPW1_HEADER_LEN + SPW1_TRAILER_LEN;
+      var SPW1_MIN_BINS = 4;
+      var SPW1_MAX_BINS = 2048;
+      var SPW1_MAX_AIRTIME = 16;
+      var SPW1_MAX_AVG_LOG2 = 15;
+
+      var SPW1_FLAG_FFT_SHIFTED = 0x01;
+      var SPW1_FLAG_HAS_AIRTIME = 0x02;
+      var SPW1_FLAG_PEAK_HOLD = 0x04;
+      var SPW1_FLAG_DROPPED_BEFORE = 0x08;
+      var SPW1_FLAGS_KNOWN_MASK = 0x0F;
+
+      var TWO_POW_32 = 4294967296;
+
+      var CRC32_TABLE = (function buildCrc32Table() {
+        var table = new Uint32Array(256);
+        for (var i = 0; i < 256; i++) {
+          var c = i;
+          for (var bit = 0; bit < 8; bit++) {
+            c = (c & 1) !== 0 ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+          }
+          table[i] = c >>> 0;
+        }
+        return table;
+      })();
+
+      function crc32Ieee(bytes, length) {
+        var len = typeof length === 'number' ? length : bytes.length;
+        var crc = 0xFFFFFFFF;
+        for (var i = 0; i < len; i++) {
+          crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+        }
+        return (crc ^ 0xFFFFFFFF) >>> 0;
+      }
+
+      function isValidBinCount(n) {
+        return (
+          typeof n === 'number' &&
+          Number.isInteger(n) &&
+          n >= SPW1_MIN_BINS &&
+          n <= SPW1_MAX_BINS &&
+          (n & (n - 1)) === 0
+        );
+      }
+
+      function toUint8Array(input) {
+        if (ArrayBuffer.isView(input)) {
+          return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        }
+        if (input instanceof ArrayBuffer || Object.prototype.toString.call(input) === '[object ArrayBuffer]') {
+          return new Uint8Array(input);
+        }
+        throw new TypeError('Expected ArrayBuffer or ArrayBufferView');
+      }
+
+      function hexToBytes(hexText) {
+        var cleaned = String(hexText || '').replace(/[\s,;:_-]+/g, '');
+        if (cleaned.length === 0 || (cleaned.length & 1) !== 0) {
+          throw new RangeError('Hex input must contain a non-empty even number of hex digits');
+        }
+        if (!/^[0-9a-fA-F]+$/.test(cleaned)) {
+          throw new RangeError('Hex input contains non-hexadecimal characters');
+        }
+        var out = new Uint8Array(cleaned.length / 2);
+        for (var i = 0; i < out.length; i++) {
+          out[i] = parseInt(cleaned.slice(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+      }
+
+      function bytesToHex(bytes) {
+        var parts = new Array(bytes.length);
+        for (var i = 0; i < bytes.length; i++) {
+          parts[i] = bytes[i].toString(16).padStart(2, '0');
+        }
+        return parts.join('');
+      }
+
+      function decodeSpw1Binary(input) {
+        var bytes = toUint8Array(input);
+        if (bytes.byteLength < SPW1_MIN_FRAME_LEN) {
+          throw new RangeError('SPW1 frame truncated: got ' + bytes.byteLength + ' bytes, minimum 36');
+        }
+
+        if (
+          bytes[0] !== SPW1_MAGIC_0 ||
+          bytes[1] !== SPW1_MAGIC_1 ||
+          bytes[2] !== SPW1_MAGIC_2 ||
+          bytes[3] !== SPW1_MAGIC_3
+        ) {
+          throw new Error('SPW1 magic mismatch');
+        }
+
+        var dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        var version = dv.getUint8(4);
+        if (version !== SPW1_VERSION) {
+          throw new Error('Unsupported SPW1 version: ' + version);
+        }
+
+        var flags = dv.getUint8(5);
+        if ((flags & ~SPW1_FLAGS_KNOWN_MASK) !== 0) {
+          throw new Error('Invalid SPW1 reserved flag bits set: 0x' + flags.toString(16));
+        }
+
+        var binCount = dv.getUint16(6, true);
+        if (!isValidBinCount(binCount)) {
+          throw new RangeError('Invalid SPW1 bin_count: ' + binCount);
+        }
+
+        var seq = dv.getUint32(8, true);
+        var tsUsLo = dv.getUint32(12, true);
+        var tsUsHi = dv.getUint32(16, true);
+        var tsUs = tsUsLo + tsUsHi * TWO_POW_32;
+        var centreFreqHz = dv.getUint32(20, true);
+        var spanHz = dv.getUint32(24, true);
+        var noiseFloorDbfsX10 = dv.getInt16(28, true);
+        var airtimeCount = dv.getUint8(30);
+        var avgLog2 = dv.getUint8(31);
+
+        if (airtimeCount > SPW1_MAX_AIRTIME) {
+          throw new RangeError('Invalid SPW1 airtime_count: ' + airtimeCount);
+        }
+        var hasAirtime = (flags & SPW1_FLAG_HAS_AIRTIME) !== 0;
+        if (!hasAirtime && airtimeCount !== 0) {
+          throw new RangeError('SPW1 airtime_count must be 0 when HAS_AIRTIME flag is 0');
+        }
+        if (hasAirtime && airtimeCount === 0) {
+          throw new RangeError('SPW1 airtime_count must be 1..=16 when HAS_AIRTIME flag is 1');
+        }
+        if (avgLog2 > SPW1_MAX_AVG_LOG2) {
+          throw new RangeError('Invalid SPW1 avg_log2: ' + avgLog2);
+        }
+
+        var expectedLen = SPW1_HEADER_LEN + 2 * binCount + 4 * airtimeCount + SPW1_TRAILER_LEN;
+        if (bytes.byteLength !== expectedLen) {
+          throw new RangeError(
+            'SPW1 frame length mismatch: got ' + bytes.byteLength + ' bytes, expected ' + expectedLen
+          );
+        }
+
+        var storedCrc = dv.getUint32(expectedLen - SPW1_TRAILER_LEN, true);
+        var computedCrc = crc32Ieee(bytes, expectedLen - SPW1_TRAILER_LEN);
+        if (computedCrc !== storedCrc) {
+          throw new Error(
+            'SPW1 CRC32 mismatch: expected 0x' +
+              storedCrc.toString(16).padStart(8, '0') +
+              ', computed 0x' +
+              computedCrc.toString(16).padStart(8, '0')
+          );
+        }
+
+        var bins = new Int16Array(binCount);
+        var binOffset = SPW1_HEADER_LEN;
+        for (var i = 0; i < binCount; i++) {
+          var binVal = dv.getInt16(binOffset + i * 2, true);
+          if (binVal < -1200 || binVal > 0) {
+            throw new RangeError('SPW1 bin value out of range (-1200..=0): ' + binVal);
+          }
+          bins[i] = binVal;
+        }
+
+        var airtime = [];
+        var airtimeOffset = SPW1_HEADER_LEN + 2 * binCount;
+        for (var k = 0; k < airtimeCount; k++) {
+          var off = airtimeOffset + k * 4;
+          var ch = dv.getUint8(off);
+          var peakDbfs = dv.getInt8(off + 1);
+          var dutyPermille = dv.getUint16(off + 2, true);
+          if (dutyPermille > 1000) {
+            throw new RangeError('SPW1 airtime duty_permille out of range: ' + dutyPermille);
+          }
+          airtime.push({
+            ch: ch,
+            peak_dbfs: peakDbfs,
+            duty_permille: dutyPermille
+          });
+        }
+
+        return {
+          wire: 'binary',
+          version: version,
+          flags: flags,
+          fft_shifted: (flags & SPW1_FLAG_FFT_SHIFTED) !== 0,
+          has_airtime: hasAirtime,
+          peak_hold: (flags & SPW1_FLAG_PEAK_HOLD) !== 0,
+          dropped_before: (flags & SPW1_FLAG_DROPPED_BEFORE) !== 0,
+          bin_count: binCount,
+          seq: seq,
+          ts_us: tsUs,
+          centre_freq_hz: centreFreqHz,
+          span_hz: spanHz,
+          noise_floor_dbfs_x10: noiseFloorDbfsX10,
+          airtime_count: airtimeCount,
+          avg_log2: avgLog2,
+          bins_dbfs_x10: bins,
+          airtime: airtime,
+          crc32: storedCrc,
+          byte_length: expectedLen
+        };
+      }
+
+      function encodeSpw1Binary(frame) {
+        if (!frame || typeof frame !== 'object') {
+          throw new TypeError('Frame object required');
+        }
+        var bins = frame.bins_dbfs_x10;
+        if (!bins || !isValidBinCount(bins.length)) {
+          throw new RangeError('Invalid SPW1 bin_count');
+        }
+        var airtime = Array.isArray(frame.airtime) ? frame.airtime : [];
+        if (airtime.length > SPW1_MAX_AIRTIME) {
+          throw new RangeError('Invalid SPW1 airtime_count');
+        }
+        var avgLog2 = Number(frame.avg_log2 || 0);
+        if (!Number.isInteger(avgLog2) || avgLog2 < 0 || avgLog2 > SPW1_MAX_AVG_LOG2) {
+          throw new RangeError('Invalid SPW1 avg_log2');
+        }
+        var flags = Number(frame.flags || 0) & SPW1_FLAGS_KNOWN_MASK;
+        if (airtime.length > 0) {
+          flags |= SPW1_FLAG_HAS_AIRTIME;
+        } else {
+          flags &= ~SPW1_FLAG_HAS_AIRTIME;
+        }
+
+        var totalLen = SPW1_HEADER_LEN + 2 * bins.length + 4 * airtime.length + SPW1_TRAILER_LEN;
+        var buf = new ArrayBuffer(totalLen);
+        var bytes = new Uint8Array(buf);
+        var dv = new DataView(buf);
+
+        bytes[0] = SPW1_MAGIC_0;
+        bytes[1] = SPW1_MAGIC_1;
+        bytes[2] = SPW1_MAGIC_2;
+        bytes[3] = SPW1_MAGIC_3;
+        dv.setUint8(4, SPW1_VERSION);
+        dv.setUint8(5, flags);
+        dv.setUint16(6, bins.length, true);
+        dv.setUint32(8, Number(frame.seq || 0) >>> 0, true);
+
+        var tsUs = Math.max(0, Math.floor(Number(frame.ts_us || 0)));
+        var tsLo = tsUs % TWO_POW_32;
+        var tsHi = Math.floor(tsUs / TWO_POW_32);
+        dv.setUint32(12, tsLo >>> 0, true);
+        dv.setUint32(16, tsHi >>> 0, true);
+
+        var rawNoiseFloor =
+          frame.noise_floor_dbfs_x10 === undefined || frame.noise_floor_dbfs_x10 === null
+            ? -900
+            : Number(frame.noise_floor_dbfs_x10);
+        if (!Number.isFinite(rawNoiseFloor)) {
+          throw new RangeError('Invalid SPW1 noise_floor_dbfs_x10');
+        }
+        var noiseFloorClamped = Math.max(-1200, Math.min(0, Math.trunc(rawNoiseFloor)));
+
+        dv.setUint32(20, Number(frame.centre_freq_hz || 0) >>> 0, true);
+        dv.setUint32(24, Number(frame.span_hz || 0) >>> 0, true);
+        dv.setInt16(28, noiseFloorClamped, true);
+        dv.setUint8(30, airtime.length);
+        dv.setUint8(31, avgLog2);
+
+        for (var i = 0; i < bins.length; i++) {
+          var rawBin = Number(bins[i]);
+          if (!Number.isFinite(rawBin)) {
+            throw new RangeError('Invalid SPW1 bin value at index ' + i);
+          }
+          var clampedBin = Math.max(-1200, Math.min(0, Math.trunc(rawBin)));
+          dv.setInt16(SPW1_HEADER_LEN + i * 2, clampedBin, true);
+        }
+
+        var airtimeOff = SPW1_HEADER_LEN + 2 * bins.length;
+        for (var k = 0; k < airtime.length; k++) {
+          var rec = airtime[k];
+          var duty = Number(rec.duty_permille || 0);
+          if (!Number.isInteger(duty) || duty < 0 || duty > 1000) {
+            throw new RangeError('Invalid airtime duty_permille');
+          }
+          dv.setUint8(airtimeOff + k * 4, Number(rec.ch) & 0xFF);
+          dv.setInt8(airtimeOff + k * 4 + 1, Number(rec.peak_dbfs) | 0);
+          dv.setUint16(airtimeOff + k * 4 + 2, duty, true);
+        }
+
+        var crc = crc32Ieee(bytes, totalLen - SPW1_TRAILER_LEN);
+        dv.setUint32(totalLen - SPW1_TRAILER_LEN, crc, true);
+        return buf;
+      }
+
+      function decodeSpw1Json(text) {
+        if (typeof text !== 'string') {
+          throw new TypeError('SPW1 JSON frame must be a string');
+        }
+        var obj = JSON.parse(text);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+          throw new Error('SPW1 JSON root must be an object');
+        }
+        if (obj.type !== 'spw1') {
+          throw new Error('Unexpected JSON frame type: ' + String(obj.type));
+        }
+        if (obj.v !== SPW1_VERSION) {
+          throw new Error('Unsupported spw1 JSON version: ' + String(obj.v));
+        }
+        var flags = obj.flags;
+        if (!Number.isInteger(flags) || flags < 0 || (flags & ~SPW1_FLAGS_KNOWN_MASK) !== 0) {
+          throw new RangeError('Invalid spw1 JSON flags');
+        }
+        if (!Array.isArray(obj.bins_dbfs_x10) || !isValidBinCount(obj.bins_dbfs_x10.length)) {
+          throw new RangeError('Invalid spw1 JSON bins_dbfs_x10 length');
+        }
+        if (!Number.isInteger(obj.seq) || obj.seq < 0 || obj.seq > 0xFFFFFFFF) {
+          throw new RangeError('Invalid spw1 JSON seq');
+        }
+        if (typeof obj.ts_us !== 'number' || !Number.isFinite(obj.ts_us) || obj.ts_us < 0) {
+          throw new RangeError('Invalid spw1 JSON ts_us');
+        }
+        if (!Number.isInteger(obj.centre_freq_hz) || obj.centre_freq_hz < 0 || obj.centre_freq_hz > 0xFFFFFFFF) {
+          throw new RangeError('Invalid spw1 JSON centre_freq_hz');
+        }
+        if (!Number.isInteger(obj.span_hz) || obj.span_hz < 0 || obj.span_hz > 0xFFFFFFFF) {
+          throw new RangeError('Invalid spw1 JSON span_hz');
+        }
+        if (!Number.isInteger(obj.avg_log2) || obj.avg_log2 < 0 || obj.avg_log2 > SPW1_MAX_AVG_LOG2) {
+          throw new RangeError('Invalid spw1 JSON avg_log2');
+        }
+        if (
+          !Number.isInteger(obj.noise_floor_dbfs_x10) ||
+          obj.noise_floor_dbfs_x10 < -32768 ||
+          obj.noise_floor_dbfs_x10 > 32767
+        ) {
+          throw new RangeError('Invalid spw1 JSON noise_floor_dbfs_x10');
+        }
+
+        var bins = new Int16Array(obj.bins_dbfs_x10.length);
+        for (var i = 0; i < obj.bins_dbfs_x10.length; i++) {
+          var v = obj.bins_dbfs_x10[i];
+          if (!Number.isInteger(v) || v < -1200 || v > 0) {
+            throw new RangeError('Invalid spw1 JSON bin value at index ' + i);
+          }
+          bins[i] = v;
+        }
+
+        var hasAirtime = (flags & SPW1_FLAG_HAS_AIRTIME) !== 0;
+        var rawAirtime = obj.airtime === undefined ? [] : obj.airtime;
+        if (!Array.isArray(rawAirtime) || rawAirtime.length > SPW1_MAX_AIRTIME) {
+          throw new RangeError('Invalid spw1 JSON airtime array');
+        }
+        if (!hasAirtime && rawAirtime.length !== 0) {
+          throw new RangeError('spw1 JSON airtime must be empty when HAS_AIRTIME flag is 0');
+        }
+        if (hasAirtime && rawAirtime.length === 0) {
+          throw new RangeError('spw1 JSON airtime must be non-empty when HAS_AIRTIME flag is 1');
+        }
+
+        var airtime = [];
+        for (var k = 0; k < rawAirtime.length; k++) {
+          var rec = rawAirtime[k];
+          if (
+            !rec ||
+            !Number.isInteger(rec.ch) || rec.ch < 0 || rec.ch > 255 ||
+            !Number.isInteger(rec.peak_dbfs) || rec.peak_dbfs < -128 || rec.peak_dbfs > 127 ||
+            !Number.isInteger(rec.duty_permille) || rec.duty_permille < 0 || rec.duty_permille > 1000
+          ) {
+            throw new RangeError('Invalid spw1 JSON airtime entry at index ' + k);
+          }
+          airtime.push({
+            ch: rec.ch,
+            peak_dbfs: rec.peak_dbfs,
+            duty_permille: rec.duty_permille
+          });
+        }
+
+        return {
+          wire: 'json',
+          version: obj.v,
+          flags: flags,
+          fft_shifted: (flags & SPW1_FLAG_FFT_SHIFTED) !== 0,
+          has_airtime: hasAirtime,
+          peak_hold: (flags & SPW1_FLAG_PEAK_HOLD) !== 0,
+          dropped_before: (flags & SPW1_FLAG_DROPPED_BEFORE) !== 0,
+          bin_count: bins.length,
+          seq: obj.seq >>> 0,
+          ts_us: obj.ts_us,
+          centre_freq_hz: obj.centre_freq_hz >>> 0,
+          span_hz: obj.span_hz >>> 0,
+          noise_floor_dbfs_x10: obj.noise_floor_dbfs_x10,
+          airtime_count: airtime.length,
+          avg_log2: obj.avg_log2,
+          bins_dbfs_x10: bins,
+          airtime: airtime,
+          crc32: null,
+          byte_length: text.length
+        };
+      }
+
+      function generateLoopbackSpw1Frame(seq, binCount) {
+        var count = isValidBinCount(binCount) ? binCount : 512;
+        var frameIndex = (Number(seq) || 0) >>> 0;
+        var bins = new Int16Array(count);
+
+        /* Deterministic xorshift32 PRNG seeded per frame index. */
+        var state = (0x9E3779B9 ^ Math.imul(frameIndex + 1, 0x85EBCA6B)) >>> 0;
+        if (state === 0) {
+          state = 0x12345678;
+        }
+        function nextRand() {
+          state ^= (state << 13) >>> 0;
+          state ^= state >>> 17;
+          state ^= (state << 5) >>> 0;
+          return (state >>> 0) / TWO_POW_32;
+        }
+
+        var centreFreqHz = 2437000000; /* 2.437 GHz (Wi-Fi Ch 6, > 2^31 Hz) */
+        var spanHz = 16000000;         /* 16 MHz capture span */
+        var baseNoise = -830;          /* -83.0 dBFS */
+
+        var sweepPos = ((frameIndex * 7) % count) / count;
+        var burstOn = (frameIndex % 5) < 3;
+        var bleHopNorm = [0.18, 0.52, 0.84][frameIndex % 3];
+
+        var ch1Peak = -92;
+        var ch6Peak = -92;
+        var ch11Peak = -92;
+
+        for (var i = 0; i < count; i++) {
+          var norm = i / count;
+          var jitter = Math.round((nextRand() - 0.5) * 44);
+          var skirt = Math.round(-30 * Math.pow((norm - 0.5) * 2, 4));
+          var val = baseNoise + jitter + skirt;
+
+          /* Wide 2.4 GHz OFDM channel hump near centre when burst is active. */
+          var dCentre = norm - 0.5;
+          if (burstOn && Math.abs(dCentre) < 0.24) {
+            var ofdm = Math.round(280 * Math.exp(-Math.pow(dCentre / 0.16, 4)));
+            val += ofdm;
+          }
+
+          /* Steady narrowband beacon carrier near +1.6 MHz. */
+          var dBeacon = norm - 0.60;
+          val += Math.round(420 * Math.exp(-Math.pow(dBeacon / 0.009, 2)));
+
+          /* Narrow hopping BLE advertising burst. */
+          var dBle = norm - bleHopNorm;
+          val += Math.round(310 * Math.exp(-Math.pow(dBle / 0.015, 2)));
+
+          /* Slow deterministic chirp sweep across band. */
+          var dSweep = norm - sweepPos;
+          if (dSweep > 0.5) dSweep -= 1;
+          if (dSweep < -0.5) dSweep += 1;
+          val += Math.round(240 * Math.exp(-Math.pow(dSweep / 0.012, 2)));
+
+          if (val < -1200) val = -1200;
+          if (val > 0) val = 0;
+          bins[i] = val;
+
+          var dbfsWhole = Math.round(val / 10);
+          if (norm < 0.33 && dbfsWhole > ch1Peak) ch1Peak = dbfsWhole;
+          if (norm >= 0.33 && norm <= 0.67 && dbfsWhole > ch6Peak) ch6Peak = dbfsWhole;
+          if (norm > 0.67 && dbfsWhole > ch11Peak) ch11Peak = dbfsWhole;
+        }
+
+        var airtime = [
+          { ch: 1, peak_dbfs: ch1Peak, duty_permille: 140 + ((frameIndex * 19) % 120) },
+          { ch: 6, peak_dbfs: ch6Peak, duty_permille: burstOn ? 520 + ((frameIndex * 23) % 210) : 210 },
+          { ch: 11, peak_dbfs: ch11Peak, duty_permille: 95 + ((frameIndex * 13) % 90) }
+        ];
+
+        return {
+          type: 'spw1',
+          v: SPW1_VERSION,
+          seq: frameIndex,
+          ts_us: frameIndex * 100000,
+          centre_freq_hz: centreFreqHz,
+          span_hz: spanHz,
+          flags: SPW1_FLAG_FFT_SHIFTED | SPW1_FLAG_HAS_AIRTIME,
+          avg_log2: 2,
+          noise_floor_dbfs_x10: baseNoise,
+          bins_dbfs_x10: Array.from(bins),
+          airtime: airtime
+        };
+      }
+
+      var Spw1Codec = {
+        CONSTANTS: {
+          HEADER_LEN: SPW1_HEADER_LEN,
+          TRAILER_LEN: SPW1_TRAILER_LEN,
+          MIN_FRAME_LEN: SPW1_MIN_FRAME_LEN,
+          VERSION: SPW1_VERSION,
+          FLAG_FFT_SHIFTED: SPW1_FLAG_FFT_SHIFTED,
+          FLAG_HAS_AIRTIME: SPW1_FLAG_HAS_AIRTIME,
+          FLAG_PEAK_HOLD: SPW1_FLAG_PEAK_HOLD,
+          FLAG_DROPPED_BEFORE: SPW1_FLAG_DROPPED_BEFORE
+        },
+        crc32Ieee: crc32Ieee,
+        hexToBytes: hexToBytes,
+        bytesToHex: bytesToHex,
+        decodeSpw1Binary: decodeSpw1Binary,
+        encodeSpw1Binary: encodeSpw1Binary,
+        decodeSpw1Json: decodeSpw1Json,
+        generateLoopbackSpw1Frame: generateLoopbackSpw1Frame
+      };
+
+      globalThis.Spw1Codec = Spw1Codec;
+      if (typeof module !== 'undefined' && module.exports) {
+        module.exports = Spw1Codec;
+      }
+
+      /* Stop here in headless Node.js test environments. */
+      if (typeof window === 'undefined' || typeof document === 'undefined') {
+        return;
+      }
+
+      /* ====================================================================
+       * 2. Live Jupiter CSS token sampling & canvas LUT construction
+       * ==================================================================== */
+
+      var reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+      var darkSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+
+      function readCssToken(name) {
+        return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      }
+
+      function readThemeTokens() {
+        return {
+          bg: readCssToken('--jp-bg'),
+          surface: readCssToken('--jp-surface'),
+          surfaceRaised: readCssToken('--jp-surface-raised'),
+          border: readCssToken('--jp-border'),
+          text: readCssToken('--jp-text'),
+          textMuted: readCssToken('--jp-text-muted'),
+          accent: readCssToken('--jp-accent'),
+          accent2: readCssToken('--jp-accent-2') || readCssToken('--jp-info'),
+          accent3: readCssToken('--jp-accent-3') || readCssToken('--jp-warn'),
+          accent4: readCssToken('--jp-accent-4') || readCssToken('--jp-text-muted'),
+          ok: readCssToken('--jp-ok'),
+          warn: readCssToken('--jp-warn'),
+          danger: readCssToken('--jp-danger'),
+          info: readCssToken('--jp-info'),
+          fontMono: readCssToken('--jp-font-mono') || 'monospace',
+          fontSans: readCssToken('--jp-font-sans') || 'sans-serif',
+          fsXs: readCssToken('--jp-fs-xs') || '0.875rem'
+        };
+      }
+
+      function buildWaterfallLut(scaleName, tokens) {
+        var stops;
+        if (scaleName === 'thermal') {
+          stops = [
+            [0.0, tokens.bg],
+            [0.25, tokens.info],
+            [0.52, tokens.ok],
+            [0.78, tokens.warn],
+            [1.0, tokens.danger]
+          ];
+        } else if (scaleName === 'accent') {
+          stops = [
+            [0.0, tokens.bg],
+            [0.28, tokens.accent4],
+            [0.58, tokens.accent2],
+            [0.82, tokens.accent],
+            [1.0, tokens.accent3]
+          ];
+        } else if (scaleName === 'monochrome') {
+          stops = [
+            [0.0, tokens.bg],
+            [0.35, tokens.surface],
+            [0.7, tokens.textMuted],
+            [1.0, tokens.text]
+          ];
+        } else {
+          stops = [
+            [0.0, tokens.bg],
+            [0.20, tokens.surface],
+            [0.45, tokens.info],
+            [0.70, tokens.accent],
+            [0.88, tokens.warn],
+            [1.0, tokens.danger]
+          ];
+        }
+
+        var off = document.createElement('canvas');
+        off.width = 256;
+        off.height = 1;
+        var ctx = off.getContext('2d', { willReadFrequently: true });
+        var grad = ctx.createLinearGradient(0, 0, 256, 0);
+        for (var i = 0; i < stops.length; i++) {
+          if (stops[i][1]) {
+            grad.addColorStop(stops[i][0], stops[i][1]);
+          }
+        }
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, 256, 1);
+        return ctx.getImageData(0, 0, 256, 1).data;
+      }
+
+      /* ====================================================================
+       * 3. Application state and DOM references
+       * ==================================================================== */
+
+      var MAX_WATERFALL_ROWS = 120;
+
+      var state = {
+        tokens: readThemeTokens(),
+        lut: null,
+        colourScale: 'spectrum',
+        floorDb: -110,
+        ceilDb: -10,
+        showPeakHold: true,
+        showNoiseLine: true,
+        paused: false,
+        reducedMotion: reducedMotionQuery.matches,
+        ws: null,
+        loopbackTimer: null,
+        loopbackSeq: 0,
+        latestFrame: null,
+        peakHoldBins: null,
+        waterfallRows: [],
+        cursorBin: null,
+        validFrames: 0,
+        rejectedFrames: 0,
+        frameTimestamps: []
+      };
+
+      var el = {
+        connBadge: document.getElementById('conn-badge'),
+        wireModeBadge: document.getElementById('wire-mode-badge'),
+        themeSelect: document.getElementById('theme-select'),
+        densityToggle: document.getElementById('density-toggle'),
+        wsUrl: document.getElementById('ws-url'),
+        btnConnect: document.getElementById('btn-connect'),
+        btnDisconnect: document.getElementById('btn-disconnect'),
+        btnLoopback: document.getElementById('btn-loopback'),
+        btnStep: document.getElementById('btn-step'),
+        btnPause: document.getElementById('btn-pause'),
+        btnClearPeak: document.getElementById('btn-clear-peak'),
+        statusCallout: document.getElementById('status-callout'),
+        statusCalloutTitle: document.getElementById('status-callout-title'),
+        statusCalloutBody: document.getElementById('status-callout-body'),
+        statCentre: document.getElementById('stat-centre'),
+        statSpan: document.getElementById('stat-span'),
+        statNoise: document.getElementById('stat-noise'),
+        statPeak: document.getElementById('stat-peak'),
+        statFps: document.getElementById('stat-fps'),
+        statSeq: document.getElementById('stat-seq'),
+        statCrc: document.getElementById('stat-crc'),
+        statCounts: document.getElementById('stat-counts'),
+        cursorReadout: document.getElementById('cursor-readout'),
+        flagShiftedBadge: document.getElementById('flag-shifted-badge'),
+        flagDroppedBadge: document.getElementById('flag-dropped-badge'),
+        spectrumCanvas: document.getElementById('spectrum-canvas'),
+        waterfallCanvas: document.getElementById('waterfall-canvas'),
+        legendCanvas: document.getElementById('legend-canvas'),
+        legendMin: document.getElementById('legend-min'),
+        legendMax: document.getElementById('legend-max'),
+        colourScale: document.getElementById('colour-scale'),
+        floorDb: document.getElementById('floor-db'),
+        ceilDb: document.getElementById('ceil-db'),
+        loopbackWire: document.getElementById('loopback-wire'),
+        loopbackBins: document.getElementById('loopback-bins'),
+        togglePeakHold: document.getElementById('toggle-peak-hold'),
+        toggleNoiseLine: document.getElementById('toggle-noise-line'),
+        airtimeCountBadge: document.getElementById('airtime-count-badge'),
+        airtimeTbody: document.getElementById('airtime-tbody'),
+        hexFrameInput: document.getElementById('hex-frame-input'),
+        btnDecodeHex: document.getElementById('btn-decode-hex'),
+        btnCopyHeader: document.getElementById('btn-copy-header'),
+        inspectorBytes: document.getElementById('inspector-bytes'),
+        inspectorPre: document.getElementById('inspector-pre')
+      };
+
+      function setConnectionBadge(label, variant) {
+        el.connBadge.textContent = label;
+        el.connBadge.className = 'jp-badge' + (variant ? ' jp-badge--' + variant : '');
+      }
+
+      function showCallout(title, message, variant) {
+        el.statusCalloutTitle.textContent = title;
+        el.statusCalloutBody.textContent = message;
+        el.statusCallout.className = 'jp-callout' + (variant ? ' jp-callout--' + variant : '');
+      }
+
+      function hideCallout() {
+        el.statusCallout.className = 'jp-callout wf-hidden';
+      }
+
+      function formatMHz(hz) {
+        return (hz / 1e6).toFixed(3);
+      }
+
+      function binToFreqHz(frame, binIndex) {
+        if (!frame || frame.bin_count <= 0) {
+          return 0;
+        }
+        var frac = binIndex / frame.bin_count;
+        if (frame.fft_shifted) {
+          return frame.centre_freq_hz + (frac - 0.5) * frame.span_hz;
+        }
+        return frame.centre_freq_hz + frac * frame.span_hz;
+      }
+
+      function normaliseDbToLutIndex(dbfs) {
+        var span = Math.max(1, state.ceilDb - state.floorDb);
+        var norm = (dbfs - state.floorDb) / span;
+        if (norm <= 0) return 0;
+        if (norm >= 1) return 255;
+        return Math.round(norm * 255);
+      }
+
+      /* ====================================================================
+       * 4. Canvas rendering (HiDPI, token-coloured, theme-reactive)
+       * ==================================================================== */
+
+      function sizeCanvas(canvas) {
+        var dpr = Math.min(window.devicePixelRatio || 1, 2);
+        var rect = canvas.getBoundingClientRect();
+        var cssW = Math.max(240, Math.floor(rect.width));
+        var cssH = Math.max(140, Math.floor(rect.height));
+        var targetW = Math.floor(cssW * dpr);
+        var targetH = Math.floor(cssH * dpr);
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        return { dpr: dpr, cssW: cssW, cssH: cssH };
+      }
+
+      function renderLegend() {
+        var ctx = el.legendCanvas.getContext('2d');
+        var w = el.legendCanvas.width;
+        var h = el.legendCanvas.height;
+        var img = ctx.createImageData(w, h);
+        var data = img.data;
+        var lut = state.lut;
+        for (var x = 0; x < w; x++) {
+          var idx = Math.round((x / (w - 1)) * 255) * 4;
+          for (var y = 0; y < h; y++) {
+            var p = (y * w + x) * 4;
+            data[p] = lut[idx];
+            data[p + 1] = lut[idx + 1];
+            data[p + 2] = lut[idx + 2];
+            data[p + 3] = lut[idx + 3];
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        el.legendMin.textContent = state.floorDb + ' dBFS';
+        el.legendMax.textContent = state.ceilDb + ' dBFS';
+      }
+
+      function renderSpectrum() {
+        var dims = sizeCanvas(el.spectrumCanvas);
+        var ctx = el.spectrumCanvas.getContext('2d');
+        var t = state.tokens;
+
+        ctx.save();
+        ctx.scale(dims.dpr, dims.dpr);
+
+        var padL = 56;
+        var padR = 16;
+        var padT = 14;
+        var padB = 28;
+        var plotW = Math.max(40, dims.cssW - padL - padR);
+        var plotH = Math.max(40, dims.cssH - padT - padB);
+
+        ctx.fillStyle = t.surfaceRaised || t.bg;
+        ctx.fillRect(0, 0, dims.cssW, dims.cssH);
+
+        ctx.fillStyle = t.bg;
+        ctx.fillRect(padL, padT, plotW, plotH);
+
+        /* Horizontal dBFS grid */
+        var dbRange = Math.max(10, state.ceilDb - state.floorDb);
+        var hSteps = 5;
+        ctx.strokeStyle = t.border;
+        ctx.lineWidth = 1;
+        ctx.font = t.fsXs + ' ' + t.fontMono;
+        ctx.fillStyle = t.textMuted;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+
+        for (var s = 0; s <= hSteps; s++) {
+          var fracY = s / hSteps;
+          var y = Math.round(padT + fracY * plotH) + 0.5;
+          var dbLabel = Math.round(state.ceilDb - fracY * dbRange);
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + plotW, y);
+          ctx.stroke();
+          ctx.fillText(String(dbLabel), padL - 8, y);
+        }
+
+        /* Vertical frequency grid */
+        var narrow = plotW < 420;
+        var vSteps = narrow ? 2 : 4;
+        var frame = state.latestFrame;
+        ctx.textBaseline = 'top';
+        for (var g = 0; g <= vSteps; g++) {
+          var fracX = g / vSteps;
+          var x = Math.round(padL + fracX * plotW) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(x, padT);
+          ctx.lineTo(x, padT + plotH);
+          ctx.stroke();
+
+          if (frame) {
+            var hz = frame.fft_shifted
+              ? frame.centre_freq_hz + (fracX - 0.5) * frame.span_hz
+              : frame.centre_freq_hz + fracX * frame.span_hz;
+            ctx.textAlign = g === 0 ? 'left' : g === vSteps ? 'right' : 'center';
+            var label = narrow
+              ? (hz / 1e6).toFixed(1) + (g === 1 ? ' MHz' : '')
+              : formatMHz(hz) + ' MHz';
+            ctx.fillText(label, x, padT + plotH + 8);
+          }
+        }
+
+        function dbToY(dbfs) {
+          var norm = (dbfs - state.floorDb) / dbRange;
+          if (norm < 0) norm = 0;
+          if (norm > 1) norm = 1;
+          return padT + (1 - norm) * plotH;
+        }
+
+        if (frame && frame.bins_dbfs_x10.length > 0) {
+          var n = frame.bins_dbfs_x10.length;
+
+          /* Noise floor reference line */
+          if (state.showNoiseLine) {
+            var nfY = dbToY(frame.noise_floor_dbfs_x10 / 10);
+            ctx.save();
+            ctx.strokeStyle = t.info;
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(padL, nfY);
+            ctx.lineTo(padL + plotW, nfY);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          /* Peak hold trace */
+          if (state.showPeakHold && state.peakHoldBins && state.peakHoldBins.length === n) {
+            ctx.strokeStyle = t.warn;
+            ctx.lineWidth = 1.25;
+            ctx.beginPath();
+            for (var p = 0; p < n; p++) {
+              var px = padL + (p / (n - 1)) * plotW;
+              var py = dbToY(state.peakHoldBins[p] / 10);
+              if (p === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+            ctx.stroke();
+          }
+
+          /* Live spectrum fill and stroke */
+          ctx.beginPath();
+          for (var i = 0; i < n; i++) {
+            var sx = padL + (i / (n - 1)) * plotW;
+            var sy = dbToY(frame.bins_dbfs_x10[i] / 10);
+            if (i === 0) ctx.moveTo(sx, sy);
+            else ctx.lineTo(sx, sy);
+          }
+          ctx.strokeStyle = t.accent;
+          ctx.lineWidth = 1.75;
+          ctx.stroke();
+
+          ctx.lineTo(padL + plotW, padT + plotH);
+          ctx.lineTo(padL, padT + plotH);
+          ctx.closePath();
+          ctx.save();
+          ctx.globalAlpha = 0.14;
+          ctx.fillStyle = t.accent;
+          ctx.fill();
+          ctx.restore();
+
+          /* Frequency cursor crosshair */
+          if (state.cursorBin !== null && state.cursorBin >= 0 && state.cursorBin < n) {
+            var cx = padL + (state.cursorBin / (n - 1)) * plotW;
+            var cy = dbToY(frame.bins_dbfs_x10[state.cursorBin] / 10);
+            ctx.strokeStyle = t.accent2;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(cx, padT);
+            ctx.lineTo(cx, padT + plotH);
+            ctx.stroke();
+
+            ctx.fillStyle = t.accent;
+            ctx.beginPath();
+            ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        /* Plot border */
+        ctx.strokeStyle = t.border;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(padL + 0.5, padT + 0.5, plotW - 1, plotH - 1);
+        ctx.restore();
+      }
+
+      function renderWaterfall() {
+        var dims = sizeCanvas(el.waterfallCanvas);
+        var ctx = el.waterfallCanvas.getContext('2d');
+        var t = state.tokens;
+        var w = el.waterfallCanvas.width;
+        var h = el.waterfallCanvas.height;
+
+        ctx.fillStyle = t.bg;
+        ctx.fillRect(0, 0, w, h);
+
+        var rows = state.waterfallRows;
+        if (rows.length === 0) {
+          return;
+        }
+
+        var padL = Math.round(56 * dims.dpr);
+        var padR = Math.round(16 * dims.dpr);
+        var plotW = Math.max(16, w - padL - padR);
+        var img = ctx.createImageData(plotW, h);
+        var pixels = img.data;
+        var lut = state.lut;
+
+        var rowHeight = Math.max(1, Math.floor(h / MAX_WATERFALL_ROWS));
+        var maxDrawRows = Math.min(rows.length, Math.ceil(h / rowHeight));
+
+        for (var r = 0; r < maxDrawRows; r++) {
+          var bins = rows[r];
+          var n = bins.length;
+          var yStart = r * rowHeight;
+          var yEnd = Math.min(h, yStart + rowHeight);
+
+          for (var x = 0; x < plotW; x++) {
+            var binIdx = Math.min(n - 1, Math.floor((x / plotW) * n));
+            var lutPos = normaliseDbToLutIndex(bins[binIdx] / 10) * 4;
+            var red = lut[lutPos];
+            var grn = lut[lutPos + 1];
+            var blu = lut[lutPos + 2];
+            var alp = lut[lutPos + 3];
+
+            for (var y = yStart; y < yEnd; y++) {
+              var out = (y * plotW + x) * 4;
+              pixels[out] = red;
+              pixels[out + 1] = grn;
+              pixels[out + 2] = blu;
+              pixels[out + 3] = alp;
+            }
+          }
+        }
+
+        ctx.putImageData(img, padL, 0);
+
+        /* Left time-axis margin */
+        ctx.fillStyle = t.surfaceRaised || t.bg;
+        ctx.fillRect(0, 0, padL, h);
+        ctx.fillRect(padL + plotW, 0, padR, h);
+
+        ctx.save();
+        ctx.scale(dims.dpr, dims.dpr);
+        ctx.font = t.fsXs + ' ' + t.fontMono;
+        ctx.fillStyle = t.textMuted;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'top';
+        ctx.fillText('Now', 48, 8);
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('-' + rows.length + ' fr', 48, dims.cssH - 8);
+        ctx.restore();
+      }
+
+      function refreshThemeAndRedraw() {
+        state.tokens = readThemeTokens();
+        state.lut = buildWaterfallLut(state.colourScale, state.tokens);
+        renderLegend();
+        renderSpectrum();
+        renderWaterfall();
+      }
+
+      /* ====================================================================
+       * 5. Telemetry, cursor, airtime table, and wire inspector updates
+       * ==================================================================== */
+
+      function updateCursorReadout() {
+        var frame = state.latestFrame;
+        if (!frame || state.cursorBin === null || state.cursorBin >= frame.bin_count) {
+          el.cursorReadout.textContent = 'Cursor: --';
+          return;
+        }
+        var hz = binToFreqHz(frame, state.cursorBin);
+        var db = (frame.bins_dbfs_x10[state.cursorBin] / 10).toFixed(1);
+        el.cursorReadout.textContent =
+          'Cursor: ' + formatMHz(hz) + ' MHz | ' + db + ' dBFS (bin ' + state.cursorBin + ')';
+      }
+
+      function updateAirtimeTable(frame) {
+        var list = frame.airtime || [];
+        el.airtimeCountBadge.textContent =
+          list.length + (list.length === 1 ? ' channel' : ' channels');
+
+        el.airtimeTbody.textContent = '';
+        if (list.length === 0) {
+          var emptyTr = document.createElement('tr');
+          var emptyTd = document.createElement('td');
+          emptyTd.colSpan = 4;
+          emptyTd.className = 'wf-empty';
+          emptyTd.textContent = 'No channel airtime records in the active frame.';
+          emptyTr.appendChild(emptyTd);
+          el.airtimeTbody.appendChild(emptyTr);
+          return;
+        }
+
+        for (var i = 0; i < list.length; i++) {
+          var rec = list[i];
+          var pct = (rec.duty_permille / 10).toFixed(1);
+          var tr = document.createElement('tr');
+
+          var tdCh = document.createElement('td');
+          tdCh.className = 'jp-num';
+          tdCh.textContent = String(rec.ch);
+
+          var tdPeak = document.createElement('td');
+          tdPeak.className = 'jp-num';
+          tdPeak.textContent = rec.peak_dbfs + ' dBFS';
+
+          var tdDuty = document.createElement('td');
+          tdDuty.className = 'jp-num';
+          tdDuty.textContent = pct + '%';
+
+          var tdBar = document.createElement('td');
+          var wrap = document.createElement('div');
+          wrap.className = 'wf-duty-cell';
+          var track = document.createElement('div');
+          track.className = 'wf-duty-track';
+          var fill = document.createElement('div');
+          fill.className =
+            'wf-duty-fill' +
+            (rec.duty_permille >= 750
+              ? ' wf-duty-fill--danger'
+              : rec.duty_permille >= 450
+                ? ' wf-duty-fill--warn'
+                : '');
+          fill.style.inlineSize = pct + '%';
+          track.appendChild(fill);
+          wrap.appendChild(track);
+          tdBar.appendChild(wrap);
+
+          tr.appendChild(tdCh);
+          tr.appendChild(tdPeak);
+          tr.appendChild(tdDuty);
+          tr.appendChild(tdBar);
+          el.airtimeTbody.appendChild(tr);
+        }
+      }
+
+      function updateInspector(frame) {
+        el.inspectorBytes.textContent = frame.byte_length + ' B';
+        var crcHex = frame.crc32 === null
+          ? 'n/a (JSON)'
+          : '0x' + frame.crc32.toString(16).padStart(8, '0');
+        var summary = [
+          'wire_format          : ' + (frame.wire === 'binary' ? 'SPW1 binary (LE)' : 'spw1 JSON'),
+          'version              : ' + frame.version,
+          'flags                : 0x' + frame.flags.toString(16).padStart(2, '0') +
+            ' (shifted=' + frame.fft_shifted +
+            ', airtime=' + frame.has_airtime +
+            ', peak_hold=' + frame.peak_hold +
+            ', dropped=' + frame.dropped_before + ')',
+          'bin_count            : ' + frame.bin_count,
+          'seq                  : ' + frame.seq,
+          'ts_us                : ' + frame.ts_us,
+          'centre_freq_hz       : ' + frame.centre_freq_hz + ' (' + formatMHz(frame.centre_freq_hz) + ' MHz)',
+          'span_hz              : ' + frame.span_hz + ' (' + formatMHz(frame.span_hz) + ' MHz)',
+          'noise_floor_dbfs_x10 : ' + frame.noise_floor_dbfs_x10 + ' (' + (frame.noise_floor_dbfs_x10 / 10).toFixed(1) + ' dBFS)',
+          'airtime_count        : ' + frame.airtime_count,
+          'avg_log2             : ' + frame.avg_log2 + ' (avg_count=' + (1 << frame.avg_log2) + ')',
+          'crc32_ieee           : ' + crcHex
+        ];
+        el.inspectorPre.textContent = summary.join('\n');
+      }
+
+      function updateStats(frame) {
+        var now = performance.now();
+        state.frameTimestamps.push(now);
+        while (state.frameTimestamps.length > 1 && now - state.frameTimestamps[0] > 2000) {
+          state.frameTimestamps.shift();
+        }
+        var fps = 0;
+        if (state.frameTimestamps.length >= 2) {
+          var elapsedSec = (now - state.frameTimestamps[0]) / 1000;
+          if (elapsedSec > 0) {
+            fps = (state.frameTimestamps.length - 1) / elapsedSec;
+          }
+        }
+
+        var peakX10 = -1200;
+        for (var i = 0; i < frame.bins_dbfs_x10.length; i++) {
+          if (frame.bins_dbfs_x10[i] > peakX10) {
+            peakX10 = frame.bins_dbfs_x10[i];
+          }
+        }
+        var snrDb = (peakX10 - frame.noise_floor_dbfs_x10) / 10;
+
+        el.statCentre.innerHTML = formatMHz(frame.centre_freq_hz) + '<small>MHz</small>';
+        el.statSpan.innerHTML =
+          '<span>Span ' + formatMHz(frame.span_hz) + ' MHz</span>' +
+          '<span>Bins ' + frame.bin_count + '</span>';
+
+        el.statNoise.innerHTML = (frame.noise_floor_dbfs_x10 / 10).toFixed(1) + '<small>dBFS</small>';
+        el.statPeak.innerHTML =
+          '<span>Peak ' + (peakX10 / 10).toFixed(1) + ' dBFS</span>' +
+          '<span>SNR ' + snrDb.toFixed(1) + ' dB</span>';
+
+        el.statFps.innerHTML = fps.toFixed(1) + '<small>fps</small>';
+        el.statSeq.innerHTML =
+          '<span>Seq ' + frame.seq + '</span>' +
+          '<span>Avg ' + (1 << frame.avg_log2) + 'x</span>';
+
+        var total = state.validFrames + state.rejectedFrames;
+        var integrity = total > 0 ? (state.validFrames / total) * 100 : 100;
+        el.statCrc.innerHTML = integrity.toFixed(1) + '<small>%</small>';
+        el.statCounts.innerHTML =
+          '<span>Valid ' + state.validFrames + '</span>' +
+          '<span>Rejected ' + state.rejectedFrames + '</span>';
+
+        el.wireModeBadge.textContent = frame.wire === 'binary' ? 'SPW1 binary' : 'spw1 JSON';
+        el.wireModeBadge.className = 'jp-badge jp-badge--ok';
+
+        el.flagShiftedBadge.className = frame.fft_shifted ? 'jp-badge jp-badge--info' : 'jp-badge wf-hidden';
+        el.flagDroppedBadge.className = frame.dropped_before ? 'jp-badge jp-badge--warn' : 'jp-badge wf-hidden';
+      }
+
+      function applyDecodedFrame(frame) {
+        state.validFrames += 1;
+        state.latestFrame = frame;
+
+        if (!state.peakHoldBins || state.peakHoldBins.length !== frame.bin_count) {
+          state.peakHoldBins = new Int16Array(frame.bins_dbfs_x10);
+        } else {
+          for (var i = 0; i < frame.bin_count; i++) {
+            if (frame.bins_dbfs_x10[i] > state.peakHoldBins[i]) {
+              state.peakHoldBins[i] = frame.bins_dbfs_x10[i];
+            }
+          }
+        }
+
+        if (!state.paused) {
+          state.waterfallRows.unshift(new Int16Array(frame.bins_dbfs_x10));
+          if (state.waterfallRows.length > MAX_WATERFALL_ROWS) {
+            state.waterfallRows.pop();
+          }
+        }
+
+        if (state.cursorBin === null || state.cursorBin >= frame.bin_count) {
+          state.cursorBin = Math.floor(frame.bin_count / 2);
+        }
+
+        updateStats(frame);
+        updateCursorReadout();
+        updateAirtimeTable(frame);
+        updateInspector(frame);
+        renderSpectrum();
+        renderWaterfall();
+      }
+
+      function handleIncomingPayload(payload) {
+        try {
+          var decoded;
+          if (typeof payload === 'string') {
+            decoded = decodeSpw1Json(payload);
+          } else {
+            decoded = decodeSpw1Binary(payload);
+          }
+          applyDecodedFrame(decoded);
+        } catch (err) {
+          state.rejectedFrames += 1;
+          var total = state.validFrames + state.rejectedFrames;
+          var integrity = total > 0 ? (state.validFrames / total) * 100 : 100;
+          el.statCrc.innerHTML = integrity.toFixed(1) + '<small>%</small>';
+          el.statCounts.innerHTML =
+            '<span>Valid ' + state.validFrames + '</span>' +
+            '<span>Rejected ' + state.rejectedFrames + '</span>';
+          showCallout('Frame rejected', err instanceof Error ? err.message : String(err), 'danger');
+        }
+      }
+
+      /* ====================================================================
+       * 6. WebSocket client and deterministic SPW1 loopback transport
+       * ==================================================================== */
+
+      function stopLoopback() {
+        if (state.loopbackTimer !== null) {
+          clearInterval(state.loopbackTimer);
+          state.loopbackTimer = null;
+        }
+        el.btnLoopback.textContent = 'Start loopback';
+      }
+
+      function disconnectSocket() {
+        if (state.ws) {
+          var old = state.ws;
+          state.ws = null;
+          old.onopen = null;
+          old.onmessage = null;
+          old.onerror = null;
+          old.onclose = null;
+          try {
+            old.close();
+          } catch (_ignore) {
+            /* Closing an already-closed socket is harmless. */
+          }
+        }
+        el.btnConnect.disabled = false;
+        el.btnDisconnect.disabled = true;
+      }
+
+      function emitLoopbackFrame() {
+        var binCount = parseInt(el.loopbackBins.value, 10) || 512;
+        var raw = generateLoopbackSpw1Frame(state.loopbackSeq, binCount);
+        state.loopbackSeq = (state.loopbackSeq + 1) >>> 0;
+        if (el.loopbackWire.value === 'json') {
+          handleIncomingPayload(JSON.stringify(raw));
+        } else {
+          var wireBuf = encodeSpw1Binary(raw);
+          handleIncomingPayload(wireBuf);
+        }
+      }
+
+      function startLoopback() {
+        disconnectSocket();
+        stopLoopback();
+        if (state.reducedMotion) {
+          emitLoopbackFrame();
+          setConnectionBadge('Loopback (step)', 'info');
+          showCallout(
+            'Reduced motion active',
+            'Continuous waterfall scrolling is disabled while prefers-reduced-motion is enabled. Use Step frame to advance individual SPW1 frames.',
+            'warn'
+          );
+          return;
+        }
+        hideCallout();
+        setConnectionBadge('Loopback active', 'ok');
+        el.btnLoopback.textContent = 'Stop loopback';
+        emitLoopbackFrame();
+        state.loopbackTimer = setInterval(function () {
+          if (!state.paused) {
+            emitLoopbackFrame();
+          }
+        }, 120);
+      }
+
+      function connectSocket() {
+        var url = el.wsUrl.value.trim();
+        if (!url) {
+          showCallout('Invalid endpoint', 'Enter a WebSocket URL starting with ws:// or wss://.', 'danger');
+          return;
+        }
+        stopLoopback();
+        disconnectSocket();
+        hideCallout();
+        setConnectionBadge('Connecting', 'warn');
+
+        try {
+          var ws = new WebSocket(url);
+          ws.binaryType = 'arraybuffer';
+          state.ws = ws;
+          el.btnConnect.disabled = true;
+          el.btnDisconnect.disabled = false;
+
+          ws.onopen = function () {
+            setConnectionBadge('Connected', 'ok');
+            hideCallout();
+          };
+          ws.onmessage = function (evt) {
+            if (evt.data instanceof ArrayBuffer || typeof evt.data === 'string') {
+              handleIncomingPayload(evt.data);
+            } else if (typeof Blob !== 'undefined' && evt.data instanceof Blob) {
+              evt.data.arrayBuffer().then(handleIncomingPayload);
+            }
+          };
+          ws.onerror = function () {
+            setConnectionBadge('Socket error', 'danger');
+            showCallout('Connection error', 'WebSocket transport reported an error for ' + url + '.', 'danger');
+          };
+          ws.onclose = function (evt) {
+            if (state.ws === ws) {
+              state.ws = null;
+              el.btnConnect.disabled = false;
+              el.btnDisconnect.disabled = true;
+              setConnectionBadge('Disconnected', 'warn');
+              showCallout('Connection closed', 'WebSocket closed with code ' + evt.code + '.', 'warn');
+            }
+          };
+        } catch (err) {
+          el.btnConnect.disabled = false;
+          el.btnDisconnect.disabled = true;
+          setConnectionBadge('Connection failed', 'danger');
+          showCallout('Connection failed', err instanceof Error ? err.message : String(err), 'danger');
+        }
+      }
+
+      /* ====================================================================
+       * 7. Event listeners and initialisation
+       * ==================================================================== */
+
+      el.btnConnect.addEventListener('click', connectSocket);
+      el.btnDisconnect.addEventListener('click', function () {
+        disconnectSocket();
+        setConnectionBadge('Disconnected', 'info');
+      });
+
+      el.btnLoopback.addEventListener('click', function () {
+        if (state.loopbackTimer !== null) {
+          stopLoopback();
+          setConnectionBadge('Loopback stopped', 'info');
+        } else {
+          startLoopback();
+        }
+      });
+
+      el.btnStep.addEventListener('click', function () {
+        hideCallout();
+        var wasPaused = state.paused;
+        state.paused = false;
+        emitLoopbackFrame();
+        state.paused = wasPaused;
+        if (!state.ws && state.loopbackTimer === null) {
+          setConnectionBadge('Loopback (step)', 'info');
+        }
+      });
+
+      el.btnPause.addEventListener('click', function () {
+        state.paused = !state.paused;
+        el.btnPause.textContent = state.paused ? 'Resume' : 'Pause';
+        el.btnPause.setAttribute('aria-pressed', String(state.paused));
+      });
+
+      el.btnClearPeak.addEventListener('click', function () {
+        state.peakHoldBins = state.latestFrame ? new Int16Array(state.latestFrame.bins_dbfs_x10) : null;
+        renderSpectrum();
+      });
+
+      el.themeSelect.addEventListener('change', function () {
+        var val = el.themeSelect.value;
+        if (val === 'light' || val === 'dark') {
+          document.documentElement.setAttribute('data-theme', val);
+        } else {
+          document.documentElement.removeAttribute('data-theme');
+        }
+        refreshThemeAndRedraw();
+      });
+
+      el.densityToggle.addEventListener('change', function () {
+        if (el.densityToggle.checked) {
+          document.documentElement.setAttribute('data-density', 'compact');
+        } else {
+          document.documentElement.removeAttribute('data-density');
+        }
+        refreshThemeAndRedraw();
+      });
+
+      el.colourScale.addEventListener('change', function () {
+        state.colourScale = el.colourScale.value;
+        refreshThemeAndRedraw();
+      });
+
+      function updateDbBounds() {
+        var floorVal = parseInt(el.floorDb.value, 10);
+        var ceilVal = parseInt(el.ceilDb.value, 10);
+        if (!Number.isFinite(floorVal) || !Number.isFinite(ceilVal)) {
+          return;
+        }
+        if (ceilVal <= floorVal + 5) {
+          ceilVal = floorVal + 10;
+          el.ceilDb.value = String(ceilVal);
+        }
+        state.floorDb = floorVal;
+        state.ceilDb = ceilVal;
+        renderLegend();
+        renderSpectrum();
+        renderWaterfall();
+      }
+
+      el.floorDb.addEventListener('change', updateDbBounds);
+      el.ceilDb.addEventListener('change', updateDbBounds);
+
+      el.togglePeakHold.addEventListener('change', function () {
+        state.showPeakHold = el.togglePeakHold.checked;
+        renderSpectrum();
+      });
+
+      el.toggleNoiseLine.addEventListener('change', function () {
+        state.showNoiseLine = el.toggleNoiseLine.checked;
+        renderSpectrum();
+      });
+
+      el.btnDecodeHex.addEventListener('click', function () {
+        hideCallout();
+        try {
+          var rawBytes = hexToBytes(el.hexFrameInput.value);
+          var decoded = decodeSpw1Binary(rawBytes);
+          applyDecodedFrame(decoded);
+          setConnectionBadge('Hex decoded', 'ok');
+          showCallout(
+            'SPW1 frame verified',
+            'Decoded ' + decoded.bin_count + ' bins at ' + formatMHz(decoded.centre_freq_hz) + ' MHz with valid IEEE CRC-32.',
+            'ok'
+          );
+        } catch (err) {
+          state.rejectedFrames += 1;
+          var total = state.validFrames + state.rejectedFrames;
+          var integrity = total > 0 ? (state.validFrames / total) * 100 : 100;
+          el.statCrc.innerHTML = integrity.toFixed(1) + '<small>%</small>';
+          el.statCounts.innerHTML =
+            '<span>Valid ' + state.validFrames + '</span>' +
+            '<span>Rejected ' + state.rejectedFrames + '</span>';
+          showCallout('Hex decode failed', err instanceof Error ? err.message : String(err), 'danger');
+        }
+      });
+
+      el.btnCopyHeader.addEventListener('click', function () {
+        var text = el.inspectorPre.textContent || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () {
+            el.btnCopyHeader.textContent = 'Copied';
+            setTimeout(function () {
+              el.btnCopyHeader.textContent = 'Copy';
+            }, 1200);
+          });
+        }
+      });
+
+      function updateCursorFromPointer(evt, canvas) {
+        var frame = state.latestFrame;
+        if (!frame) return;
+        var rect = canvas.getBoundingClientRect();
+        var padL = 56;
+        var padR = 16;
+        var plotW = Math.max(40, rect.width - padL - padR);
+        var relX = evt.clientX - rect.left - padL;
+        var norm = Math.max(0, Math.min(1, relX / plotW));
+        state.cursorBin = Math.min(frame.bin_count - 1, Math.round(norm * (frame.bin_count - 1)));
+        updateCursorReadout();
+        renderSpectrum();
+      }
+
+      el.spectrumCanvas.addEventListener('pointermove', function (evt) {
+        updateCursorFromPointer(evt, el.spectrumCanvas);
+      });
+      el.waterfallCanvas.addEventListener('pointermove', function (evt) {
+        updateCursorFromPointer(evt, el.waterfallCanvas);
+      });
+
+      el.spectrumCanvas.addEventListener('keydown', function (evt) {
+        var frame = state.latestFrame;
+        if (!frame) return;
+        var step = evt.shiftKey ? 16 : 1;
+        if (evt.key === 'ArrowLeft') {
+          evt.preventDefault();
+          state.cursorBin = Math.max(0, (state.cursorBin || 0) - step);
+          updateCursorReadout();
+          renderSpectrum();
+        } else if (evt.key === 'ArrowRight') {
+          evt.preventDefault();
+          state.cursorBin = Math.min(frame.bin_count - 1, (state.cursorBin || 0) + step);
+          updateCursorReadout();
+          renderSpectrum();
+        }
+      });
+
+      if (typeof darkSchemeQuery.addEventListener === 'function') {
+        darkSchemeQuery.addEventListener('change', refreshThemeAndRedraw);
+      }
+      if (typeof reducedMotionQuery.addEventListener === 'function') {
+        reducedMotionQuery.addEventListener('change', function (evt) {
+          state.reducedMotion = evt.matches;
+          if (state.reducedMotion && state.loopbackTimer !== null) {
+            stopLoopback();
+            setConnectionBadge('Loopback (step)', 'info');
+            showCallout(
+              'Reduced motion active',
+              'Continuous loopback paused because prefers-reduced-motion was enabled.',
+              'warn'
+            );
+          }
+        });
+      }
+
+      if (typeof MutationObserver !== 'undefined') {
+        var themeObserver = new MutationObserver(refreshThemeAndRedraw);
+        themeObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-theme', 'data-brand', 'data-contrast', 'data-density']
+        });
+      }
+
+      window.addEventListener('resize', function () {
+        renderSpectrum();
+        renderWaterfall();
+      });
+
+      /* Initial paint: load one deterministic SPW1 binary frame through the real decoder. */
+      refreshThemeAndRedraw();
+      emitLoopbackFrame();
+      setConnectionBadge('Loopback ready', 'info');
+    })();
+  </script>
+</body>
+</html>

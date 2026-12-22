@@ -21,6 +21,7 @@ pub mod capture;
 pub mod classifier;
 pub mod ctdo;
 pub mod dsp;
+pub mod estimator;
 pub mod lo;
 pub mod lte_scan;
 pub mod lte_tables;
@@ -28,6 +29,8 @@ pub mod probe;
 pub mod protocol;
 pub mod regs;
 pub mod runtime;
+pub mod spectrum;
+pub mod stream;
 pub mod tx_lab;
 
 /// Errors returned by `openmac-sdr` operations.

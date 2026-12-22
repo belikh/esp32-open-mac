@@ -214,6 +214,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "openmac-audio"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-ble"
 version = "0.1.0"
 dependencies = [
@@ -227,6 +231,10 @@ version = "0.1.0"
 dependencies = [
  "openmac-idf-sys",
 ]
+
+[[package]]
+name = "openmac-counting"
+version = "0.1.0"
 
 [[package]]
 name = "openmac-crypto"
@@ -245,8 +253,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "openmac-cw"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-dect"
 version = "0.1.0"
+
+[[package]]
+name = "openmac-droneid"
+version = "0.1.0"
+dependencies = [
+ "openmac-crypto",
+]
 
 [[package]]
 name = "openmac-dvbt"
@@ -327,6 +346,10 @@ dependencies = [
  "openmac-idf-sys",
  "openmac-phy",
 ]
+
+[[package]]
+name = "openmac-sensing"
+version = "0.1.0"
 
 [[package]]
 name = "openmac-wifi"

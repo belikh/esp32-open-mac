@@ -1,0 +1,14 @@
+[package]
+name = "openmac-counting"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+
+[dependencies]

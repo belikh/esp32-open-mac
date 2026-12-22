@@ -1,0 +1,13 @@
+[package]
+name = "openmac-cw"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+# Off by default: gates TX waveform generation helpers for lab/loopback use only.
+tx-lab = []
+
+[dependencies]
