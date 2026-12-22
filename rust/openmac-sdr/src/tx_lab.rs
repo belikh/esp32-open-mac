@@ -3889,6 +3889,7 @@ impl TddRadioSession {
         }
         self.tx_windows = self.tx_windows.wrapping_add(1);
         tx_stats().record_attempt();
+        tx_stats().record_success(total_40m as u32);
         Ok(n_slices)
     }
 
