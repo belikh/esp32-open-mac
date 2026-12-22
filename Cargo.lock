@@ -191,10 +191,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "openmac-adsb-client"
-version = "0.1.0"
-
-[[package]]
 name = "openmac-app"
 version = "0.1.0"
 dependencies = [
@@ -218,18 +214,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openmac-aprs"
-version = "0.1.0"
-
-[[package]]
-name = "openmac-audio"
-version = "0.1.0"
-
-[[package]]
-name = "openmac-beacon"
-version = "0.1.0"
-
-[[package]]
 name = "openmac-ble"
 version = "0.1.0"
 dependencies = [
@@ -238,19 +222,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "openmac-building-rf"
-version = "0.1.0"
-
-[[package]]
 name = "openmac-coex"
 version = "0.1.0"
 dependencies = [
  "openmac-idf-sys",
 ]
-
-[[package]]
-name = "openmac-components"
-version = "0.1.0"
 
 [[package]]
 name = "openmac-counting"
@@ -273,15 +249,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "openmac-cw"
-version = "0.1.0"
-
-[[package]]
 name = "openmac-dect"
-version = "0.1.0"
-
-[[package]]
-name = "openmac-dmx"
 version = "0.1.0"
 
 [[package]]
@@ -341,41 +309,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "openmac-ir"
-version = "0.1.0"
-
-[[package]]
 name = "openmac-ism24"
 version = "0.1.0"
-
-[[package]]
-name = "openmac-loramesh"
-version = "0.1.0"
-dependencies = [
- "openmac-crypto",
-]
-
-[[package]]
-name = "openmac-lorawan"
-version = "0.1.0"
-dependencies = [
- "openmac-crypto",
-]
 
 [[package]]
 name = "openmac-lte"
 version = "0.1.0"
 
 [[package]]
-name = "openmac-metering"
-version = "0.1.0"
-
-[[package]]
 name = "openmac-ntn"
-version = "0.1.0"
-
-[[package]]
-name = "openmac-pager"
 version = "0.1.0"
 
 [[package]]
@@ -384,10 +326,6 @@ version = "0.1.0"
 dependencies = [
  "openmac-idf-sys",
 ]
-
-[[package]]
-name = "openmac-radio"
-version = "0.1.0"
 
 [[package]]
 name = "openmac-rc"
@@ -403,14 +341,6 @@ dependencies = [
 
 [[package]]
 name = "openmac-sensing"
-version = "0.1.0"
-
-[[package]]
-name = "openmac-sensors"
-version = "0.1.0"
-
-[[package]]
-name = "openmac-timesig"
 version = "0.1.0"
 
 [[package]]
