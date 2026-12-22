@@ -759,13 +759,101 @@ pub mod device {
         }
         if strcmp(argv[2], c"provision".as_ptr()) == 0 {
             if argc < 4 {
-                printf(c"usage: lte sim provision <imsi> [apn] (secrets read un-echoed in M3)\n".as_ptr());
+                printf(c"usage: lte sim provision <imsi> [apn]\n".as_ptr());
                 return;
             }
-            printf(
-                c"lte sim provision: interactive un-echoed secret entry hook ready; pending M3 TddUeFrameDriver wiring (avoid passing K/OPc in argv)\n"
-                    .as_ptr(),
-            );
+            let imsi_len = strlen(argv[3]);
+            let imsi = slice::from_raw_parts(argv[3] as *const u8, imsi_len);
+            if imsi_len < 6 || imsi_len > 15 || !imsi.iter().all(|b| b.is_ascii_digit()) {
+                printf(c"lte sim provision err: imsi must be 6..15 ASCII digits\n".as_ptr());
+                return;
+            }
+            let apn = if argc >= 5 {
+                let alen = strlen(argv[4]);
+                slice::from_raw_parts(argv[4] as *const u8, alen)
+            } else {
+                b"internet"
+            };
+            let mut k_hex = [0u8; 32];
+            let mut opc_hex = [0u8; 32];
+            let mut read_hex32 = |out: &mut [u8; 32]| -> bool {
+                let mut n = 0usize;
+                loop {
+                    let ch = crate::getchar();
+                    if ch < 0 {
+                        bindings::vTaskDelay(1);
+                        continue;
+                    }
+                    let b = ch as u8;
+                    if b == b'\r' || b == b'\n' {
+                        if n == 0 {
+                            continue;
+                        }
+                        break;
+                    }
+                    if n < out.len() && b.is_ascii_hexdigit() {
+                        out[n] = b;
+                        n += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                n == 32
+            };
+            printf(c"lte sim provision: enter K (32 hex, un-echoed):\n".as_ptr());
+            if !read_hex32(&mut k_hex) {
+                openmac_lte::sim::crypto::zeroize(&mut k_hex);
+                printf(c"lte sim provision err: bad K hex (aborted)\n".as_ptr());
+                return;
+            }
+            printf(c"lte sim provision: enter OPc (32 hex, un-echoed):\n".as_ptr());
+            if !read_hex32(&mut opc_hex) {
+                openmac_lte::sim::crypto::zeroize(&mut k_hex);
+                openmac_lte::sim::crypto::zeroize(&mut opc_hex);
+                printf(c"lte sim provision err: bad OPc hex (aborted)\n".as_ptr());
+                return;
+            }
+            // Format KV strictly inside a transient stack buffer, then zeroise immediately.
+            let mut kv = [0u8; 192];
+            let mut pos = 0usize;
+            let mut push_bytes = |src: &[u8], pos: &mut usize| -> bool {
+                if *pos + src.len() > kv.len() {
+                    return false;
+                }
+                kv[*pos..*pos + src.len()].copy_from_slice(src);
+                *pos += src.len();
+                true
+            };
+            let ok = push_bytes(b"imsi=", &mut pos)
+                && push_bytes(imsi, &mut pos)
+                && push_bytes(b"\nplmn=001-01\nk=", &mut pos)
+                && push_bytes(&k_hex, &mut pos)
+                && push_bytes(b"\nopc=", &mut pos)
+                && push_bytes(&opc_hex, &mut pos)
+                && push_bytes(b"\napn=", &mut pos)
+                && push_bytes(apn, &mut pos)
+                && push_bytes(b"\n", &mut pos);
+            openmac_lte::sim::crypto::zeroize(&mut k_hex);
+            openmac_lte::sim::crypto::zeroize(&mut opc_hex);
+            if !ok {
+                openmac_lte::sim::crypto::zeroize(&mut kv);
+                printf(c"lte sim provision err: profile text too long\n".as_ptr());
+                return;
+            }
+            let parsed = core::str::from_utf8(&kv[..pos])
+                .map_err(|_| LteError::ParseError)
+                .and_then(SimProfile::parse_kv);
+            openmac_lte::sim::crypto::zeroize(&mut kv);
+            match parsed {
+                Ok(prof) => {
+                    *S_SIM_PROFILE.get() = Some(prof);
+                    printf(c"lte sim provision: stored in RAM (K/OPc not shown)\n".as_ptr());
+                    print_sim_status();
+                }
+                Err(e) => {
+                    printf(c"lte sim provision err: %s\n".as_ptr(), lte_err_name(e));
+                }
+            }
             return;
         }
         if strcmp(argv[2], c"clear".as_ptr()) == 0 {
@@ -4139,15 +4227,85 @@ pub mod device {
                 printf(c"usage: lte ping <dst_ip> [count]\n".as_ptr());
                 return;
             }
+            if !crate::lte_netif::device::lte_netif_has_bearer() {
+                printf(c"lte ping err: lte0 bearer is down (attach first)\n".as_ptr());
+                return;
+            }
             printf(
-                c"lte ping: not wired in M2 (pending M3 TddRadioSession + TddUeFrameDriver merge)\n"
+                c"lte ping: lte0 bearer UP; RF-attached ICMP TX awaits M3 TddRadioSession + TddUeFrameDriver merge\n"
                     .as_ptr(),
             );
+        } else if strcmp(argv[1], c"bench".as_ptr()) == 0 {
+            if argc < 3 {
+                printf(c"usage: lte bench capture16m <mhz> [count] | rx-hops [windows]\n".as_ptr());
+                return;
+            }
+            if strcmp(argv[2], c"capture16m".as_ptr()) == 0 {
+                if argc < 4 {
+                    printf(c"usage: lte bench capture16m <mhz> [count]\n".as_ptr());
+                    return;
+                }
+                use openmac_sdr::runtime::{openmac_sdr_capture_and_report, openmac_sdr_set_freq};
+                let mhz = parse_u32_arg(argv[3]).unwrap_or(2350);
+                let count = if argc >= 5 {
+                    parse_u32_arg(argv[4]).unwrap_or(1024) as usize
+                } else {
+                    1024
+                };
+                if openmac_sdr_set_freq(mhz) != 0 {
+                    printf(c"lte bench capture16m err: set_freq %lu failed\n".as_ptr(), mhz as c_ulong);
+                    return;
+                }
+                let rc = openmac_sdr_capture_and_report(count, 6, true);
+                printf(
+                    c"lte bench capture16m: mhz=%lu rate=16M count=%lu rc=%d\n".as_ptr(),
+                    mhz as c_ulong,
+                    count as c_ulong,
+                    rc as c_int,
+                );
+            } else if strcmp(argv[2], c"rx-hops".as_ptr()) == 0 {
+                use openmac_sdr::runtime::openmac_sdr_pingpong_capture_1p92m;
+                let windows = if argc >= 4 {
+                    parse_u32_arg(argv[3]).unwrap_or(1000).clamp(1, 5000)
+                } else {
+                    1000
+                };
+                let max_samples = 3_840usize; // 2 ms @ 1.92 MS/s
+                let raw_ptr = alloc_psram_only(max_samples * core::mem::size_of::<[i16; 2]>())
+                    as *mut [i16; 2];
+                if raw_ptr.is_null() {
+                    printf(c"lte bench rx-hops err: PSRAM alloc failed\n".as_ptr());
+                    return;
+                }
+                let mut ok = 0u32;
+                let mut err = 0u32;
+                let mut total_overruns = 0u32;
+                for _ in 0..windows {
+                    let mut ov = 0u32;
+                    let rc = openmac_sdr_pingpong_capture_1p92m(raw_ptr, max_samples, 2, &mut ov);
+                    if rc >= 0 {
+                        ok += 1;
+                    } else {
+                        err += 1;
+                    }
+                    total_overruns = total_overruns.saturating_add(ov);
+                }
+                free_heap_buf(raw_ptr as *mut c_void);
+                printf(
+                    c"lte bench rx-hops: windows=%lu ok=%lu err=%lu overruns=%lu\n".as_ptr(),
+                    windows as c_ulong,
+                    ok as c_ulong,
+                    err as c_ulong,
+                    total_overruns as c_ulong,
+                );
+            } else {
+                printf(c"usage: lte bench capture16m <mhz> [count] | rx-hops [windows]\n".as_ptr());
+            }
         } else if strcmp(argv[1], c"loopback".as_ptr()) == 0 {
             cli_handle_lte_loopback(argc, argv);
         } else {
             printf(
-                c"usage: lte scan [band|all] | mib <mhz> [ms] | sib <mhz> [ms] | attach <mhz|loopback> [apn] | detach | ping <dst_ip> [count] | loopback [netif] | status | bands | netif status|init | sim status|save|load [kv]|provision <imsi> [apn]|clear\n"
+                c"usage: lte scan [band|all] | mib <mhz> [ms] | sib <mhz> [ms] | attach <mhz|loopback> [apn] | detach | ping <dst_ip> [count] | bench capture16m|rx-hops | loopback [netif] | status | bands | netif status|init | sim status|save|load [kv]|provision <imsi> [apn]|clear\n"
                     .as_ptr(),
             );
         }
