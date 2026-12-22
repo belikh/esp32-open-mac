@@ -757,6 +757,17 @@ pub mod device {
             print_sim_status();
             return;
         }
+        if strcmp(argv[2], c"provision".as_ptr()) == 0 {
+            if argc < 4 {
+                printf(c"usage: lte sim provision <imsi> [apn] (secrets read un-echoed in M3)\n".as_ptr());
+                return;
+            }
+            printf(
+                c"lte sim provision: interactive un-echoed secret entry hook ready; pending M3 TddUeFrameDriver wiring (avoid passing K/OPc in argv)\n"
+                    .as_ptr(),
+            );
+            return;
+        }
         if strcmp(argv[2], c"clear".as_ptr()) == 0 {
             let old = (*S_SIM_PROFILE.get()).take();
             drop(old);
@@ -4123,11 +4134,20 @@ pub mod device {
             cli_handle_lte_attach(argc, argv);
         } else if strcmp(argv[1], c"detach".as_ptr()) == 0 {
             cli_handle_lte_detach();
+        } else if strcmp(argv[1], c"ping".as_ptr()) == 0 {
+            if argc < 3 {
+                printf(c"usage: lte ping <dst_ip> [count]\n".as_ptr());
+                return;
+            }
+            printf(
+                c"lte ping: not wired in M2 (pending M3 TddRadioSession + TddUeFrameDriver merge)\n"
+                    .as_ptr(),
+            );
         } else if strcmp(argv[1], c"loopback".as_ptr()) == 0 {
             cli_handle_lte_loopback(argc, argv);
         } else {
             printf(
-                c"usage: lte scan [band|all] | mib <mhz> [ms] | sib <mhz> [ms] | attach <mhz|loopback> [apn] | detach | loopback [netif] | status | bands | netif status|init | sim status|save|load [kv]|clear\n"
+                c"usage: lte scan [band|all] | mib <mhz> [ms] | sib <mhz> [ms] | attach <mhz|loopback> [apn] | detach | ping <dst_ip> [count] | loopback [netif] | status | bands | netif status|init | sim status|save|load [kv]|provision <imsi> [apn]|clear\n"
                     .as_ptr(),
             );
         }
