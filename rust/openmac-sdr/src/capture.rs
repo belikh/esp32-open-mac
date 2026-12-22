@@ -996,6 +996,269 @@ impl PingPongChunkConfig {
     pub fn total_words(&self) -> usize {
         self.chunks[..self.count].iter().sum()
     }
+
+    /// Returns the chunk threshold for sequential visit `seq`.
+    #[inline]
+    pub const fn threshold_for_seq(&self, seq: usize) -> usize {
+        self.chunks[seq % self.count]
+    }
+}
+
+/// Continuity and fault telemetry accumulated across a 4-chunk TDD RX window (`A1` / `R8`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PingPongChunkStats {
+    pub chunks_completed: u32,
+    pub total_words: u64,
+    pub max_late_words: u32,
+    pub start_mismatches: u32,
+    pub end_not_found: u32,
+    pub late_switches: u32,
+    pub length_invalid: u32,
+    pub age_exceeded: u32,
+}
+
+impl PingPongChunkStats {
+    #[inline]
+    pub const fn total_overruns(&self) -> u32 {
+        self.start_mismatches
+            .saturating_add(self.end_not_found)
+            .saturating_add(self.late_switches)
+            .saturating_add(self.length_invalid)
+            .saturating_add(self.age_exceeded)
+    }
+
+    #[inline]
+    pub fn record_status(&mut self, status: PingPongStatus) {
+        match status {
+            PingPongStatus::Ok => {}
+            PingPongStatus::StartMismatch => {
+                self.start_mismatches = self.start_mismatches.saturating_add(1);
+            }
+            PingPongStatus::EndNotFound => {
+                self.end_not_found = self.end_not_found.saturating_add(1);
+            }
+            PingPongStatus::Late => {
+                self.late_switches = self.late_switches.saturating_add(1);
+            }
+            PingPongStatus::LengthInvalid => {
+                self.length_invalid = self.length_invalid.saturating_add(1);
+            }
+            PingPongStatus::AgeExceeded => {
+                self.age_exceeded = self.age_exceeded.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Variable-chunk 2-bank ping-pong continuity tracker (`Bank 2` <-> `Bank 1`) supporting the
+/// TDD 4-chunk RX window `[9_600, 9_600, 8_000, 4_400] = 31_600` words (`A1`).
+///
+/// Every chunk satisfies `threshold > PINGPONG_START_GUARD + PINGPONG_END_GUARD`, so start and
+/// end sentinel windows remain strictly disjoint on every hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingPongChunkTracker {
+    cfg: PingPongChunkConfig,
+    banks: [usize; 2],
+    active_slot: usize,
+    unit_seq: usize,
+    prev_end: Option<u32>,
+    pending_sentinels: [Option<PingPongSentinelPlan>; 2],
+    stats: PingPongChunkStats,
+    last_status: PingPongStatus,
+}
+
+impl PingPongChunkTracker {
+    /// Creates a new tracker from a validated [`PingPongChunkConfig`] on `PINGPONG_BANKS` (`[2, 1]`).
+    pub fn new(cfg: PingPongChunkConfig) -> Result<Self, SdrError> {
+        cfg.validate()?;
+        Ok(Self {
+            cfg,
+            banks: PINGPONG_BANKS,
+            active_slot: 0,
+            unit_seq: 0,
+            prev_end: None,
+            pending_sentinels: [None, None],
+            stats: PingPongChunkStats::default(),
+            last_status: PingPongStatus::Ok,
+        })
+    }
+
+    #[inline]
+    pub const fn active_bank(&self) -> usize {
+        self.banks[self.active_slot]
+    }
+
+    #[inline]
+    pub const fn next_bank(&self) -> usize {
+        self.banks[self.active_slot ^ 1]
+    }
+
+    #[inline]
+    pub const fn current_threshold(&self) -> usize {
+        self.cfg.threshold_for_seq(self.unit_seq)
+    }
+
+    #[inline]
+    pub const fn stats(&self) -> PingPongChunkStats {
+        self.stats
+    }
+
+    #[inline]
+    pub const fn last_status(&self) -> PingPongStatus {
+        self.last_status
+    }
+
+    /// Returns `Some(written)` once the active bank reaches `threshold - PINGPONG_LEAD`.
+    #[inline]
+    pub fn should_switch(origin: u32, write_index: u32, threshold: usize) -> Option<u32> {
+        let written = (write_index & DUMP_RING_MASK).wrapping_sub(origin & DUMP_RING_MASK)
+            & DUMP_RING_MASK;
+        let trigger = threshold.saturating_sub(PINGPONG_LEAD) as u32;
+        if written >= trigger {
+            Some(written)
+        } else {
+            None
+        }
+    }
+
+    /// Sentinel plan for a future chunk starting at `start_pos` with `threshold`.
+    #[inline]
+    pub const fn sentinel_plan(start_pos: u32, threshold: usize) -> PingPongSentinelPlan {
+        let mask = DUMP_RING_MASK;
+        PingPongSentinelPlan {
+            start_origin: start_pos.wrapping_sub(PINGPONG_LEAD as u32) & mask,
+            start_len: PINGPONG_START_GUARD,
+            end_origin: start_pos
+                .wrapping_add(threshold as u32)
+                .wrapping_sub(PINGPONG_LEAD as u32)
+                & mask,
+            end_len: PINGPONG_END_GUARD,
+        }
+    }
+
+    /// Records an external overrun (e.g. poll-loop timeout).
+    #[inline]
+    pub fn record_overrun(&mut self, status: PingPongStatus) {
+        self.stats.record_status(status);
+        self.last_status = status;
+    }
+
+    /// Verifies one variable-threshold chunk visit and advances to the alternate bank.
+    pub fn record_switch(
+        &mut self,
+        finished_bank: &[u32; DUMP_BANK_WORDS],
+        origin_hint: u32,
+        write_index: u32,
+        elapsed_cycles: Option<u32>,
+        max_cycles: Option<u32>,
+    ) -> Result<PingPongUnit, PingPongStatus> {
+        if let (Some(elapsed), Some(limit)) = (elapsed_cycles, max_cycles) {
+            if elapsed > limit {
+                self.record_overrun(PingPongStatus::AgeExceeded);
+                return Err(PingPongStatus::AgeExceeded);
+            }
+        }
+        let mask = DUMP_RING_MASK;
+        let origin_m = origin_hint & mask;
+        let wi_m = write_index & mask;
+        let threshold = self.current_threshold();
+        let written = wi_m.wrapping_sub(origin_m) & mask;
+        let late_words = written.saturating_sub(threshold as u32);
+        if late_words > self.cfg.late_limit as u32 {
+            self.record_overrun(PingPongStatus::Late);
+            return Err(PingPongStatus::Late);
+        }
+
+        let slot = self.active_slot;
+        let is_unit0 = self.prev_end.is_none();
+
+        let (first, end_origin) = if is_unit0 {
+            let mut back = 0usize;
+            while back < PINGPONG_START_BACKSCAN
+                && finished_bank[(origin_m.wrapping_sub(back as u32 + 1) & mask) as usize]
+                    != RING_SENTINEL
+            {
+                back += 1;
+            }
+            if back == PINGPONG_START_BACKSCAN {
+                self.record_overrun(PingPongStatus::StartMismatch);
+                return Err(PingPongStatus::StartMismatch);
+            }
+            let first0 = origin_m.wrapping_sub(back as u32) & mask;
+            let end_org0 = origin_m
+                .wrapping_add(threshold as u32)
+                .wrapping_sub(PINGPONG_LEAD as u32)
+                & mask;
+            (first0, end_org0)
+        } else {
+            let Some(plan) = self.pending_sentinels[slot] else {
+                self.record_overrun(PingPongStatus::StartMismatch);
+                return Err(PingPongStatus::StartMismatch);
+            };
+            let Some(found) = ring_find_first(finished_bank, plan.start_origin, plan.start_len)
+            else {
+                self.record_overrun(PingPongStatus::StartMismatch);
+                return Err(PingPongStatus::StartMismatch);
+            };
+            if Some(found) != self.prev_end {
+                self.record_overrun(PingPongStatus::StartMismatch);
+                return Err(PingPongStatus::StartMismatch);
+            }
+            (found, plan.end_origin)
+        };
+
+        let Some(end) = ring_find_end(finished_bank, end_origin, wi_m, PINGPONG_END_GUARD) else {
+            self.record_overrun(PingPongStatus::EndNotFound);
+            return Err(PingPongStatus::EndNotFound);
+        };
+        if finished_bank[(end.wrapping_sub(1) & mask) as usize] == RING_SENTINEL {
+            self.record_overrun(PingPongStatus::LengthInvalid);
+            return Err(PingPongStatus::LengthInvalid);
+        }
+
+        let count = (end.wrapping_sub(first) & mask) as usize;
+        let min_count = threshold.saturating_sub(PINGPONG_LEAD);
+        let max_count = threshold + self.cfg.late_limit + 64
+            + if is_unit0 {
+                PINGPONG_START_BACKSCAN
+            } else {
+                0
+            };
+        if !(min_count..=max_count).contains(&count) {
+            self.record_overrun(PingPongStatus::LengthInvalid);
+            return Err(PingPongStatus::LengthInvalid);
+        }
+
+        let next_threshold_other = self.cfg.threshold_for_seq(self.unit_seq + 1);
+        let next_threshold_same = self.cfg.threshold_for_seq(self.unit_seq + 2);
+        let other_plan = Self::sentinel_plan(end, next_threshold_other);
+        let next_start_same = end.wrapping_add(next_threshold_other as u32) & mask;
+        let next_sentinels = Self::sentinel_plan(next_start_same, next_threshold_same);
+        self.pending_sentinels[slot ^ 1] = Some(other_plan);
+        self.pending_sentinels[slot] = Some(next_sentinels);
+
+        let bank = self.banks[slot];
+        let seq = self.unit_seq as u64;
+        self.active_slot = slot ^ 1;
+        self.unit_seq += 1;
+        self.prev_end = Some(end);
+        self.stats.chunks_completed = self.stats.chunks_completed.saturating_add(1);
+        self.stats.total_words += count as u64;
+        if late_words > self.stats.max_late_words {
+            self.stats.max_late_words = late_words;
+        }
+        self.last_status = PingPongStatus::Ok;
+
+        Ok(PingPongUnit {
+            seq,
+            bank,
+            first,
+            end,
+            count,
+            late_words,
+            next_sentinels,
+        })
+    }
 }
 
 /// Sentinel guard windows to paint onto the just-drained bank prior to its next visit.

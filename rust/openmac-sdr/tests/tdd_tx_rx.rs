@@ -4,14 +4,17 @@
 use core::f64::consts::PI;
 
 use openmac_sdr::capture::{
-    PingPongChunkConfig, PINGPONG_END_GUARD, PINGPONG_START_GUARD, TDD_RX_PINGPONG_CHUNKS,
+    PingPongChunkConfig, PingPongChunkTracker, PingPongStatus, PINGPONG_END_GUARD,
+    PINGPONG_START_GUARD, TDD_RX_PINGPONG_CHUNKS,
 };
+use openmac_sdr::regs::{DUMP_BANK_WORDS, RING_SENTINEL};
 use openmac_sdr::lte_scan::{
     find_pss_candidates_13bin, PssCandidate, COARSE_CFO_BINS_13_HZ,
 };
 use openmac_sdr::tx_lab::{
-    expand_5m_to_40m_bank_zoh8, plan_tdd_cp_aligned_slices, resample_1p92m_to_5m_packed,
-    BankSelect, TddRadioSession, TxPermit, TX_BENCH_MAX_POWER_STEP, TX_SAMPLES_MAX,
+    benchmark_tdd_dsp_stages, expand_5m_to_40m_bank_zoh8, plan_tdd_cp_aligned_slices,
+    resample_1p92m_to_5m_packed, BankSelect, TddRadioSession, TxPermit, TX_BENCH_MAX_POWER_STEP,
+    TX_SAMPLES_MAX,
 };
 use openmac_sdr::{IqSample, SdrError};
 
@@ -144,6 +147,100 @@ fn pingpong_chunk_config_default_and_guards() {
 }
 
 #[test]
+fn pingpong_4chunk_tracker_continuity_and_fault_injection() {
+    let cfg = PingPongChunkConfig::tdd_default();
+    let mut tracker = PingPongChunkTracker::new(cfg).unwrap();
+    let mask = DUMP_BANK_WORDS - 1;
+    let mut banks = [vec![RING_SENTINEL; DUMP_BANK_WORDS], vec![RING_SENTINEL; DUMP_BANK_WORDS]];
+    let mut cursor = 100u32;
+    let mut val = 1u32;
+
+    for seq in 0..4usize {
+        let slot = if tracker.active_bank() == 2 { 0 } else { 1 };
+        let origin = cursor;
+        let count = cfg.chunks[seq];
+        for i in 0..count {
+            let idx = (origin as usize + i) & mask;
+            banks[slot][idx] = val;
+            val = val.wrapping_add(1).max(1);
+            if val == RING_SENTINEL {
+                val = 1;
+            }
+        }
+        let wi = origin.wrapping_add(count as u32) & (mask as u32);
+        let bank_arr: &[u32; DUMP_BANK_WORDS] = banks[slot].as_slice().try_into().unwrap();
+        let unit = tracker.record_switch(bank_arr, origin, wi, None, None).unwrap();
+        assert_eq!(unit.seq, seq as u64);
+        assert_eq!(unit.count, count);
+        // Repaint disjoint sentinel windows for next visit.
+        for off in 0..unit.next_sentinels.start_len {
+            banks[slot][(unit.next_sentinels.start_origin as usize + off) & mask] = RING_SENTINEL;
+        }
+        for off in 0..unit.next_sentinels.end_len {
+            banks[slot][(unit.next_sentinels.end_origin as usize + off) & mask] = RING_SENTINEL;
+        }
+        cursor = wi;
+    }
+    assert_eq!(tracker.stats().chunks_completed, 4);
+    assert_eq!(tracker.stats().total_words, 31_600);
+    assert_eq!(tracker.stats().total_overruns(), 0);
+
+    // Fault injection: late switch (> late_limit).
+    let slot = if tracker.active_bank() == 2 { 0 } else { 1 };
+    let bank_arr: &[u32; DUMP_BANK_WORDS] = banks[slot].as_slice().try_into().unwrap();
+    let wi_late = cursor.wrapping_add((cfg.chunks[0] + cfg.late_limit + 50) as u32) & (mask as u32);
+    assert_eq!(
+        tracker.record_switch(bank_arr, cursor, wi_late, None, None),
+        Err(PingPongStatus::Late)
+    );
+    assert_eq!(tracker.stats().late_switches, 1);
+
+    // Fault injection: LengthInvalid on all-sentinel unit 0 bank (end-1 is RING_SENTINEL).
+    let mut t2 = PingPongChunkTracker::new(cfg).unwrap();
+    let clean = vec![RING_SENTINEL; DUMP_BANK_WORDS];
+    let clean_arr: &[u32; DUMP_BANK_WORDS] = clean.as_slice().try_into().unwrap();
+    assert_eq!(
+        t2.record_switch(clean_arr, 0, cfg.chunks[0] as u32, None, None),
+        Err(PingPongStatus::LengthInvalid)
+    );
+    assert_eq!(t2.stats().length_invalid, 1);
+
+    // Fault injection: StartMismatch when unit 1 has no leading sentinel before `prev_end`.
+    let mut t3 = PingPongChunkTracker::new(cfg).unwrap();
+    let mut bank0 = vec![RING_SENTINEL; DUMP_BANK_WORDS];
+    for w in &mut bank0[..cfg.chunks[0]] {
+        *w = 0x1234_5678;
+    }
+    let b0_arr: &[u32; DUMP_BANK_WORDS] = bank0.as_slice().try_into().unwrap();
+    assert!(t3.record_switch(b0_arr, 0, cfg.chunks[0] as u32, None, None).is_ok());
+    let bank1_no_sentinel = vec![0x1234_5678u32; DUMP_BANK_WORDS];
+    let b1_arr: &[u32; DUMP_BANK_WORDS] = bank1_no_sentinel.as_slice().try_into().unwrap();
+    assert_eq!(
+        t3.record_switch(b1_arr, cfg.chunks[0] as u32, (cfg.chunks[0] + cfg.chunks[1]) as u32, None, None),
+        Err(PingPongStatus::StartMismatch)
+    );
+    assert_eq!(t3.stats().start_mismatches, 1);
+
+    // Fault injection: DSP timing benchmark helper executes cleanly on host.
+    let in_1p92m = vec![(100i16, -50i16); 4_252];
+    let mut buf_5m = vec![0u32; 11_073];
+    let mut bank_s = vec![0u32; 14_292];
+    let raw_16m = vec![IqSample { i: 50, q: -25, gain: 0 }.to_raw(); 8_000];
+    let mut buf_2m = vec![[0i16; 2]; 1_024];
+    let mut out_1p92m = vec![[0i16; 2]; 1_024];
+    let bm = benchmark_tdd_dsp_stages(
+        &in_1p92m,
+        &mut buf_5m,
+        &mut bank_s,
+        &raw_16m,
+        &mut buf_2m,
+        &mut out_1p92m,
+    )
+    .unwrap();
+    let _ = bm;
+}
+
+#[test]
 fn tdd_radio_session_permit_and_power_cap() {
     let denied = TxPermit::denied();
     assert_eq!(
@@ -178,11 +275,6 @@ fn coarse_cfo_13bin_midpoint_detection_10db_snr() {
         } else {
             -PI * u * (((n + 1) * (n + 2)) as f64) / 63.0
         };
-        let sc = (n as isize) - 31;
-        let k = if sc < 0 { 128 + sc } else { sc } as usize;
-        // Adjust DC skip: SC 0 is unused, negative SCs at -31..-1, positive at +1..+31.
-        let k = if n <= 30 { 128 - 31 + n } else { 1 + (n - 31) };
-        let _ = k;
         let bin = if n < 31 { 128 - 31 + n } else { 1 + (n - 31) };
         let (fr, fi) = (ph.cos(), ph.sin());
         for t in 0..128usize {
