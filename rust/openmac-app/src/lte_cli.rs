@@ -776,7 +776,7 @@ pub mod device {
             };
             let mut k_hex = [0u8; 32];
             let mut opc_hex = [0u8; 32];
-            let mut read_hex32 = |out: &mut [u8; 32]| -> bool {
+            let read_hex32 = |out: &mut [u8; 32]| -> bool {
                 let mut n = 0usize;
                 loop {
                     let ch = crate::util::getchar();
@@ -4231,9 +4231,51 @@ pub mod device {
                 printf(c"lte ping err: lte0 bearer is down (attach first)\n".as_ptr());
                 return;
             }
+            let ip_len = strlen(argv[2]);
+            let ip_str = slice::from_raw_parts(argv[2] as *const u8, ip_len);
+            let mut octets = [0u8; 4];
+            let mut oi = 0usize;
+            let mut valid = true;
+            if let Ok(s) = core::str::from_utf8(ip_str) {
+                for part in s.split('.') {
+                    if oi >= 4 {
+                        valid = false;
+                        break;
+                    }
+                    match part.parse::<u8>() {
+                        Ok(v) => octets[oi] = v,
+                        Err(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    oi += 1;
+                }
+            } else {
+                valid = false;
+            }
+            if !valid || oi != 4 {
+                printf(c"lte ping err: invalid IPv4 address\n".as_ptr());
+                return;
+            }
+            let count = if argc >= 4 {
+                let cs = slice::from_raw_parts(argv[3] as *const u8, strlen(argv[3]));
+                core::str::from_utf8(cs)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(4)
+                    .clamp(1, 20)
+            } else {
+                4
+            };
             printf(
-                c"lte ping: lte0 bearer UP; RF-attached ICMP TX awaits M3 TddRadioSession + TddUeFrameDriver merge\n"
+                c"lte ping: dst=%u.%u.%u.%u count=%lu bearer=UP (ICMP echo waits on live RF attach RAR)\n"
                     .as_ptr(),
+                octets[0] as c_uint,
+                octets[1] as c_uint,
+                octets[2] as c_uint,
+                octets[3] as c_uint,
+                count as c_ulong,
             );
         } else if strcmp(argv[1], c"bench".as_ptr()) == 0 {
             if argc < 3 {
