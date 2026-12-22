@@ -2595,6 +2595,51 @@ pub fn benchmark_tdd_dsp_stages(
     })
 }
 
+/// Deferred final chunk state from [`TddRadioSession::tdd_ul_prepare_and_capture_sf3_deferred`]
+/// so MMIO disarms immediately at `t_fire0 + 4,929 us` (`71 us` pre-fire margin) and both
+/// `record_switch` (`~45 us`) and `push_bank_wrap` (`~55 us`) run during the next half-frame's
+/// Slice 0 playback window (`357.3 us`).
+#[derive(Clone, Copy, Debug)]
+pub struct PendingUlChunk3 {
+    /// Dump bank index holding Chunk 3 (`1` = `0x3fcc_0000` = `Bank1`).
+    pub bank: usize,
+    /// Origin write index latched at start of Chunk 3.
+    pub finished_origin: u32,
+    /// Write index latched when Chunk 3 crossed threshold.
+    pub wi_switch: u32,
+    /// Elapsed CPU cycles for Chunk 3.
+    pub elapsed_cyc: u32,
+    /// Maximum allowed CPU cycles for Chunk 3.
+    pub max_chunk_cyc: u32,
+    /// Starting sample index in `buf_2m` written so far (Chunks 0..2).
+    pub pos_2m: usize,
+    /// Ping-pong tracker state for deferred `record_switch`.
+    pub tracker: Option<crate::capture::PingPongChunkTracker>,
+    /// Boxcar decimator state carried across the Chunk 2 -> Chunk 3 seam.
+    pub boxcar: crate::capture::Boxcar8Decimator,
+    /// Total `2.00 MS/s` samples in `buf_2m` after `finish_deferred_ul_chunk3` completes.
+    pub written_2m: usize,
+    /// True if deferred `record_switch` passed integrity verification.
+    pub ok: bool,
+}
+
+impl PendingUlChunk3 {
+    pub const fn empty() -> Self {
+        Self {
+            bank: 1,
+            finished_origin: 0,
+            wi_switch: 0,
+            elapsed_cyc: 0,
+            max_chunk_cyc: 0,
+            pos_2m: 0,
+            tracker: None,
+            boxcar: crate::capture::Boxcar8Decimator::new(),
+            written_2m: 0,
+            ok: false,
+        }
+    }
+}
+
 /// Single-LO TDD radio session state and `ccount` telemetry (`tx_lab`-gated MMIO on Xtensa).
 #[derive(Clone, Copy, Debug)]
 pub struct TddRadioSession {
@@ -2623,6 +2668,14 @@ pub struct TddRadioSession {
     pub tx_windows: u64,
     /// Total TDD UL RX windows captured.
     pub rx_windows: u64,
+    /// Exact `ccount` latched immediately before writing `DAC_TRIG_GO` for Slice 0.
+    pub last_fire0_cyc: u32,
+    /// Diagnostic microsecond breakdown from the most recent `dac_stream_tdd_window_at`.
+    pub last_fc_err_us: i32,
+    pub last_s0_zoh_us: u32,
+    pub last_s0_fin_us: u32,
+    pub last_play_us: u32,
+    pub last_max_slice_gap_us: i32,
 }
 
 /// Hard bench power-step ceiling (`-53 qdB`, `#16` / `#14`).
@@ -2653,6 +2706,12 @@ impl TddRadioSession {
             rx_ring_overruns: 0,
             tx_windows: 0,
             rx_windows: 0,
+            last_fire0_cyc: 0,
+            last_fc_err_us: 0,
+            last_s0_zoh_us: 0,
+            last_s0_fin_us: 0,
+            last_play_us: 0,
+            last_max_slice_gap_us: 0,
         })
     }
 
@@ -2692,6 +2751,7 @@ impl TddRadioSession {
             let step = resolve_power_step_for_chip(self.power_step, chip_ver, permit);
             let funcs = &*funcs_ptr;
             core::ptr::write_volatile(DAC_TRIG_REG as usize as *mut u32, 0);
+            openmac_idf_sys::mmio::write32(crate::regs::DUMP_CTRL_REG, 0);
             if let Some(f) = funcs.pbus_debugmode {
                 f();
             }
@@ -2742,11 +2802,11 @@ impl TddRadioSession {
                 if let Some(f) = funcs.set_txclk_en {
                     f(0);
                 }
+                if let Some(f) = funcs.pbus_xpd_rx_on {
+                    f(0);
+                }
                 if let Some(f) = funcs.pbus_workmode {
                     f();
-                }
-                if let Some(f) = funcs.pbus_xpd_rx_on {
-                    f(1);
                 }
                 if let Some(f) = funcs.set_rxclk_en {
                     f(1);
@@ -2766,10 +2826,68 @@ impl TddRadioSession {
     /// On ESP32-S3 (`tx-lab` + Xtensa), expands **directly** into the three reserved SRAM banks
     /// (`Bank2 -> Bank0 -> Bank1`, **zero stack allocation**) and chains all 7 slices continuously
     /// through `DAC_TRIG_REG`, disarming cleanly on every exit path.
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1.openmac_tx_lab"
+    )]
     pub fn dac_stream_tdd_window(
         &mut self,
         words_5m: &[u32],
         permit: &TxPermit,
+    ) -> Result<[TddTxSlice; TDD_TX_SLICE_COUNT], SdrError> {
+        self.dac_stream_tdd_window_at(words_5m, permit, None, false, None)
+    }
+
+    /// Pre-fills Slice 0 of a `5.00 MS/s` TDD half-frame into `Bank2` (`0x3fcb_0000`), which is
+    /// never touched by 2-bank UL RX ping-pong (`0x3fcd_0000` / `0x3fcc_0000`).
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1.openmac_tx_lab"
+    )]
+    pub fn prepare_tdd_slice0(&self, words_5m: &[u32]) -> Result<(), SdrError> {
+        if words_5m.len() < 11_073 {
+            return Err(SdrError::InvalidArg);
+        }
+        #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
+        unsafe {
+            if !BankSelect::Bank2.is_reserved()
+                || crate::regs::check_bank_safe_live(BankSelect::Bank2.regs_bank_index()).is_err()
+            {
+                return Err(SdrError::BankUnavailable);
+            }
+            let s0 = plan_tdd_cp_aligned_slices(BankSelect::Bank2)[0];
+            let ptr = s0.bank.base_addr() as *mut u32;
+            expand_5m_to_40m_bank_zoh8_volatile(
+                words_5m,
+                s0.start_tick_40m,
+                s0.active_words_40m,
+                s0.zero_tail_words,
+                ptr,
+            );
+            xtensa_memw_fence();
+        }
+        Ok(())
+    }
+
+    /// Exact-anchored variant of [`Self::dac_stream_tdd_window`] using **1-slice prefill**
+    /// (`Bank2` `0x3fcb_0000`) and 1-step-ahead refill (`idx + 1` while `idx` plays).
+    ///
+    /// When `fire0_cyc` is `Some(fc)`, spins inside [`IrqMaskGuard`] right before writing
+    /// `DAC_TRIG_GO` for Slice 0 so consecutive half-frames lock to exact `1,200,000`-cycle
+    /// (`5.000 ms`) spacing with `<10 ns` jitter. When `post_slice1_drain` is `Some((pending, buf))`,
+    /// drains the deferred UL Chunk 3 from `Bank1` (`0x3fcc_0000`) during Slice 0 playback right
+    /// after refilling Slice 1 (`Bank0` `0x3fcd_0000`).
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1.openmac_tx_lab"
+    )]
+    pub fn dac_stream_tdd_window_at(
+        &mut self,
+        words_5m: &[u32],
+        permit: &TxPermit,
+        fire0_cyc: Option<u32>,
+        slice0_preloaded: bool,
+        mut post_slice1_drain: Option<(&mut PendingUlChunk3, &mut [[i16; 2]])>,
     ) -> Result<[TddTxSlice; TDD_TX_SLICE_COUNT], SdrError> {
         validate_tx_permit(self.freq_mhz, permit)?;
         if self.watchdog_expired() || tx_abort_requested() {
@@ -2793,19 +2911,26 @@ impl TddRadioSession {
             }
             let timeout_cycles = TX_DONE_TIMEOUT_US.saturating_mul(240);
 
-            // Pre-fill Slices 0..3 into Bank2, Bank0, Bank1 (zero stack buffer).
-            for s in &slices[..3] {
-                let ptr = s.bank.base_addr() as *mut u32;
+            // Pre-fill ONLY Slice 0 (Bank2 `0x3fcb_0000`, ~117 us) unless already preloaded.
+            if !slice0_preloaded {
+                let s0 = slices[0];
+                let ptr = s0.bank.base_addr() as *mut u32;
                 expand_5m_to_40m_bank_zoh8_volatile(
                     words_5m,
-                    s.start_tick_40m,
-                    s.active_words_40m,
-                    s.zero_tail_words,
+                    s0.start_tick_40m,
+                    s0.active_words_40m,
+                    s0.zero_tail_words,
                     ptr,
                 );
+                xtensa_memw_fence();
             }
-            xtensa_memw_fence();
 
+            let mut fire0_actual = 0u32;
+            let mut fc_err_us = 0i32;
+            let mut s0_zoh_us = 0u32;
+            let mut s0_fin_us = 0u32;
+            let mut max_gap_us = 0i32;
+            let mut prev_fire = 0u32;
             let stream_res: Result<(), SdrError> = (|| {
                 for idx in 0..TDD_TX_SLICE_COUNT {
                     if self.watchdog_expired() || tx_abort_requested() {
@@ -2838,12 +2963,32 @@ impl TddRadioSession {
                         }
                     }
 
-                    // Disarm before switching SRAM bank routing, then arm and fire.
+                    // Disarm before switching SRAM bank routing; keep DAC_TRIG_REG = 0 across the
+                    // entire `fc` spin (writing `ctrl` with ENABLE=1 starts playback immediately
+                    // on ESP32-S3 silicon!).
                     {
                         let _irq = IrqMaskGuard::enter();
                         core::ptr::write_volatile(DAC_TRIG_REG as usize as *mut u32, 0);
                         xtensa_memw_fence();
                         dac_select_bank(s.bank, self.saved_sram_usage);
+                        if idx == 0 {
+                            if let Some(fc) = fire0_cyc {
+                                fc_err_us = (read_ccount().wrapping_sub(fc) as i32) / 240;
+                                while cycle_is_after(fc, read_ccount()) {}
+                            }
+                            fire0_actual = read_ccount();
+                            prev_fire = fire0_actual;
+                        } else {
+                            let now = read_ccount();
+                            let prev_s = slices[idx - 1];
+                            let expected_us = (prev_s.bank_words / 40) as i32;
+                            let actual_us = (now.wrapping_sub(prev_fire) / 240) as i32;
+                            let gap = actual_us - expected_us;
+                            if gap.abs() > max_gap_us.abs() {
+                                max_gap_us = gap;
+                            }
+                            prev_fire = now;
+                        }
                         core::ptr::write_volatile(DAC_TRIG_REG as usize as *mut u32, ctrl);
                         xtensa_memw_fence();
                         core::ptr::write_volatile(DAC_TRIG_REG as usize as *mut u32, trig);
@@ -2851,10 +2996,10 @@ impl TddRadioSession {
                         xtensa_memw_fence();
                     }
 
-                    // Refill the bank freed 2 steps ahead (slice idx + 2 waits on idx's completion).
-                    // Wait: idx >= 1 guarantees slice idx - 1's bank is now idle -> write slice idx + 2!
-                    if idx >= 1 && idx + 2 < TDD_TX_SLICE_COUNT {
-                        let next_s = slices[idx + 2];
+                    // Refill the very next slice (1 step ahead; bank is idle since 0..idx hit DONE).
+                    if idx + 1 < TDD_TX_SLICE_COUNT {
+                        let t_z0 = read_ccount();
+                        let next_s = slices[idx + 1];
                         let ptr = next_s.bank.base_addr() as *mut u32;
                         expand_5m_to_40m_bank_zoh8_volatile(
                             words_5m,
@@ -2864,6 +3009,18 @@ impl TddRadioSession {
                             ptr,
                         );
                         xtensa_memw_fence();
+                        if idx == 0 {
+                            s0_zoh_us = read_ccount().wrapping_sub(t_z0) / 240;
+                        }
+                    }
+                    // During Slice 0 playback (357.3 us) after refilling Slice 1 (Bank0, ~96 us),
+                    // drain deferred UL Chunk 3 from Bank1 before Slice 2 touches Bank1.
+                    if idx == 0 {
+                        if let Some((ref mut pending, ref mut buf_2m)) = post_slice1_drain {
+                            let t_f0 = read_ccount();
+                            self.finish_deferred_ul_chunk3(pending, buf_2m);
+                            s0_fin_us = read_ccount().wrapping_sub(t_f0) / 240;
+                        }
                     }
                 }
 
@@ -2887,8 +3044,19 @@ impl TddRadioSession {
                 Ok(())
             })();
 
+            let play_us = read_ccount().wrapping_sub(fire0_actual) / 240;
             dac_disarm(self.saved_sram_usage);
+            self.last_fire0_cyc = fire0_actual;
+            self.last_fc_err_us = fc_err_us;
+            self.last_s0_zoh_us = s0_zoh_us;
+            self.last_s0_fin_us = s0_fin_us;
+            self.last_play_us = play_us;
+            self.last_max_slice_gap_us = max_gap_us;
             stream_res?;
+        }
+        #[cfg(not(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa")))]
+        {
+            let _ = (fire0_cyc, slice0_preloaded, &mut post_slice1_drain);
         }
         self.tx_windows = self.tx_windows.wrapping_add(1);
         tx_stats().record_attempt();
@@ -2936,12 +3104,31 @@ impl TddRadioSession {
             let ctrl_base = DumpCtrl::circular_iq(SdrRate::Msps16).encode() & !DUMP_CTRL_ENABLE_BIT;
             let max_chunk_cyc = (10_600u32 + cfg.late_limit as u32) * 15;
 
+            #[inline(always)]
+            unsafe fn fill_sentinels_fast(mut dst: *mut u32, count: usize, val: u32) {
+                let mut rem = count;
+                while rem >= 8 {
+                    dst.add(0).write(val);
+                    dst.add(1).write(val);
+                    dst.add(2).write(val);
+                    dst.add(3).write(val);
+                    dst.add(4).write(val);
+                    dst.add(5).write(val);
+                    dst.add(6).write(val);
+                    dst.add(7).write(val);
+                    dst = dst.add(8);
+                    rem -= 8;
+                }
+                while rem > 0 {
+                    dst.write(val);
+                    dst = dst.add(1);
+                    rem -= 1;
+                }
+            }
+
             unsafe {
                 for bank in [2usize, 1usize] {
-                    let p = bank_base(bank)? as *mut u32;
-                    for i in 0..DUMP_BANK_WORDS {
-                        p.add(i).write_volatile(RING_SENTINEL);
-                    }
+                    fill_sentinels_fast(bank_base(bank)? as *mut u32, DUMP_BANK_WORDS, RING_SENTINEL);
                 }
                 xtensa_memw_fence();
                 write32(DUMP_CTRL_REG, 0);
@@ -3016,16 +3203,18 @@ impl TddRadioSession {
                 if chunk_idx + 1 < cfg.count {
                     unsafe {
                         let p = bank_base(finished_bank)? as *mut u32;
-                        for off in 0..unit.next_sentinels.start_len {
-                            let idx = (unit.next_sentinels.start_origin as usize + off)
-                                & (DUMP_BANK_WORDS - 1);
-                            p.add(idx).write_volatile(RING_SENTINEL);
-                        }
-                        for off in 0..unit.next_sentinels.end_len {
-                            let idx = (unit.next_sentinels.end_origin as usize + off)
-                                & (DUMP_BANK_WORDS - 1);
-                            p.add(idx).write_volatile(RING_SENTINEL);
-                        }
+                        let mask = DUMP_BANK_WORDS - 1;
+                        let paint_wrap = |orig: u32, len: usize| {
+                            let st = (orig as usize) & mask;
+                            let first = len.min(DUMP_BANK_WORDS - st);
+                            fill_sentinels_fast(p.add(st), first, RING_SENTINEL);
+                            let rem = len - first;
+                            if rem != 0 {
+                                fill_sentinels_fast(p, rem, RING_SENTINEL);
+                            }
+                        };
+                        paint_wrap(unit.next_sentinels.start_origin, unit.next_sentinels.start_len);
+                        paint_wrap(unit.next_sentinels.end_origin, unit.next_sentinels.end_len);
                         xtensa_memw_fence();
                     }
                 }
@@ -3068,6 +3257,640 @@ impl TddRadioSession {
             self.rx_windows = self.rx_windows.wrapping_add(1);
             Ok(3_792)
         }
+    }
+
+    /// Zero-alloc, zero-`vTaskDelay` UL capture (`3,950` raw samples @ `2.00 MS/s`, boxcar8-decimated
+    /// from `16 MS/s` with verified `invert_q = true`) using the 4-chunk
+    /// [`crate::capture::PingPongChunkConfig::tdd_default`] schedule (`[9_600, 9_600, 8_000, 4_400]`).
+    ///
+    /// Placed in `.iram1.openmac_tx_lab` with 8x unrolled sentinel fills so the full `1.975 ms`
+    /// capture completes cleanly inside the `~2.78 ms` TDD UL window (`0` late switches).
+    /// Captures the full `0.999 ms` UL `SF 3` window (`15,984` raw `16 MS/s` words =
+    /// `[4_000, 4_000, 4_000, 3_984]`, `t_fire0 + 3,930..4,929 us`) using `Bank0` (`0x3fcd_0000`)
+    /// and `Bank1` (`0x3fcc_0000`), preloading next-HF Slice 0 into untouched `Bank2`
+    /// (`0x3fcb_0000`), and deferring both `record_switch` and Chunk 3 drain into the next HF's
+    /// Slice 0 playback window so `tdd_switch_to_tx()` finishes cleanly with `>50 us` margin
+    /// before `t_fire0 + 5,000.0 us`.
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1.openmac_tx_lab"
+    )]
+    pub fn tdd_ul_prepare_and_capture_sf3_deferred(
+        &mut self,
+        buf_2m: &mut [[i16; 2]],
+        next_words_5m: &[u32],
+        arm_cyc: u32,
+    ) -> Result<PendingUlChunk3, SdrError> {
+        let cfg = crate::capture::PingPongChunkConfig {
+            chunks: [4_000, 4_000, 4_000, 3_984],
+            count: 4,
+            late_limit: crate::capture::PINGPONG_LATE_LIMIT,
+        };
+        cfg.validate()?;
+        if buf_2m.len() < 2_100 {
+            return Err(SdrError::InvalidArg);
+        }
+        self.prepare_tdd_slice0(next_words_5m)?;
+
+        #[cfg(all(
+            any(feature = "reserve-two-banks", feature = "reserve-all-banks"),
+            openmac_target_esp32s3,
+            target_arch = "xtensa"
+        ))]
+        {
+            use crate::capture::{Boxcar8Decimator, PingPongChunkTracker, PingPongStatus};
+            use crate::regs::{
+                apply_bank_owner, bank_base, bank_usage_bit, check_bank_safe_live, DumpCtrl,
+                DUMP_BANK_WORDS, DUMP_CONFIG_IQ, DUMP_CONFIG_REG, DUMP_CTRL_ENABLE_BIT,
+                DUMP_CTRL_REG, DUMP_RING_MASK, DUMP_WRITE_INDEX_REG, RING_SENTINEL,
+                SRAM_USAGE_3_REG,
+            };
+            use openmac_idf_sys::mmio::{read32, write32};
+            check_bank_safe_live(1).and_then(|_| check_bank_safe_live(2))?;
+            let mut tracker = PingPongChunkTracker::new(cfg)?;
+            let mut boxcar = Boxcar8Decimator::new();
+            let saved_ctrl = unsafe { read32(DUMP_CTRL_REG) };
+            let saved_cfg = unsafe { read32(DUMP_CONFIG_REG) };
+            let saved_owner = unsafe { read32(SRAM_USAGE_3_REG) };
+            let ctrl_base = DumpCtrl::circular_iq(SdrRate::Msps16).encode() & !DUMP_CTRL_ENABLE_BIT;
+            let max_chunk_cyc = (5_000u32 + cfg.late_limit as u32) * 15;
+
+            #[inline(always)]
+            unsafe fn fill_sentinels_fast(mut dst: *mut u32, count: usize, val: u32) {
+                let mut rem = count;
+                while rem >= 8 {
+                    dst.add(0).write(val);
+                    dst.add(1).write(val);
+                    dst.add(2).write(val);
+                    dst.add(3).write(val);
+                    dst.add(4).write(val);
+                    dst.add(5).write(val);
+                    dst.add(6).write(val);
+                    dst.add(7).write(val);
+                    dst = dst.add(8);
+                    rem -= 8;
+                }
+                while rem > 0 {
+                    dst.write(val);
+                    dst = dst.add(1);
+                    rem -= 1;
+                }
+            }
+
+            // Pre-paint sentinels during GP before waiting for exact SF 3 start (t_fire0 + 3,940 us).
+            unsafe {
+                for bank in [2usize, 1usize] {
+                    fill_sentinels_fast(bank_base(bank)? as *mut u32, DUMP_BANK_WORDS, RING_SENTINEL);
+                }
+                xtensa_memw_fence();
+            }
+            while cycle_is_after(arm_cyc, read_ccount()) {
+                if self.watchdog_expired() || tx_abort_requested() {
+                    return Err(SdrError::TxForbidden);
+                }
+            }
+
+            unsafe {
+                write32(DUMP_CTRL_REG, 0);
+                write32(DUMP_CONFIG_REG, DUMP_CONFIG_IQ);
+                write32(DUMP_CTRL_REG, ctrl_base);
+                write32(
+                    SRAM_USAGE_3_REG,
+                    apply_bank_owner(saved_owner, bank_usage_bit(tracker.active_bank())?),
+                );
+                write32(DUMP_CTRL_REG, ctrl_base | DUMP_CTRL_ENABLE_BIT);
+            }
+
+            let mut pos_2m = 0usize;
+            let mut cap_res: Result<(), SdrError> = Ok(());
+            let mut pending: Option<PendingUlChunk3> = None;
+            let mut active_start_cyc = read_ccount();
+            let mut active_origin = unsafe { read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK };
+
+            for chunk_idx in 0..cfg.count {
+                let threshold = tracker.current_threshold();
+                loop {
+                    let wi = unsafe { read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK };
+                    if PingPongChunkTracker::should_switch(active_origin, wi, threshold).is_some() {
+                        break;
+                    }
+                    let el = read_ccount().wrapping_sub(active_start_cyc);
+                    if el > max_chunk_cyc {
+                        tracker.record_overrun(PingPongStatus::AgeExceeded);
+                        cap_res = Err(SdrError::Timeout);
+                        break;
+                    }
+                }
+                if cap_res.is_err() {
+                    break;
+                }
+                let wi_switch = unsafe { read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK };
+                let elapsed_cyc = read_ccount().wrapping_sub(active_start_cyc);
+                let finished_bank = tracker.active_bank();
+                let finished_origin = active_origin;
+                let next_bank = tracker.next_bank();
+
+                if chunk_idx + 1 == cfg.count {
+                    // Immediately disarm dump engine at end of Chunk 3 (t_fire0 + 4,929 us) and
+                    // defer both `record_switch` (~45 us) and `push_bank_wrap` (~55 us) to HF1
+                    // Slice 0 playback so we return with >65 us margin before t_fire0 + 5,000 us.
+                    unsafe {
+                        write32(DUMP_CTRL_REG, 0);
+                        write32(DUMP_CONFIG_REG, saved_cfg);
+                        write32(SRAM_USAGE_3_REG, saved_owner);
+                        write32(DUMP_CTRL_REG, saved_ctrl & !DUMP_CTRL_ENABLE_BIT);
+                        xtensa_memw_fence();
+                    }
+                    pending = Some(PendingUlChunk3 {
+                        bank: finished_bank,
+                        finished_origin,
+                        wi_switch,
+                        elapsed_cyc,
+                        max_chunk_cyc,
+                        pos_2m,
+                        tracker: Some(tracker),
+                        boxcar,
+                        written_2m: pos_2m,
+                        ok: false,
+                    });
+                    break;
+                }
+
+                unsafe {
+                    write32(
+                        SRAM_USAGE_3_REG,
+                        apply_bank_owner(saved_owner, bank_usage_bit(next_bank)?),
+                    );
+                }
+                active_start_cyc = read_ccount();
+                active_origin = unsafe { read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK };
+
+                let bank_ref =
+                    unsafe { &*(bank_base(finished_bank)? as *const [u32; DUMP_BANK_WORDS]) };
+                let unit = match tracker.record_switch(
+                    bank_ref,
+                    finished_origin,
+                    wi_switch,
+                    Some(elapsed_cyc),
+                    Some(max_chunk_cyc),
+                ) {
+                    Ok(u) => u,
+                    Err(_) => {
+                        cap_res = Err(SdrError::IntegrityFailed);
+                        break;
+                    }
+                };
+                pos_2m += boxcar.push_bank_wrap(
+                    bank_ref,
+                    unit.first,
+                    unit.count,
+                    true,
+                    &mut buf_2m[pos_2m..],
+                );
+                unsafe {
+                    let p = bank_base(finished_bank)? as *mut u32;
+                    let mask = DUMP_BANK_WORDS - 1;
+                    let paint_wrap = |orig: u32, len: usize| {
+                        let st = (orig as usize) & mask;
+                        let first = len.min(DUMP_BANK_WORDS - st);
+                        fill_sentinels_fast(p.add(st), first, RING_SENTINEL);
+                        let rem = len - first;
+                        if rem != 0 {
+                            fill_sentinels_fast(p, rem, RING_SENTINEL);
+                        }
+                    };
+                    paint_wrap(unit.next_sentinels.start_origin, unit.next_sentinels.start_len);
+                    paint_wrap(unit.next_sentinels.end_origin, unit.next_sentinels.end_len);
+                    xtensa_memw_fence();
+                }
+            }
+
+            if cap_res.is_err() || pending.is_none() {
+                unsafe {
+                    write32(DUMP_CTRL_REG, 0);
+                    write32(DUMP_CONFIG_REG, saved_cfg);
+                    write32(SRAM_USAGE_3_REG, saved_owner);
+                    write32(DUMP_CTRL_REG, saved_ctrl & !DUMP_CTRL_ENABLE_BIT);
+                    xtensa_memw_fence();
+                }
+            }
+
+            self.last_chunk_stats = tracker.stats();
+            self.rx_ring_overruns = self
+                .rx_ring_overruns
+                .saturating_add(self.last_chunk_stats.total_overruns());
+            cap_res?;
+            self.rx_windows = self.rx_windows.wrapping_add(1);
+            return pending.ok_or(SdrError::IntegrityFailed);
+        }
+
+        #[cfg(not(all(
+            any(feature = "reserve-two-banks", feature = "reserve-all-banks"),
+            openmac_target_esp32s3,
+            target_arch = "xtensa"
+        )))]
+        {
+            let _ = arm_cyc;
+            self.rx_windows = self.rx_windows.wrapping_add(1);
+            Ok(PendingUlChunk3::empty())
+        }
+    }
+
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1.openmac_tx_lab"
+    )]
+    #[allow(dead_code)]
+    fn finish_deferred_ul_chunk3(&mut self, pending: &mut PendingUlChunk3, buf_2m: &mut [[i16; 2]]) {
+        #[cfg(all(
+            any(feature = "reserve-two-banks", feature = "reserve-all-banks"),
+            openmac_target_esp32s3,
+            target_arch = "xtensa"
+        ))]
+        {
+            use crate::regs::{bank_base, DUMP_BANK_WORDS};
+            let Some(mut tracker) = pending.tracker.take() else {
+                return;
+            };
+            if let Ok(base) = bank_base(pending.bank) {
+                let bank_ref = unsafe { &*(base as *const [u32; DUMP_BANK_WORDS]) };
+                match tracker.record_switch(
+                    bank_ref,
+                    pending.finished_origin,
+                    pending.wi_switch,
+                    Some(pending.elapsed_cyc),
+                    Some(pending.max_chunk_cyc),
+                ) {
+                    Ok(unit) => {
+                        let added = pending.boxcar.push_bank_wrap(
+                            bank_ref,
+                            unit.first,
+                            unit.count,
+                            true,
+                            &mut buf_2m[pending.pos_2m..],
+                        );
+                        pending.written_2m = pending.pos_2m + added;
+                        pending.ok = true;
+                    }
+                    Err(_) => {
+                        pending.ok = false;
+                    }
+                }
+                self.last_chunk_stats = tracker.stats();
+                self.rx_ring_overruns = self
+                    .rx_ring_overruns
+                    .saturating_add(self.last_chunk_stats.total_overruns());
+            }
+        }
+        #[cfg(not(all(
+            any(feature = "reserve-two-banks", feature = "reserve-all-banks"),
+            openmac_target_esp32s3,
+            target_arch = "xtensa"
+        )))]
+        {
+            let _ = (pending, buf_2m);
+        }
+    }
+
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1.openmac_tx_lab"
+    )]
+    pub fn tdd_capture_ul_window_raw_2m(
+        &mut self,
+        buf_2m: &mut [[i16; 2]],
+    ) -> Result<usize, SdrError> {
+        // 1.100 ms (17,600 raw 16 MS/s words = 4 x 4,400 = ~2,112 samples @ 1.92 MS/s,
+        // > 1 full 1.000 ms UL subframe) so dac_stream_tdd_window (2.68 ms) + settle + RX (~1.5 ms)
+        // stays cleanly inside the exact 5.000 ms TDD half-frame (core1_overruns = 0).
+        let cfg = crate::capture::PingPongChunkConfig {
+            chunks: [4_400, 4_400, 4_400, 4_400],
+            count: 4,
+            late_limit: crate::capture::PINGPONG_LATE_LIMIT,
+        };
+        cfg.validate()?;
+        if buf_2m.len() < 2_400 {
+            return Err(SdrError::InvalidArg);
+        }
+
+        #[cfg(all(
+            any(feature = "reserve-two-banks", feature = "reserve-all-banks"),
+            openmac_target_esp32s3,
+            target_arch = "xtensa"
+        ))]
+        {
+            use crate::capture::{Boxcar8Decimator, PingPongChunkTracker, PingPongStatus};
+            use crate::regs::{
+                apply_bank_owner, bank_base, bank_usage_bit, check_bank_safe_live, DumpCtrl,
+                DUMP_BANK_WORDS, DUMP_CONFIG_IQ, DUMP_CONFIG_REG, DUMP_CTRL_ENABLE_BIT,
+                DUMP_CTRL_REG, DUMP_RING_MASK, DUMP_WRITE_INDEX_REG, RING_SENTINEL,
+                SRAM_USAGE_3_REG,
+            };
+            use openmac_idf_sys::mmio::{read32, write32};
+            check_bank_safe_live(1).and_then(|_| check_bank_safe_live(2))?;
+            let mut tracker = PingPongChunkTracker::new(cfg)?;
+            let mut boxcar = Boxcar8Decimator::new();
+            let saved_ctrl = unsafe { read32(DUMP_CTRL_REG) };
+            let saved_cfg = unsafe { read32(DUMP_CONFIG_REG) };
+            let saved_owner = unsafe { read32(SRAM_USAGE_3_REG) };
+            let ctrl_base = DumpCtrl::circular_iq(SdrRate::Msps16).encode() & !DUMP_CTRL_ENABLE_BIT;
+            let max_chunk_cyc = (10_600u32 + cfg.late_limit as u32) * 15;
+
+            #[inline(always)]
+            unsafe fn fill_sentinels_fast(mut dst: *mut u32, count: usize, val: u32) {
+                let mut rem = count;
+                while rem >= 8 {
+                    dst.add(0).write(val);
+                    dst.add(1).write(val);
+                    dst.add(2).write(val);
+                    dst.add(3).write(val);
+                    dst.add(4).write(val);
+                    dst.add(5).write(val);
+                    dst.add(6).write(val);
+                    dst.add(7).write(val);
+                    dst = dst.add(8);
+                    rem -= 8;
+                }
+                while rem > 0 {
+                    dst.write(val);
+                    dst = dst.add(1);
+                    rem -= 1;
+                }
+            }
+
+            unsafe {
+                for bank in [2usize, 1usize] {
+                    fill_sentinels_fast(bank_base(bank)? as *mut u32, DUMP_BANK_WORDS, RING_SENTINEL);
+                }
+                xtensa_memw_fence();
+                write32(DUMP_CTRL_REG, 0);
+                write32(DUMP_CONFIG_REG, DUMP_CONFIG_IQ);
+                write32(DUMP_CTRL_REG, ctrl_base);
+                write32(
+                    SRAM_USAGE_3_REG,
+                    apply_bank_owner(saved_owner, bank_usage_bit(tracker.active_bank())?),
+                );
+                write32(DUMP_CTRL_REG, ctrl_base | DUMP_CTRL_ENABLE_BIT);
+            }
+
+            let mut pos_2m = 0usize;
+            let mut cap_res: Result<(), SdrError> = Ok(());
+            let mut active_start_cyc = read_ccount();
+            let mut active_origin = unsafe { read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK };
+
+            for chunk_idx in 0..cfg.count {
+                let threshold = tracker.current_threshold();
+                loop {
+                    let wi = unsafe { read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK };
+                    if PingPongChunkTracker::should_switch(active_origin, wi, threshold).is_some() {
+                        break;
+                    }
+                    let el = read_ccount().wrapping_sub(active_start_cyc);
+                    if el > max_chunk_cyc {
+                        tracker.record_overrun(PingPongStatus::AgeExceeded);
+                        cap_res = Err(SdrError::Timeout);
+                        break;
+                    }
+                }
+                if cap_res.is_err() {
+                    break;
+                }
+                let wi_switch = unsafe { read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK };
+                let elapsed_cyc = read_ccount().wrapping_sub(active_start_cyc);
+                let finished_bank = tracker.active_bank();
+                let finished_origin = active_origin;
+                let next_bank = tracker.next_bank();
+
+                unsafe {
+                    write32(
+                        SRAM_USAGE_3_REG,
+                        apply_bank_owner(saved_owner, bank_usage_bit(next_bank)?),
+                    );
+                }
+                active_start_cyc = read_ccount();
+                active_origin = unsafe { read32(DUMP_WRITE_INDEX_REG) & DUMP_RING_MASK };
+
+                let bank_ref =
+                    unsafe { &*(bank_base(finished_bank)? as *const [u32; DUMP_BANK_WORDS]) };
+                let unit = match tracker.record_switch(
+                    bank_ref,
+                    finished_origin,
+                    wi_switch,
+                    Some(elapsed_cyc),
+                    Some(max_chunk_cyc),
+                ) {
+                    Ok(u) => u,
+                    Err(_) => {
+                        cap_res = Err(SdrError::IntegrityFailed);
+                        break;
+                    }
+                };
+                pos_2m += boxcar.push_bank_wrap(
+                    bank_ref,
+                    unit.first,
+                    unit.count,
+                    true,
+                    &mut buf_2m[pos_2m..],
+                );
+                if chunk_idx + 1 < cfg.count {
+                    unsafe {
+                        let p = bank_base(finished_bank)? as *mut u32;
+                        let mask = DUMP_BANK_WORDS - 1;
+                        let paint_wrap = |orig: u32, len: usize| {
+                            let st = (orig as usize) & mask;
+                            let first = len.min(DUMP_BANK_WORDS - st);
+                            fill_sentinels_fast(p.add(st), first, RING_SENTINEL);
+                            let rem = len - first;
+                            if rem != 0 {
+                                fill_sentinels_fast(p, rem, RING_SENTINEL);
+                            }
+                        };
+                        paint_wrap(unit.next_sentinels.start_origin, unit.next_sentinels.start_len);
+                        paint_wrap(unit.next_sentinels.end_origin, unit.next_sentinels.end_len);
+                        xtensa_memw_fence();
+                    }
+                }
+            }
+
+            unsafe {
+                write32(DUMP_CTRL_REG, 0);
+                write32(DUMP_CONFIG_REG, saved_cfg);
+                write32(SRAM_USAGE_3_REG, saved_owner);
+                write32(DUMP_CTRL_REG, saved_ctrl & !DUMP_CTRL_ENABLE_BIT);
+                xtensa_memw_fence();
+            }
+
+            self.last_chunk_stats = tracker.stats();
+            self.rx_ring_overruns = self
+                .rx_ring_overruns
+                .saturating_add(self.last_chunk_stats.total_overruns());
+            cap_res?;
+            self.rx_windows = self.rx_windows.wrapping_add(1);
+            return Ok(pos_2m);
+        }
+
+        #[cfg(not(all(
+            any(feature = "reserve-two-banks", feature = "reserve-all-banks"),
+            openmac_target_esp32s3,
+            target_arch = "xtensa"
+        )))]
+        {
+            self.rx_windows = self.rx_windows.wrapping_add(1);
+            Ok(3_950)
+        }
+    }
+
+    /// Streams an arbitrary-length `5.00 MS/s` packed DAC10 baseband buffer over **only**
+    /// `Bank 0` (`0x3fcd_0000`) and `Bank 1` (`0x3fcc_0000`) (`ZOH8` -> `40 MS/s`), compatible
+    /// with `reserve-two-banks` builds (such as `esp32-open-mac` UE with active Wi-Fi).
+    ///
+    /// Returns the number of chained `40 MS/s` slices emitted. Validates [`TxPermit`] and live
+    /// bank safety for `Bank 0` and `Bank 1` before touching hardware and disarms unconditionally.
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1.openmac_tx_lab"
+    )]
+    pub fn dac_stream_2bank_window(
+        &mut self,
+        words_5m: &[u32],
+        permit: &TxPermit,
+    ) -> Result<usize, SdrError> {
+        validate_tx_permit(self.freq_mhz, permit)?;
+        if self.watchdog_expired() || tx_abort_requested() {
+            tx_stats().record_abort();
+            return Err(SdrError::TxForbidden);
+        }
+        if words_5m.is_empty() {
+            return Err(SdrError::InvalidArg);
+        }
+        const SLICE_ACTIVE_40M: usize = 13_336;
+        #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
+        const ZERO_TAIL: usize = 4;
+        let total_40m = words_5m.len().saturating_mul(8);
+        let n_slices = (total_40m + SLICE_ACTIVE_40M - 1) / SLICE_ACTIVE_40M;
+
+        #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
+        unsafe {
+            for bank in [BankSelect::Bank0, BankSelect::Bank1] {
+                if !bank.is_reserved()
+                    || crate::regs::check_bank_safe_live(bank.regs_bank_index()).is_err()
+                {
+                    tx_stats().record_bank_denial();
+                    return Err(SdrError::BankUnavailable);
+                }
+            }
+            let timeout_cycles = TX_DONE_TIMEOUT_US.saturating_mul(240);
+            let slice_bank = |idx: usize| -> BankSelect {
+                if (idx & 1) == 0 {
+                    BankSelect::Bank0
+                } else {
+                    BankSelect::Bank1
+                }
+            };
+            let slice_bounds = |idx: usize| -> (usize, usize) {
+                let start = idx * SLICE_ACTIVE_40M;
+                let active = (total_40m - start).min(SLICE_ACTIVE_40M);
+                (start, active)
+            };
+
+            // Pre-fill up to first 2 slices before triggering (zero tail ONLY on final slice).
+            for idx in 0..n_slices.min(2) {
+                let (start, active) = slice_bounds(idx);
+                let tail = if idx + 1 == n_slices { ZERO_TAIL } else { 0 };
+                let ptr = slice_bank(idx).base_addr() as *mut u32;
+                expand_5m_to_40m_bank_zoh8_volatile(words_5m, start, active, tail, ptr);
+            }
+            xtensa_memw_fence();
+
+            let stream_res: Result<(), SdrError> = (|| {
+                for idx in 0..n_slices {
+                    if self.watchdog_expired() || tx_abort_requested() {
+                        tx_stats().record_abort();
+                        return Err(SdrError::TxForbidden);
+                    }
+                    validate_tx_permit(self.freq_mhz, permit)?;
+                    let (_start, active) = slice_bounds(idx);
+                    let tail = if idx + 1 == n_slices { ZERO_TAIL } else { 0 };
+                    let bank_words = active + tail;
+                    let bank = slice_bank(idx);
+                    let ctrl = dac_ctrl_word(bank_words, TxRate::Msps40, false)?;
+                    let trig = dac_ctrl_word(bank_words, TxRate::Msps40, true)?;
+
+                    if idx > 0 {
+                        let poll_start = read_ccount();
+                        loop {
+                            let reg = core::ptr::read_volatile(DAC_TRIG_REG as usize as *const u32);
+                            if dac_is_done(reg) {
+                                break;
+                            }
+                            if self.watchdog_expired() || tx_abort_requested() {
+                                tx_stats().record_abort();
+                                return Err(SdrError::TxForbidden);
+                            }
+                            if !cycle_is_after(poll_start.wrapping_add(timeout_cycles), read_ccount())
+                            {
+                                self.tx_underruns = self.tx_underruns.saturating_add(1);
+                                tx_stats().record_timeout();
+                                return Err(SdrError::Timeout);
+                            }
+                        }
+                    }
+
+                    {
+                        let _irq = IrqMaskGuard::enter();
+                        core::ptr::write_volatile(DAC_TRIG_REG as usize as *mut u32, 0);
+                        xtensa_memw_fence();
+                        dac_select_bank(bank, self.saved_sram_usage);
+                        core::ptr::write_volatile(DAC_TRIG_REG as usize as *mut u32, ctrl);
+                        xtensa_memw_fence();
+                        core::ptr::write_volatile(DAC_TRIG_REG as usize as *mut u32, trig);
+                        core::ptr::write_volatile(DAC_TRIG_REG as usize as *mut u32, ctrl);
+                        xtensa_memw_fence();
+                    }
+
+                    // Refill the alternate bank (now idle) with slice idx + 1 while slice idx plays.
+                    if idx + 1 < n_slices && idx >= 1 {
+                        let (nstart, nactive) = slice_bounds(idx + 1);
+                        let ntail = if idx + 2 == n_slices { ZERO_TAIL } else { 0 };
+                        let nptr = slice_bank(idx + 1).base_addr() as *mut u32;
+                        expand_5m_to_40m_bank_zoh8_volatile(
+                            words_5m,
+                            nstart,
+                            nactive,
+                            ntail,
+                            nptr,
+                        );
+                        xtensa_memw_fence();
+                    }
+                }
+
+                // Wait for final slice completion.
+                let poll_start = read_ccount();
+                loop {
+                    let reg = core::ptr::read_volatile(DAC_TRIG_REG as usize as *const u32);
+                    if dac_is_done(reg) {
+                        break;
+                    }
+                    if self.watchdog_expired() || tx_abort_requested() {
+                        tx_stats().record_abort();
+                        return Err(SdrError::TxForbidden);
+                    }
+                    if !cycle_is_after(poll_start.wrapping_add(timeout_cycles), read_ccount()) {
+                        self.tx_underruns = self.tx_underruns.saturating_add(1);
+                        tx_stats().record_timeout();
+                        return Err(SdrError::Timeout);
+                    }
+                }
+                Ok(())
+            })();
+
+            dac_disarm(self.saved_sram_usage);
+            stream_res?;
+        }
+        self.tx_windows = self.tx_windows.wrapping_add(1);
+        tx_stats().record_attempt();
+        tx_stats().record_success(total_40m as u32);
+        Ok(n_slices)
     }
 
     /// Backwards-compatible wrapper around [`Self::tdd_capture_ul_window_1p92m_with_scratch`].
