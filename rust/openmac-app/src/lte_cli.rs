@@ -2005,7 +2005,7 @@ pub mod device {
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     const SIB_TASK_STACK: u32 = 20_480;
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
-    const SCAN_TASK_STACK: u32 = 20_480;
+    const SCAN_TASK_STACK: u32 = 18_432;
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     const ATTACH_TASK_STACK: u32 = 20_480;
 
@@ -2521,7 +2521,8 @@ pub mod device {
         use openmac_lte::phy::{decode_mib_from_stream, SUBFRAME_SAMPLES_1P92M};
         use openmac_lte::Iq16;
         use openmac_sdr::lte_scan::{
-            scan_lte_1p92m_detailed, LteDuplex, LteScanConfig, PssPeakSummary,
+            scan_lte_1p92m_detailed, scan_lte_1p92m_tdd_13bin, LteDuplex, LteScanConfig,
+            PssPeakSummary,
         };
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
         use openmac_sdr::IqSample;
@@ -2553,9 +2554,12 @@ pub mod device {
             );
         }
 
+        let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let scan_cfg = LteScanConfig {
-            min_pss_corr_x10k: 2_500,
-            min_sss_corr_x10k: 3_500,
+            min_pss_corr_x10k: 2_000,
+            min_sss_corr_x10k: 2_500,
+            enable_fdd: !is_tdd_band,
+            enable_tdd: true,
             ..LteScanConfig::default()
         };
 
@@ -2600,7 +2604,12 @@ pub mod device {
                     let p = raw[w_start + j];
                     *dst = IqSample { i: p[0], q: p[1], gain: 0 };
                 }
-                if let Ok((obs, pk)) = scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg) {
+                let scan_res = if is_tdd_band {
+                    scan_lte_1p92m_tdd_13bin(win, mhz, 0, &scan_cfg)
+                } else {
+                    scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg)
+                };
+                if let Ok((obs, pk)) = scan_res {
                     if pk.power_db_x10 > max_pwr_x10 {
                         max_pwr_x10 = pk.power_db_x10;
                     }
@@ -2882,7 +2891,8 @@ pub mod device {
         use openmac_lte::phy::{decode_mib_from_stream, fft_len_for_prb, SUBFRAME_SAMPLES_1P92M};
         use openmac_lte::Iq16;
         use openmac_sdr::lte_scan::{
-            scan_lte_1p92m_detailed, LteDuplex, LteScanConfig, PssPeakSummary,
+            scan_lte_1p92m_detailed, LteDuplex, LteScanConfig,
+            PssPeakSummary,
         };
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
         use openmac_sdr::IqSample;
@@ -2930,9 +2940,12 @@ pub mod device {
         }
         let n = (rc as usize).min(max_samples);
 
+        let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let scan_cfg = LteScanConfig {
-            min_pss_corr_x10k: 2_500,
-            min_sss_corr_x10k: 3_500,
+            min_pss_corr_x10k: 2_000,
+            min_sss_corr_x10k: 2_500,
+            enable_fdd: !is_tdd_band,
+            enable_tdd: true,
             ..LteScanConfig::default()
         };
         let mut best_peak = PssPeakSummary::default();
@@ -3196,7 +3209,9 @@ pub mod device {
     unsafe fn run_lte_scan_inner(ranges: &[ScanBandRange], step_override: u32) {
         use openmac_lte::phy::{decode_mib_from_stream, SUBFRAME_SAMPLES_1P92M};
         use openmac_lte::Iq16;
-        use openmac_sdr::lte_scan::{scan_lte_1p92m_detailed, LteDuplex, LteScanConfig};
+        use openmac_sdr::lte_scan::{
+            scan_lte_1p92m_detailed, scan_lte_1p92m_tdd_13bin, LteDuplex, LteScanConfig,
+        };
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
         use openmac_sdr::IqSample;
 
@@ -3226,8 +3241,8 @@ pub mod device {
         let mut freqs_checked = 0u32;
 
         let scan_cfg = LteScanConfig {
-            min_pss_corr_x10k: 2_500,
-            min_sss_corr_x10k: 3_500,
+            min_pss_corr_x10k: 2_000,
+            min_sss_corr_x10k: 2_500,
             ..LteScanConfig::default()
         };
 
@@ -3261,13 +3276,25 @@ pub mod device {
                 let mut found = None;
                 let mut w_start = 0usize;
                 let mut w_count = 0usize;
-                while w_start + win_len <= n && w_count < 8 {
+                let tdd_cfg = LteScanConfig {
+                    min_pss_corr_x10k: 2_000,
+                    min_sss_corr_x10k: 2_500,
+                    enable_fdd: !r.is_tdd,
+                    enable_tdd: true,
+                    ..scan_cfg
+                };
+                while w_start + win_len <= n && w_count < 10 {
                     bindings::vTaskDelay(1);
                     for (j, dst) in win.iter_mut().enumerate() {
                         let p = raw[w_start + j];
                         *dst = IqSample { i: p[0], q: p[1], gain: 0 };
                     }
-                    if let Ok((Some(o), _pk)) = scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg) {
+                    let scan_res = if r.is_tdd {
+                        scan_lte_1p92m_tdd_13bin(win, mhz, 0, &tdd_cfg)
+                    } else {
+                        scan_lte_1p92m_detailed(win, mhz, 0, &tdd_cfg)
+                    };
+                    if let Ok((Some(o), _pk)) = scan_res {
                         found = Some((o, w_start));
                         break;
                     }
@@ -3657,9 +3684,12 @@ pub mod device {
         }
         let n = (rc as usize).min(max_samples);
 
+        let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let scan_cfg = LteScanConfig {
-            min_pss_corr_x10k: 2_500,
-            min_sss_corr_x10k: 3_500,
+            min_pss_corr_x10k: 2_000,
+            min_sss_corr_x10k: 2_500,
+            enable_fdd: !is_tdd_band,
+            enable_tdd: true,
             ..LteScanConfig::default()
         };
         let mut hit = None;

@@ -1672,7 +1672,7 @@ mod device {
                     bank_ref,
                     unit.first,
                     unit.count,
-                    true,
+                    false,
                     &mut buf_2m[pos_2m..],
                 );
                 last_drain_cyc = read_ccount().wrapping_sub(d0);

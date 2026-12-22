@@ -464,6 +464,26 @@ pub fn scan_lte_1p92m_detailed(
     ccount_anchor: u32,
     cfg: &LteScanConfig,
 ) -> Result<(Option<LteCellObservation>, PssPeakSummary), SdrError> {
+    scan_lte_1p92m_inner(samples, rf_mhz, ccount_anchor, cfg, false)
+}
+
+/// Dense 13-bin (`8 kHz` step, `±48 kHz`) TDD/FDD LTE scan per `R5` specification.
+pub fn scan_lte_1p92m_tdd_13bin(
+    samples: &[IqSample],
+    rf_mhz: u32,
+    ccount_anchor: u32,
+    cfg: &LteScanConfig,
+) -> Result<(Option<LteCellObservation>, PssPeakSummary), SdrError> {
+    scan_lte_1p92m_inner(samples, rf_mhz, ccount_anchor, cfg, true)
+}
+
+fn scan_lte_1p92m_inner(
+    samples: &[IqSample],
+    rf_mhz: u32,
+    ccount_anchor: u32,
+    cfg: &LteScanConfig,
+    use_13bin: bool,
+) -> Result<(Option<LteCellObservation>, PssPeakSummary), SdrError> {
     if samples.len() < MIN_SCAN_SAMPLES_1P92M || rf_mhz == 0 {
         return Err(SdrError::InvalidArg);
     }
@@ -484,14 +504,25 @@ pub fn scan_lte_1p92m_detailed(
     let mut cands = [PssCandidate::default(); MAX_PSS_CANDIDATES];
     let mut num_cands = 0usize;
 
-    let mut peak = find_pss_candidates(
-        samples,
-        mean_i,
-        mean_q,
-        max_cands,
-        &mut cands,
-        &mut num_cands,
-    );
+    let mut peak = if use_13bin {
+        find_pss_candidates_13bin(
+            samples,
+            mean_i,
+            mean_q,
+            max_cands,
+            &mut cands,
+            &mut num_cands,
+        )
+    } else {
+        find_pss_candidates(
+            samples,
+            mean_i,
+            mean_q,
+            max_cands,
+            &mut cands,
+            &mut num_cands,
+        )
+    };
     peak.power_db_x10 = power_db_x10;
 
     if num_cands == 0 {
