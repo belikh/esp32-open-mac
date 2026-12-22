@@ -18,9 +18,10 @@ pub mod ue;
 pub mod uper;
 
 pub use l2::{
-    mac_demux_pdu, mac_mux_pdu, rlc_tm_decode, rlc_tm_encode, rlc_um_decode, rlc_um_encode,
-    DrbSnLen, MacDirection, MacLongBsr, MacPhr, MacRar, MacSduSlice, MacShortBsr, MacTimingAdvance,
-    PdcpDrbEntity, PdcpSrbEntity, RlcAmEntity, RlcStatusPdu, UmSnLen,
+    decode_contention_res_ce, encode_contention_res_ce, mac_demux_pdu, mac_mux_pdu,
+    rlc_tm_decode, rlc_tm_encode, rlc_um_decode, rlc_um_encode, DrbSnLen, MacDirection,
+    MacLongBsr, MacPhr, MacRar, MacSduSlice, MacShortBsr, MacTimingAdvance, PdcpDrbEntity,
+    PdcpSrbEntity, RarUlGrant20, RlcAmEntity, RlcStatusPdu, UmSnLen, LCID_DL_CONTENTION_RES,
 };
 pub use loopback::{
     decode_ipv4_tcp, decode_ipv4_udp, encode_ipv4_tcp, encode_ipv4_udp, ipv4_checksum, l4_checksum,
@@ -32,13 +33,16 @@ pub use nas::{
     encode_bcd_mobile_id, encode_gsm7_packed, encode_imsi_eps_id, unwrap_nas_security,
     wrap_nas_security, ActivateDefaultEpsBearerContextAccept,
     ActivateDefaultEpsBearerContextRequest, AttachAccept, AttachComplete, AttachReject,
-    AttachRequest, AuthenticationFailure, AuthenticationRequest, AuthenticationResponse,
-    DetachRequest, EmmInformation, EmmStatus, Guti, IdentityRequest, IdentityResponse, NasMessage,
-    NasSecurityModeCommand, PdnConnectivityRequest, TauAccept, TauRequest, EMM_CAUSE_MAC_FAILURE,
-    EMM_CAUSE_SYNCH_FAILURE, MAX_NETWORK_NAME_LEN, MSG_ATTACH_REJECT, MSG_DETACH_ACCEPT,
-    MSG_EMM_INFORMATION, MSG_EMM_STATUS, MSG_IDENTITY_REQUEST, MSG_IDENTITY_RESPONSE,
-    MSG_TAU_ACCEPT, MSG_TAU_COMPLETE, MSG_TAU_REQUEST, SHT_INTEGRITY_AND_CIPHERED,
-    SHT_INTEGRITY_CIPHERED_NEW_EPS_CTX, SHT_INTEGRITY_NEW_EPS_CTX, SHT_PLAIN,
+    AttachRequest, AttachRequestGuti, AuthenticationFailure, AuthenticationRequest,
+    AuthenticationResponse, DetachRequest, EmmInformation, EmmStatus, Guti, IdentityRequest,
+    IdentityResponse, NasMessage, NasSecurityModeCommand, PdnConnectivityRequest, TauAccept,
+    TauRequest, EMM_CAUSE_EPS_SERVICES_NOT_ALLOWED, EMM_CAUSE_ILLEGAL_UE,
+    EMM_CAUSE_IMSI_UNKNOWN_IN_HSS, EMM_CAUSE_MAC_FAILURE, EMM_CAUSE_SYNCH_FAILURE,
+    EMM_CAUSE_UE_ID_CANNOT_BE_DERIVED, MAX_NETWORK_NAME_LEN, MSG_ATTACH_REJECT,
+    MSG_AUTHENTICATION_REJECT, MSG_DETACH_ACCEPT, MSG_EMM_INFORMATION, MSG_EMM_STATUS,
+    MSG_IDENTITY_REQUEST, MSG_IDENTITY_RESPONSE, MSG_TAU_ACCEPT, MSG_TAU_COMPLETE, MSG_TAU_REQUEST,
+    SHT_INTEGRITY_AND_CIPHERED, SHT_INTEGRITY_CIPHERED_NEW_EPS_CTX, SHT_INTEGRITY_NEW_EPS_CTX,
+    SHT_PLAIN,
 };
 pub use plmn::{format_plmn_label, lookup_operator, OperatorInfo, OPERATOR_TABLE};
 pub use traits::{
@@ -47,10 +51,11 @@ pub use traits::{
 };
 pub use ue::{LteUe, UeConfig, UeState, DEFAULT_SRB_PDU_BYTES, MAX_IP_FRAME_LEN};
 pub use uper::{
-    BitReader, BitWriter, DlDcchMessage, DlInformationTransfer, DrbToAddMod, EstablishmentCause,
-    InitialUeIdentity, NasContainer, PlmnIdentityInfo, ReleaseCause,
-    RrcConnectionReconfiguration, RrcConnectionReconfigurationComplete, RrcConnectionRelease,
-    RrcConnectionRequest, RrcConnectionSetup, RrcConnectionSetupComplete, RrcSecurityModeCommand,
-    RrcSecurityModeComplete, STmsi, SiPeriodicity, SiWindowLength, Sib1, Sib2, TddSib1Config,
-    UlDcchMessage, UlInformationTransfer,
+    BcchDlSchMessage, BitReader, BitWriter, DlCcchMessage, DlDcchMessage, DlInformationTransfer,
+    DrbToAddMod, EstablishmentCause, InitialUeIdentity, NasContainer, PlmnIdentityInfo,
+    ReleaseCause, RrcConnectionReconfiguration, RrcConnectionReconfigurationComplete,
+    RrcConnectionReject, RrcConnectionRelease, RrcConnectionRequest, RrcConnectionSetup,
+    RrcConnectionSetupComplete, RrcSecurityModeCommand, RrcSecurityModeComplete, STmsi,
+    SiPeriodicity, SiWindowLength, Sib1, Sib2, SrsUlConfigCommon, TddSib1Config, UlDcchMessage,
+    UlInformationTransfer,
 };

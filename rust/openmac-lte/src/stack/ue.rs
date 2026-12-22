@@ -833,7 +833,9 @@ impl LteUe {
             NasMessage::EmmInformation(info) => {
                 self.emm_info = Some(info);
             }
-            NasMessage::AttachReject(_) | NasMessage::DetachAccept => {
+            NasMessage::AttachReject(_)
+            | NasMessage::AuthenticationReject
+            | NasMessage::DetachAccept => {
                 self.reset_to_idle();
             }
             _ => return Err(LteError::InvalidState),

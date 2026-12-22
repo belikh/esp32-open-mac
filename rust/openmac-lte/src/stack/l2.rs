@@ -320,6 +320,139 @@ pub fn mac_demux_pdu<'a>(
     Ok(out_count)
 }
 
+/// 20-bit Random Access Response UL Grant (3GPP TS 36.213 §6.2).
+///
+/// Layout from MSB (bit 19) to LSB (bit 0):
+/// - `hopping` (1 bit)
+/// - `rb_assignment` (10 bits, RIV for `N_RB^UL <= 44`)
+/// - `mcs` (4 bits, truncated `0..=15`)
+/// - `tpc` (3 bits, `0..=7`)
+/// - `ul_delay` (1 bit)
+/// - `csi_request` (1 bit)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RarUlGrant20 {
+    pub hopping: bool,
+    pub rb_assignment: u16,
+    pub mcs: u8,
+    pub tpc: u8,
+    pub ul_delay: bool,
+    pub csi_request: bool,
+}
+
+impl RarUlGrant20 {
+    /// Encodes a contiguous PRB allocation `(prb_start, prb_len)` on a carrier of `n_ul_rb` PRBs
+    /// into a 20-bit RAR UL grant using TS 36.213 §8.1 RIV encoding (`n_ul_rb <= 44`).
+    pub fn from_alloc(
+        n_ul_rb: u8,
+        prb_start: u8,
+        prb_len: u8,
+        mcs: u8,
+        tpc: u8,
+        ul_delay: bool,
+    ) -> LteResult<Self> {
+        if n_ul_rb == 0
+            || n_ul_rb > 44
+            || prb_len == 0
+            || (prb_start as u16) + (prb_len as u16) > (n_ul_rb as u16)
+            || mcs > 15
+            || tpc > 7
+        {
+            return Err(LteError::InvalidArg);
+        }
+        let l_minus_1 = (prb_len - 1) as u16;
+        let n = n_ul_rb as u16;
+        let rb = prb_start as u16;
+        let riv = if l_minus_1 <= n / 2 {
+            n * l_minus_1 + rb
+        } else {
+            n * (n - l_minus_1) + (n - 1 - rb)
+        };
+        if riv > 0x03FF {
+            return Err(LteError::InvalidArg);
+        }
+        Ok(Self {
+            hopping: false,
+            rb_assignment: riv,
+            mcs,
+            tpc,
+            ul_delay,
+            csi_request: false,
+        })
+    }
+
+    /// Decodes `(prb_start, prb_len)` from `rb_assignment` for a carrier of `n_ul_rb` PRBs.
+    pub fn decode_alloc(self, n_ul_rb: u8) -> LteResult<(u8, u8)> {
+        if n_ul_rb == 0 || n_ul_rb > 44 {
+            return Err(LteError::InvalidArg);
+        }
+        let n = n_ul_rb as u16;
+        let riv = self.rb_assignment;
+        let max_riv = n * (n + 1) / 2;
+        if riv >= max_riv {
+            return Err(LteError::ParseError);
+        }
+        let q = riv / n;
+        let r = riv % n;
+        // Exact inverse of TS 36.213 §8.1 RIV formula.
+        let (prb_start, prb_len) = if (q + r) < n {
+            (r as u8, (q + 1) as u8)
+        } else {
+            ((n - 1 - r) as u8, (n - q + 1) as u8)
+        };
+        if (prb_start as u16) + (prb_len as u16) > n {
+            return Err(LteError::ParseError);
+        }
+        Ok((prb_start, prb_len))
+    }
+
+    /// Packs the grant into its 20-bit wire representation (`0..=0x000F_FFFF`).
+    pub fn to_bits(self) -> LteResult<u32> {
+        if self.rb_assignment > 0x03FF || self.mcs > 15 || self.tpc > 7 {
+            return Err(LteError::InvalidArg);
+        }
+        Ok((u32::from(self.hopping) << 19)
+            | ((self.rb_assignment as u32) << 9)
+            | ((self.mcs as u32) << 5)
+            | ((self.tpc as u32) << 2)
+            | (u32::from(self.ul_delay) << 1)
+            | u32::from(self.csi_request))
+    }
+
+    /// Unpacks a 20-bit RAR UL grant wire value.
+    pub fn from_bits(bits: u32) -> LteResult<Self> {
+        if bits > 0x000F_FFFF {
+            return Err(LteError::InvalidArg);
+        }
+        Ok(Self {
+            hopping: ((bits >> 19) & 1) != 0,
+            rb_assignment: ((bits >> 9) & 0x03FF) as u16,
+            mcs: ((bits >> 5) & 0x0F) as u8,
+            tpc: ((bits >> 2) & 0x07) as u8,
+            ul_delay: ((bits >> 1) & 1) != 0,
+            csi_request: (bits & 1) != 0,
+        })
+    }
+}
+
+/// Encodes a 48-bit UE Contention Resolution Identity MAC CE (`LCID = 0x1C`, TS 36.321 §6.1.3.5).
+pub fn encode_contention_res_ce(ue_id_48: &[u8; 6], out: &mut [u8]) -> LteResult<usize> {
+    if out.len() < 6 {
+        return Err(LteError::BufferTooSmall);
+    }
+    out[..6].copy_from_slice(ue_id_48);
+    Ok(6)
+}
+
+/// Decodes a 48-bit UE Contention Resolution Identity MAC CE (`LCID = 0x1C`, TS 36.321 §6.1.3.5).
+pub fn decode_contention_res_ce(ce: &[u8]) -> LteResult<[u8; 6]> {
+    if ce.len() != 6 {
+        return Err(LteError::ParseError);
+    }
+    let mut out = [0u8; 6];
+    out.copy_from_slice(ce);
+    Ok(out)
+}
+
 /// Random Access Response (TS 36.321 §6.1.5 / §6.2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacRar {
