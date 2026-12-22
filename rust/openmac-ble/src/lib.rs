@@ -16,3 +16,5 @@ pub use gatt::*;
 pub use hw::*;
 pub use regs::*;
 pub use scan::*;
+
+pub mod sniff;

@@ -214,6 +214,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "openmac-aprs"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-audio"
 version = "0.1.0"
 
@@ -258,6 +262,10 @@ version = "0.1.0"
 
 [[package]]
 name = "openmac-dect"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-dmx"
 version = "0.1.0"
 
 [[package]]
@@ -317,8 +325,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "openmac-ir"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-ism24"
 version = "0.1.0"
+
+[[package]]
+name = "openmac-loramesh"
+version = "0.1.0"
+dependencies = [
+ "openmac-crypto",
+]
+
+[[package]]
+name = "openmac-lorawan"
+version = "0.1.0"
+dependencies = [
+ "openmac-crypto",
+]
 
 [[package]]
 name = "openmac-lte"
@@ -329,11 +355,19 @@ name = "openmac-ntn"
 version = "0.1.0"
 
 [[package]]
+name = "openmac-pager"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-phy"
 version = "0.1.0"
 dependencies = [
  "openmac-idf-sys",
 ]
+
+[[package]]
+name = "openmac-radio"
+version = "0.1.0"
 
 [[package]]
 name = "openmac-rc"
@@ -349,6 +383,10 @@ dependencies = [
 
 [[package]]
 name = "openmac-sensing"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-sensors"
 version = "0.1.0"
 
 [[package]]

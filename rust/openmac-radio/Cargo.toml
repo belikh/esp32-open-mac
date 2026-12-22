@@ -1,0 +1,16 @@
+[package]
+name = "openmac-radio"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+# Off by default: gates every RF-radiating transmit path for lab use only.
+tx-lab = []
+
+[dependencies]
