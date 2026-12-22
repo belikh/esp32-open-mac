@@ -121,6 +121,23 @@ impl LteBandSpec {
     }
 }
 
+/// E-UTRA Band 38 TDD (`2570..=2620 MHz`) — native single-LO fit, no simultaneous duplexer needed.
+pub const BAND_38: LteBandSpec = LteBandSpec {
+    band: 38,
+    duplex: DuplexMode::Tdd,
+    dl_low_mhz: 2570,
+    dl_high_mhz: 2620,
+    ul_low_mhz: 2570,
+    ul_high_mhz: 2620,
+    dl_earfcn_offset: 37_750,
+    ul_earfcn_offset: 37_750,
+    esp32s3_dl_supported: true,
+    esp32s3_ul_supported: true,
+    requires_duplexer: false,
+    retune_delta_mhz: 0,
+    note: "Band 38 TDD sits inside the validated 2.0..=2.8 GHz RFPLL range; no simultaneous duplexer needed.",
+};
+
 /// E-UTRA Band 40 TDD (`2300..=2400 MHz`) — native single-LO fit, no simultaneous duplexer needed.
 pub const BAND_40: LteBandSpec = LteBandSpec {
     band: 40,
@@ -207,7 +224,7 @@ pub const BAND_3: LteBandSpec = LteBandSpec {
 };
 
 /// All band profiles described by `openmac-lte::ul`.
-pub const SUPPORTED_BANDS: &[LteBandSpec] = &[BAND_40, BAND_41, BAND_7, BAND_1, BAND_3];
+pub const SUPPORTED_BANDS: &[LteBandSpec] = &[BAND_38, BAND_40, BAND_41, BAND_7, BAND_1, BAND_3];
 
 /// Looks up a band profile by 3GPP E-UTRA band number.
 pub fn band_by_number(band: u8) -> Option<&'static LteBandSpec> {

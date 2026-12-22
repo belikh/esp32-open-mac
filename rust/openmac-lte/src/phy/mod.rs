@@ -15,6 +15,7 @@ pub mod fft;
 pub mod math;
 pub mod pbch;
 pub mod pdcch_pdsch;
+pub mod sync;
 pub mod turbo;
 pub mod viterbi;
 
@@ -46,12 +47,17 @@ pub use pdcch_pdsch::{
     demap_pdsch_llrs_4port_with_syms, demap_pdsch_llrs_with_syms, demap_qpsk_soft,
     dl_code_block_geometry, encode_dci_0, encode_dci_1a_duplex, encode_dci_bits,
     encode_dl_data_subframe, encode_dl_sib_subframe, encode_pcfich_symbols, encode_pdcch_dci,
-    encode_riv, lookup_tbs_bits, map_64qam_symbol, map_bits_to_symbols, mcs_to_mod_itbs_dl,
+    encode_riv, is_pdsch_excluded_re_duplex, lookup_tbs_bits, map_64qam_symbol,
+    map_bits_to_symbols, mcs_to_mod_itbs_dl,
     mcs_to_mod_itbs_ul, num_phich_groups, parse_dci_1a_duplex, parse_dci_bits, pcfich_c_init,
     pcfich_reg_starts, tdd_subframe_kind, Dci0Grant, DciFormat, DciGrant, DecodedDci,
     DlCodeBlockGeometry, Modulation, PdcchRegCoord, TddSubframeKind, TransportBlockMeta,
     CFI_CODEWORDS, DCI_1C_TBS_TABLE, P_RNTI, SI_RNTI, TBS_NPRB6_TABLE,
     TDD_DWPTS_SYMBOLS_NORMAL_CP,
+};
+pub use sync::{
+    encode_pbch_subframe0_duplex, encode_tdd_special_subframe, generate_pss_freq,
+    generate_sss_freq, inject_tdd_sync_into_grid, sss_m0_m1, PSS_ROOTS, SYNC_ACTIVE_SCS,
 };
 pub use turbo::{
     crc24_bits, crc24_bytes, crc24a_bits, crc24a_bytes, crc24b_bits, crc24b_bytes,

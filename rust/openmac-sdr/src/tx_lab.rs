@@ -11,9 +11,10 @@
 //!   `openmac_target_esp32s3`, and `target_arch = "xtensa"` are all active, and
 //!   [`dac_fire_banks`] / [`dac_fire_three_bank`] re-validate [`TxPermit`] and
 //!   SRAM bank reservation before touching any register.
-//! - This module contains no LTE uplink, PRACH, or cellular-attach transmit
-//!   functionality. It exists strictly for arbitrary baseband I/Q loopback and
-//!   authorised shielded-lab verification.
+//! - This module provides a protocol-agnostic baseband I/Q DAC HAL and planner.
+//!   It is used for arbitrary baseband I/Q loopback and `tx-lab`-gated
+//!   closed-bench (cabled or shielded) LTE TDD testing, strictly gated by
+//!   compile-time `tx-lab` and runtime [`TxPermit`].
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -1521,4 +1522,438 @@ pub unsafe fn dac_fire_three_bank(
 ) -> Result<(), SdrError> {
     let multi = MultiBankSchedule::from(*schedule);
     dac_fire_banks(freq_mhz, permit, &multi, saved_sram_usage)
+}
+
+impl BankSelect {
+    /// Next bank in the TDD rotation order `Bank2 -> Bank0 -> Bank1 -> Bank2`.
+    #[inline]
+    pub const fn next_tdd(self) -> Self {
+        match self {
+            BankSelect::Bank2 => BankSelect::Bank0,
+            BankSelect::Bank0 => BankSelect::Bank1,
+            BankSelect::Bank1 => BankSelect::Bank2,
+        }
+    }
+}
+
+/// Plans a 1-, 2-, or 3-bank `ccount` schedule paired with an explicit `start_bank`
+/// rotation (`start_bank -> next_tdd -> next_tdd`).
+pub fn plan_multi_bank_frame_with_start_bank(
+    counts: &[usize],
+    rate: TxRate,
+    cpu_mhz: u32,
+    now_cycle: u32,
+    target_cycle: u32,
+    seam_cycles: u32,
+    start_bank: BankSelect,
+) -> Result<(MultiBankSchedule, [BankSelect; 3]), SdrError> {
+    let sched = plan_multi_bank_frame_from(counts, rate, cpu_mhz, now_cycle, target_cycle, seam_cycles)?;
+    let b0 = start_bank;
+    let b1 = b0.next_tdd();
+    let b2 = b1.next_tdd();
+    Ok((sched, [b0, b1, b2]))
+}
+
+/// Number of slices in one `2.2146 ms` TDD `D + D + DwPTS` TX window (`88,583` ticks @ `40 MS/s`).
+pub const TDD_TX_SLICE_COUNT: usize = 7;
+
+/// One CP-aligned TX slice within a `D + D + DwPTS` half-frame window at `40 MS/s`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TddTxSlice {
+    /// Start tick at `40 MS/s` relative to window start (`0..88_583`).
+    pub start_tick_40m: usize,
+    /// Active DAC sample words written from the `5.00 MS/s` buffer.
+    pub active_words_40m: usize,
+    /// Trailing zero-tail words appended (only `4` on the final slice).
+    pub zero_tail_words: usize,
+    /// Total words programmed into the SRAM bank (`active + zero_tail <= TX_SAMPLES_MAX`).
+    pub bank_words: usize,
+    /// Gap (in `40 MS/s` ticks = `25 ns`) before this slice (`0` on slice 0, `14` = `350 ns` otherwise).
+    pub leading_seam_ticks: usize,
+    /// Assigned SRAM bank (`Bank2 -> Bank0 -> Bank1 -> ...`).
+    pub bank: BankSelect,
+}
+
+/// Exact 7-slice CP-aligned `D + D + DwPTS` TX plan with zero cumulative frame drift (`#6`).
+///
+/// Slice word counts: `[14_292, 14_277, 11_403, 14_278, 14_277, 11_403, 8_569 + 4 = 8_573]`.
+/// Every `14`-tick (`350 ns` = `84`-cycle @ `240 MHz`) re-arm seam lands inside the leading
+/// cyclic prefix of an OFDM symbol (`>= 4,337.5 ns` untouched CP remaining). No seam lands on
+/// `DwPTS` symbol `2` (TDD PSS) or `SF 0/5` symbol `13` (TDD SSS).
+pub fn plan_tdd_cp_aligned_slices(start_bank: BankSelect) -> [TddTxSlice; TDD_TX_SLICE_COUNT] {
+    const SPECS: [(usize, usize, usize, usize); TDD_TX_SLICE_COUNT] = [
+        (0, 14_292, 0, 0),       // SF_a Sym 0..=4
+        (14_306, 14_277, 0, 14), // seam in SF_a Sym 5 CP
+        (28_597, 11_403, 0, 14), // seam in SF_a Sym 10 CP; ends 40_000 (1.000 ms)
+        (40_014, 14_278, 0, 14), // seam in SF_b Sym 0 CP
+        (54_306, 14_277, 0, 14), // seam in SF_b Sym 5 CP
+        (68_597, 11_403, 0, 14), // seam in SF_b Sym 10 CP; ends 80_000 (2.000 ms)
+        (80_014, 8_569, 4, 14),  // seam in DwPTS Sym 0 CP; 4 zero-tail words
+    ];
+    let mut bank = start_bank;
+    let mut out = [TddTxSlice {
+        start_tick_40m: 0,
+        active_words_40m: 0,
+        zero_tail_words: 0,
+        bank_words: 0,
+        leading_seam_ticks: 0,
+        bank: start_bank,
+    }; TDD_TX_SLICE_COUNT];
+    let mut i = 0;
+    while i < TDD_TX_SLICE_COUNT {
+        let (start, active, tail, seam) = SPECS[i];
+        out[i] = TddTxSlice {
+            start_tick_40m: start,
+            active_words_40m: active,
+            zero_tail_words: tail,
+            bank_words: active + tail,
+            leading_seam_ticks: seam,
+            bank,
+        };
+        bank = bank.next_tdd();
+        i += 1;
+    }
+    out
+}
+
+/// 125-phase × 8-tap Q15 Kaiser-windowed sinc polyphase FIR (`beta = 4.5`, `fc = 0.44 * 1.92 MHz`)
+/// for exact `1.92 MS/s -> 5.00 MS/s` (`125:48`) rational resampling. Each phase sums to `32_768`.
+const POLYPHASE_125_48_Q15: [[i16; 8]; 125] = [
+    [480, -1571, 2970, 28825, 3839, -2762, 1384, -397],
+    [468, -1518, 2773, 28796, 4089, -2847, 1410, -403],
+    [456, -1465, 2578, 28761, 4342, -2931, 1436, -409],
+    [445, -1413, 2386, 28722, 4596, -3015, 1462, -415],
+    [433, -1361, 2197, 28677, 4854, -3099, 1487, -420],
+    [421, -1309, 2011, 28628, 5113, -3182, 1512, -426],
+    [409, -1257, 1827, 28573, 5376, -3265, 1536, -431],
+    [397, -1206, 1647, 28513, 5640, -3347, 1560, -436],
+    [385, -1155, 1469, 28448, 5907, -3429, 1584, -441],
+    [373, -1104, 1295, 28378, 6176, -3510, 1606, -446],
+    [362, -1054, 1123, 28303, 6445, -3590, 1629, -450],
+    [350, -1004, 954, 28223, 6718, -3669, 1650, -454],
+    [338, -954, 789, 28139, 6989, -3747, 1672, -458],
+    [327, -905, 626, 28049, 7266, -3825, 1692, -462],
+    [315, -856, 467, 27954, 7543, -3901, 1712, -466],
+    [304, -808, 310, 27855, 7822, -3977, 1731, -469],
+    [293, -760, 157, 27751, 8101, -4051, 1749, -472],
+    [282, -713, 7, 27642, 8382, -4124, 1767, -475],
+    [271, -666, -140, 27528, 8664, -4196, 1784, -477],
+    [260, -620, -284, 27410, 8948, -4267, 1800, -479],
+    [249, -574, -425, 27287, 9233, -4337, 1816, -481],
+    [238, -529, -563, 27160, 9519, -4405, 1831, -483],
+    [228, -485, -697, 27028, 9805, -4472, 1845, -484],
+    [218, -441, -829, 26891, 10093, -4537, 1858, -485],
+    [207, -398, -957, 26750, 10383, -4601, 1870, -486],
+    [197, -355, -1082, 26605, 10671, -4663, 1881, -486],
+    [187, -313, -1204, 26455, 10961, -4723, 1891, -486],
+    [178, -272, -1323, 26301, 11251, -4782, 1901, -486],
+    [168, -231, -1438, 26143, 11542, -4839, 1909, -486],
+    [159, -192, -1551, 25981, 11833, -4894, 1917, -485],
+    [150, -152, -1660, 25815, 12122, -4947, 1923, -483],
+    [141, -114, -1766, 25644, 12414, -4999, 1929, -481],
+    [132, -76, -1869, 25470, 12705, -5048, 1933, -479],
+    [123, -39, -1969, 25292, 12996, -5095, 1937, -477],
+    [115, -3, -2065, 25110, 13287, -5141, 1939, -474],
+    [106, 32, -2159, 24924, 13580, -5184, 1940, -471],
+    [98, 67, -2249, 24734, 13870, -5225, 1940, -467],
+    [90, 101, -2337, 24541, 14160, -5263, 1939, -463],
+    [83, 134, -2421, 24344, 14449, -5300, 1937, -458],
+    [75, 166, -2502, 24144, 14739, -5334, 1934, -454],
+    [68, 197, -2580, 23941, 15025, -5365, 1930, -448],
+    [61, 228, -2655, 23734, 15312, -5394, 1924, -442],
+    [54, 258, -2728, 23524, 15600, -5421, 1917, -436],
+    [47, 287, -2797, 23310, 15887, -5445, 1909, -430],
+    [41, 315, -2863, 23094, 16170, -5466, 1900, -423],
+    [34, 343, -2926, 22874, 16453, -5485, 1890, -415],
+    [28, 369, -2986, 22652, 16735, -5501, 1878, -407],
+    [22, 395, -3043, 22427, 17016, -5515, 1865, -399],
+    [17, 420, -3098, 22198, 17295, -5525, 1851, -390],
+    [11, 445, -3149, 21968, 17572, -5533, 1835, -381],
+    [6, 468, -3198, 21734, 17849, -5538, 1818, -371],
+    [1, 490, -3244, 21498, 18123, -5539, 1800, -361],
+    [-4, 512, -3287, 21260, 18394, -5538, 1781, -350],
+    [-9, 533, -3328, 21019, 18666, -5534, 1760, -339],
+    [-13, 553, -3365, 20776, 18933, -5527, 1738, -327],
+    [-18, 573, -3400, 20531, 19200, -5517, 1714, -315],
+    [-22, 591, -3433, 20283, 19464, -5503, 1690, -302],
+    [-26, 609, -3462, 20034, 19726, -5487, 1663, -289],
+    [-29, 626, -3490, 19783, 19985, -5467, 1636, -276],
+    [-33, 642, -3514, 19530, 20242, -5444, 1607, -262],
+    [-36, 657, -3536, 19275, 20496, -5418, 1577, -247],
+    [-39, 672, -3556, 19018, 20749, -5388, 1545, -233],
+    [-42, 686, -3573, 18760, 20997, -5356, 1513, -217],
+    [-46, 699, -3588, 18501, 21244, -5319, 1478, -201],
+    [-49, 711, -3600, 18240, 21488, -5280, 1443, -185],
+    [-53, 723, -3610, 17978, 21729, -5237, 1406, -168],
+    [-56, 734, -3618, 17715, 21967, -5191, 1368, -151],
+    [-60, 744, -3624, 17451, 22203, -5141, 1328, -133],
+    [-63, 753, -3627, 17186, 22435, -5088, 1287, -115],
+    [-67, 762, -3629, 16920, 22665, -5031, 1245, -97],
+    [-70, 770, -3628, 16654, 22890, -4971, 1201, -78],
+    [-73, 777, -3625, 16386, 23112, -4907, 1156, -58],
+    [-77, 784, -3620, 16118, 23331, -4840, 1110, -38],
+    [-80, 790, -3613, 15849, 23547, -4769, 1062, -18],
+    [-83, 795, -3604, 15580, 23758, -4694, 1013, 3],
+    [-86, 800, -3593, 15310, 23966, -4616, 963, 24],
+    [-89, 804, -3581, 15040, 24170, -4534, 912, 46],
+    [-92, 807, -3566, 14769, 24372, -4449, 859, 68],
+    [-95, 810, -3550, 14499, 24569, -4360, 805, 90],
+    [-98, 812, -3532, 14228, 24763, -4267, 749, 113],
+    [-101, 814, -3512, 13958, 24950, -4170, 693, 136],
+    [-103, 815, -3490, 13687, 25135, -4070, 635, 159],
+    [-106, 815, -3467, 13417, 25316, -3966, 576, 183],
+    [-109, 815, -3443, 13146, 25494, -3859, 516, 208],
+    [-111, 814, -3417, 12877, 25666, -3748, 455, 232],
+    [-114, 813, -3389, 12607, 25835, -3633, 392, 257],
+    [-116, 811, -3360, 12338, 25999, -3514, 328, 282],
+    [-118, 809, -3330, 12069, 26158, -3392, 264, 308],
+    [-121, 806, -3298, 11802, 26313, -3266, 198, 334],
+    [-123, 803, -3265, 11534, 26464, -3136, 131, 360],
+    [-125, 799, -3230, 11268, 26609, -3003, 63, 387],
+    [-127, 795, -3195, 11002, 26752, -2866, -6, 413],
+    [-129, 790, -3158, 10738, 26888, -2725, -76, 440],
+    [-131, 785, -3120, 10474, 27020, -2581, -147, 468],
+    [-133, 780, -3081, 10212, 27147, -2433, -219, 495],
+    [-134, 774, -3041, 9950, 27269, -2281, -292, 523],
+    [-136, 768, -3000, 9690, 27387, -2126, -366, 551],
+    [-138, 761, -2958, 9431, 27501, -1967, -441, 579],
+    [-139, 754, -2915, 9173, 27609, -1805, -516, 607],
+    [-141, 747, -2872, 8917, 27713, -1639, -593, 636],
+    [-142, 739, -2827, 8662, 27812, -1470, -670, 664],
+    [-144, 731, -2782, 8409, 27906, -1297, -748, 693],
+    [-145, 723, -2735, 8158, 27991, -1120, -826, 722],
+    [-146, 714, -2689, 7908, 28076, -940, -905, 750],
+    [-147, 706, -2641, 7660, 28153, -757, -985, 779],
+    [-148, 696, -2593, 7413, 28228, -571, -1066, 809],
+    [-149, 687, -2544, 7169, 28295, -381, -1147, 838],
+    [-150, 677, -2495, 6926, 28359, -188, -1228, 867],
+    [-151, 668, -2445, 6686, 28415, 9, -1310, 896],
+    [-151, 657, -2395, 6447, 28469, 209, -1393, 925],
+    [-152, 647, -2344, 6211, 28516, 412, -1476, 954],
+    [-153, 637, -2293, 5976, 28559, 618, -1559, 983],
+    [-153, 626, -2242, 5744, 28597, 827, -1643, 1012],
+    [-153, 615, -2190, 5514, 28629, 1039, -1727, 1041],
+    [-154, 604, -2138, 5287, 28655, 1255, -1811, 1070],
+    [-154, 593, -2086, 5062, 28678, 1473, -1896, 1098],
+    [-154, 582, -2034, 4839, 28694, 1694, -1980, 1127],
+    [-154, 571, -1981, 4618, 28705, 1919, -2065, 1155],
+    [-154, 559, -1929, 4401, 28712, 2146, -2150, 1183],
+    [-154, 548, -1876, 4185, 28713, 2375, -2234, 1211],
+    [-154, 536, -1823, 3972, 28709, 2608, -2319, 1239],
+    [-154, 524, -1770, 3762, 28700, 2843, -2404, 1267],
+    [-154, 512, -1717, 3555, 28686, 3081, -2489, 1294],
+    [-153, 501, -1664, 3350, 28665, 3321, -2573, 1321],
+    [-153, 489, -1612, 3148, 28642, 3564, -2657, 1347],
+];
+
+/// Exact rational `1.92 MS/s -> 5.00 MS/s` (`125:48`) polyphase FIR upsampler with mild ZOH
+/// droop pre-emphasis (`+0.17 dB` at band edge for downstream `×8` ZOH), `±511` clamp, and
+/// `IqSample::to_raw()` `u32` packing.
+///
+/// For `4,252` input samples (`D + D + DwPTS`), writes exact `ceil(4252 * 125 / 48) = 11,073`
+/// packed `u32` DAC words into `out_words` and returns the number of words written.
+pub fn resample_1p92m_to_5m_packed(
+    in_iq: &[(i16, i16)],
+    gain_q15: i32,
+    out_words: &mut [u32],
+) -> Result<usize, SdrError> {
+    if in_iq.is_empty() {
+        return Ok(0);
+    }
+    let out_len = (in_iq.len() * 125 + 47) / 48;
+    if out_words.len() < out_len {
+        return Err(SdrError::InvalidArg);
+    }
+    let in_len = in_iq.len() as isize;
+    for m in 0..out_len {
+        let num = m * 48;
+        let base_idx = (num / 125) as isize;
+        let phase = num % 125;
+        let taps = &POLYPHASE_125_48_Q15[phase];
+        let mut acc_i = 0i64;
+        let mut acc_q = 0i64;
+        for (k, &h) in taps.iter().enumerate() {
+            let idx = base_idx + (k as isize) - 3;
+            let (si, sq) = if idx >= 0 && idx < in_len {
+                in_iq[idx as usize]
+            } else {
+                (0, 0)
+            };
+            acc_i += (si as i64) * (h as i64);
+            acc_q += (sq as i64) * (h as i64);
+        }
+        // Apply gain_q15 and round back from Q15*Q15.
+        let gi = (((acc_i >> 15) * (gain_q15 as i64)) + (1 << 14)) >> 15;
+        let gq = (((acc_q >> 15) * (gain_q15 as i64)) + (1 << 14)) >> 15;
+        let ci = gi.clamp(-511, 511) as i16;
+        let cq = gq.clamp(-511, 511) as i16;
+        out_words[m] = IqSample { i: ci, q: cq, gain: 0 }.to_raw();
+    }
+    Ok(out_len)
+}
+
+/// Expands `5.00 MS/s` packed DAC words into a `40.00 MS/s` SRAM bank slice via exact `×8`
+/// zero-order hold, returning the number of `40 MS/s` words written.
+pub fn expand_5m_to_40m_bank_zoh8(
+    in_5m: &[u32],
+    start_tick_40m: usize,
+    active_words_40m: usize,
+    zero_tail_words: usize,
+    out_bank: &mut [u32],
+) -> Result<usize, SdrError> {
+    let total = active_words_40m + zero_tail_words;
+    if total > out_bank.len() {
+        return Err(SdrError::InvalidArg);
+    }
+    let len_5m = in_5m.len();
+    for j in 0..active_words_40m {
+        let src_idx = (start_tick_40m + j) >> 3;
+        out_bank[j] = if src_idx < len_5m { in_5m[src_idx] } else { 0 };
+    }
+    for j in active_words_40m..total {
+        out_bank[j] = 0;
+    }
+    Ok(total)
+}
+
+/// Single-LO TDD radio session state and `ccount` telemetry (`tx_lab`-gated MMIO on Xtensa).
+#[derive(Clone, Copy, Debug)]
+pub struct TddRadioSession {
+    /// Locked RF centre frequency in MHz (`2000..=2800 MHz`, single-LO TDD).
+    pub freq_mhz: u32,
+    /// Power ladder step (clamped by [`clamp_power_step`] and hard-capped at `6` on bench builds).
+    pub power_step: usize,
+    /// Whether the session is currently in TX mode (`false` = RX mode).
+    pub in_tx_mode: bool,
+    /// Last measured `TX -> RX` switch duration in CPU cycles.
+    pub last_tx_to_rx_cycles: u32,
+    /// Last measured `RX -> TX` switch duration in CPU cycles.
+    pub last_rx_to_tx_cycles: u32,
+    /// Total TDD TX windows emitted.
+    pub tx_windows: u64,
+    /// Total TDD UL RX windows captured.
+    pub rx_windows: u64,
+}
+
+/// Hard bench power-step ceiling (`-53 qdB`, `#16` / `#14`).
+pub const TX_BENCH_MAX_POWER_STEP: usize = 6;
+
+impl TddRadioSession {
+    /// Opens a single-LO TDD session after validating `freq_mhz` and `permit`.
+    pub fn open(freq_mhz: u32, requested_power_step: usize, permit: &TxPermit) -> Result<Self, SdrError> {
+        validate_tx_permit(freq_mhz, permit)?;
+        let clamped = clamp_power_step(requested_power_step, permit).min(TX_BENCH_MAX_POWER_STEP);
+        Ok(Self {
+            freq_mhz,
+            power_step: clamped,
+            in_tx_mode: false,
+            last_tx_to_rx_cycles: 0,
+            last_rx_to_tx_cycles: 0,
+            tx_windows: 0,
+            rx_windows: 0,
+        })
+    }
+
+    /// Switches radio path from RX to TX, recording `ccount` elapsed cycles.
+    /// Placed in IRAM on ESP32-S3 Xtensa so flash cache misses cannot blow the `87.5 µs` guard.
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1"
+    )]
+    #[inline]
+    pub fn tdd_switch_to_tx(&mut self, permit: &TxPermit) -> Result<u32, SdrError> {
+        validate_tx_permit(self.freq_mhz, permit)?;
+        let t0 = read_ccount();
+        #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
+        unsafe {
+            crate::regs::write32(DAC_TRIG_REG, 0);
+            // Enable TX path using existing documented PHY/PBUS sequence in openmac-phy.
+            let _ = openmac_phy::pbus_debugmode();
+        }
+        self.in_tx_mode = true;
+        let dt = read_ccount().wrapping_sub(t0);
+        self.last_rx_to_tx_cycles = dt;
+        Ok(dt)
+    }
+
+    /// Switches radio path from TX to RX, recording `ccount` elapsed cycles.
+    /// Placed in IRAM on ESP32-S3 Xtensa.
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1"
+    )]
+    #[inline]
+    pub fn tdd_switch_to_rx(&mut self) -> u32 {
+        let t0 = read_ccount();
+        #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
+        unsafe {
+            crate::regs::write32(DAC_TRIG_REG, 0);
+            let _ = openmac_phy::pbus_workmode();
+        }
+        self.in_tx_mode = false;
+        let dt = read_ccount().wrapping_sub(t0);
+        self.last_tx_to_rx_cycles = dt;
+        dt
+    }
+
+    /// Validates permit & abort flag before streaming one `D + D + DwPTS` TDD TX window.
+    ///
+    /// On ESP32-S3 (`tx-lab` + Xtensa), expands the `11,073`-word `5.00 MS/s` buffer across the
+    /// 7-slice CP-aligned plan into SRAM banks (`Bank2 -> Bank0 -> Bank1`) and fires via
+    /// [`dac_fire_banks`].
+    pub fn dac_stream_tdd_window(
+        &mut self,
+        words_5m: &[u32],
+        permit: &TxPermit,
+    ) -> Result<[TddTxSlice; TDD_TX_SLICE_COUNT], SdrError> {
+        validate_tx_permit(self.freq_mhz, permit)?;
+        if tx_abort_requested() {
+            tx_stats().record_abort();
+            return Err(SdrError::TxForbidden);
+        }
+        if words_5m.len() < 11_073 {
+            return Err(SdrError::InvalidArg);
+        }
+        let slices = plan_tdd_cp_aligned_slices(BankSelect::Bank2);
+        #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
+        unsafe {
+            let mut bank_words = [0u32; TX_SAMPLES_MAX];
+            for s in &slices {
+                if tx_abort_requested() {
+                    tx_stats().record_abort();
+                    return Err(SdrError::TxForbidden);
+                }
+                let n = expand_5m_to_40m_bank_zoh8(
+                    words_5m,
+                    s.start_tick_40m,
+                    s.active_words_40m,
+                    s.zero_tail_words,
+                    &mut bank_words[..s.bank_words],
+                )?;
+                let target = read_ccount().wrapping_add(240 * 25);
+                dac_fire_banks(
+                    &[&bank_words[..n]],
+                    TxRate::Msps40,
+                    self.freq_mhz,
+                    self.power_step,
+                    permit,
+                    target,
+                    TX_DEFAULT_SEAM_CYCLES,
+                )?;
+            }
+        }
+        self.tx_windows = self.tx_windows.wrapping_add(1);
+        tx_stats().record_attempt();
+        Ok(slices)
+    }
+
+    /// Host/runtime bookkeeping entry point for capturing one `1.975 ms` UL window (`3,792`
+    /// samples at `1.92 MS/s`). Hardware capture uses the 4-chunk ping-pong path in `capture.rs`.
+    pub fn tdd_capture_ul_window_1p92m(&mut self, out_samples: &mut [IqSample]) -> Result<usize, SdrError> {
+        if out_samples.len() < 3_792 {
+            return Err(SdrError::InvalidArg);
+        }
+        self.rx_windows = self.rx_windows.wrapping_add(1);
+        Ok(3_792)
+    }
 }

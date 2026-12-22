@@ -33,8 +33,14 @@ const FULL_SCALE_SQ: u64 = 512 * 512;
 const MAX_PSS_CANDIDATES: usize = 8;
 /// Minimum sample separation between distinct PSS candidate peaks.
 const PEAK_SUPPRESS_RADIUS: usize = 16;
-/// Coarse CFO bin offsets (Hz) covering `±54 kHz` with `<= 18 kHz` residual.
+/// Coarse CFO bin offsets (Hz) covering `±54 kHz` with `<= 18 kHz` residual (default 3-bin grid).
 const COARSE_CFO_BINS_HZ: [i32; 3] = [-32_000, 0, 32_000];
+/// Dense 13-bin coarse CFO grid (`8 kHz` spacing, `±4.0 kHz` max midpoint residual, covering
+/// `±52 kHz`, per TDD `R5` specification).
+pub const COARSE_CFO_BINS_13_HZ: [i32; 13] = [
+    -48_000, -40_000, -32_000, -24_000, -16_000, -8_000, 0, 8_000, 16_000, 24_000, 32_000, 40_000,
+    48_000,
+];
 /// Maximum refined CFO clamp (Hz).
 const MAX_REFINED_CFO_HZ: i32 = 60_000;
 
@@ -386,11 +392,13 @@ pub fn scan_lte_burst(
 }
 
 #[derive(Clone, Copy, Default)]
-struct PssCandidate {
-    idx: usize,
-    nid2: u8,
-    coarse_cfo_hz: i32,
-    score_x10k: u32,
+/// Coarse PSS candidate peak emitted by [`find_pss_candidates_13bin`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct PssCandidate {
+    pub idx: usize,
+    pub nid2: u8,
+    pub coarse_cfo_hz: i32,
+    pub score_x10k: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -668,11 +676,43 @@ fn find_pss_candidates(
     cands: &mut [PssCandidate; MAX_PSS_CANDIDATES],
     num_cands: &mut usize,
 ) -> PssPeakSummary {
+    find_pss_candidates_with_bins(samples, mean_i, mean_q, max_cands, cands, num_cands, &COARSE_CFO_BINS_HZ)
+}
+
+/// Dense 13-bin (`8 kHz` step, `±48 kHz`) PSS candidate search per TDD `R5`.
+pub fn find_pss_candidates_13bin(
+    samples: &[IqSample],
+    mean_i: i32,
+    mean_q: i32,
+    max_cands: usize,
+    cands: &mut [PssCandidate; MAX_PSS_CANDIDATES],
+    num_cands: &mut usize,
+) -> PssPeakSummary {
+    find_pss_candidates_with_bins(
+        samples,
+        mean_i,
+        mean_q,
+        max_cands,
+        cands,
+        num_cands,
+        &COARSE_CFO_BINS_13_HZ,
+    )
+}
+
+fn find_pss_candidates_with_bins(
+    samples: &[IqSample],
+    mean_i: i32,
+    mean_q: i32,
+    max_cands: usize,
+    cands: &mut [PssCandidate; MAX_PSS_CANDIDATES],
+    num_cands: &mut usize,
+    cfo_bins: &[i32],
+) -> PssPeakSummary {
     let last_start = samples.len() - PSS_FFT_LEN;
     let mut best_peak = PssPeakSummary::default();
     // Reuse a single shifted PSS template buffer (512 B stack, zero heap).
     let mut tmpl = [(0i16, 0i16); PSS_FFT_LEN];
-    for &df in &COARSE_CFO_BINS_HZ {
+    for &df in cfo_bins {
         for nid2 in 0..NID2_COUNT {
             build_shifted_pss_template_into(nid2, df, &mut tmpl);
             let mut tmpl_e: u64 = 0;

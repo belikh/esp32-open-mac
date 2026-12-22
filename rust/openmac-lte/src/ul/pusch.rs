@@ -63,6 +63,33 @@ pub const fn pusch_data_symbols_per_subframe(cp: CyclicPrefix) -> usize {
     cp.symbols_per_subframe() - 2
 }
 
+/// Returns `true` if PUSCH in `subframe` with allocation `[prb_start..prb_start + prb_len)` must
+/// omit its last SC-FDMA symbol (`N_SRS = 1`, 3GPP TS 36.211 §5.3.4 / TS 36.212 §5.2.2.6).
+///
+/// Under `srs-SubframeConfig = sc2` (`2`, TS 36.211 Table 5.5.3.3-2), only normal UL subframes
+/// `3` and `8` are cell-specific SRS subframes, and under `srs-BandwidthConfig = bw7` (`C_SRS = 7`,
+/// Table 5.5.3.2-1 on `N_RB^UL = 6`), the cell-specific SRS region is `PRB 1..=4`.
+#[inline]
+pub const fn pusch_srs_shortened(
+    subframe: u8,
+    prb_start: usize,
+    prb_len: usize,
+    srs_subframe_cfg: u8,
+) -> bool {
+    srs_subframe_cfg == 2
+        && (subframe == 3 || subframe == 8)
+        && prb_len > 0
+        && prb_start < 5
+        && prb_start + prb_len > 1
+}
+
+/// Returns the number of data SC-FDMA symbols, subtracting 1 when SRS-shortened (`N_SRS = 1`).
+#[inline]
+pub const fn pusch_data_symbols_with_srs(cp: CyclicPrefix, shortened_srs: bool) -> usize {
+    let base = pusch_data_symbols_per_subframe(cp);
+    if shortened_srs { base - 1 } else { base }
+}
+
 /// Returns the number of Turbo code blocks `C` required for transport block length `tb_bit_len`.
 #[inline]
 pub const fn pusch_code_block_count(tb_bit_len: usize) -> usize {
@@ -127,7 +154,14 @@ impl PuschConfig {
     /// Total coded bits fitting into the allocated subframe REs.
     #[inline]
     pub const fn coded_bit_len(&self) -> usize {
-        pusch_data_symbols_per_subframe(self.cp)
+        self.coded_bit_len_with_srs(false)
+    }
+
+    /// Total coded bits fitting into the allocated subframe REs, accounting for `N_SRS = 1`
+    /// symbol-13 shortening (3GPP TS 36.211 §5.3.4).
+    #[inline]
+    pub const fn coded_bit_len_with_srs(&self, shortened_srs: bool) -> usize {
+        pusch_data_symbols_with_srs(self.cp, shortened_srs)
             * (self.prb_len * N_SC_RB)
             * self.modulation.bits_per_symbol()
     }
@@ -278,12 +312,39 @@ pub fn pusch_tx_subframe(
     out_samples: &mut [Complex32],
     permit: &TxPermitToken,
 ) -> LteResult<usize> {
+    pusch_tx_subframe_inner(cfg, tb_bytes, false, scratch, out_samples, permit)
+}
+
+/// Synthesises an SRS-shortened PUSCH subframe (`N_SRS = 1`, omitting symbol 13, 11 data symbols
+/// for Normal CP) per 3GPP TS 36.211 §5.3.4.
+///
+/// Strictly gated behind `tx-lab` / `cfg(test)` and requires [`TxPermitToken`].
+#[cfg(any(test, feature = "tx-lab"))]
+pub fn pusch_tx_subframe_shortened(
+    cfg: &PuschConfig,
+    tb_bytes: &[u8],
+    scratch: &mut PuschTxScratch<'_>,
+    out_samples: &mut [Complex32],
+    permit: &TxPermitToken,
+) -> LteResult<usize> {
+    pusch_tx_subframe_inner(cfg, tb_bytes, true, scratch, out_samples, permit)
+}
+
+#[cfg(any(test, feature = "tx-lab"))]
+fn pusch_tx_subframe_inner(
+    cfg: &PuschConfig,
+    tb_bytes: &[u8],
+    shortened_srs: bool,
+    scratch: &mut PuschTxScratch<'_>,
+    out_samples: &mut [Complex32],
+    permit: &TxPermitToken,
+) -> LteResult<usize> {
     cfg.validate()?;
     let n_sc_full = cfg.n_rb_ul * N_SC_RB;
     let m_sc = cfg.prb_len * N_SC_RB;
     let n_sym_sf = cfg.cp.symbols_per_subframe();
     let total_samples = cfg.cp.subframe_samples(cfg.n_fft);
-    let coded_len = cfg.coded_bit_len();
+    let coded_len = cfg.coded_bit_len_with_srs(shortened_srs);
     let b_total = cfg.tb_bit_len + 24;
 
     if out_samples.len() < total_samples {
@@ -356,7 +417,8 @@ pub fn pusch_tx_subframe(
     // Gold scrambling (TS 36.211 §5.3.1), QPSK/16QAM mapping, DFT transform precoding,
     // and SC-FDMA modulation (+ UL DM-RS).
     let mut gold = GoldSeq::new(pusch_c_init(cfg.n_rnti, 0, cfg.subframe_idx * 2, cfg.n_id_cell));
-    let c_mux = pusch_data_symbols_per_subframe(cfg.cp);
+    let c_mux = pusch_data_symbols_with_srs(cfg.cp, shortened_srs);
+    let active_syms = if shortened_srs { n_sym_sf - 1 } else { n_sym_sf };
     let dmrs_syms = pusch_dmrs_symbols(cfg.cp);
     let n_sym_slot = cfg.cp.symbols_per_slot();
     let k_start = cfg.prb_start * N_SC_RB;
@@ -367,6 +429,14 @@ pub fn pusch_tx_subframe(
         let slot_rel = sym / n_sym_slot;
         let sym_in_slot = sym % n_sym_slot;
         let cp_len = cfg.cp.cp_len(cfg.n_fft, sym_in_slot);
+
+        if sym >= active_syms {
+            for s in out_samples[sample_off..sample_off + cp_len + cfg.n_fft].iter_mut() {
+                *s = Complex32::ZERO;
+            }
+            sample_off += cp_len + cfg.n_fft;
+            continue;
+        }
 
         for x in scratch.full_sc[..n_sc_full].iter_mut() {
             *x = Complex32::ZERO;
@@ -477,12 +547,37 @@ pub fn pusch_rx_llrs(
     equaliser: PuschEqualiser,
     scratch: &mut PuschScratch<'_>,
 ) -> LteResult<(usize, f32, f32)> {
+    pusch_rx_llrs_inner(cfg, rx_samples, false, equaliser, scratch)
+}
+
+/// SRS-shortened variant of [`pusch_rx_llrs`] (`N_SRS = 1`, omitting symbol 13).
+pub fn pusch_rx_llrs_shortened(
+    cfg: &PuschConfig,
+    rx_samples: &[Complex32],
+    equaliser: PuschEqualiser,
+    scratch: &mut PuschScratch<'_>,
+) -> LteResult<(usize, f32, f32)> {
+    pusch_rx_llrs_inner(cfg, rx_samples, true, equaliser, scratch)
+}
+
+fn pusch_rx_llrs_inner(
+    cfg: &PuschConfig,
+    rx_samples: &[Complex32],
+    shortened_srs: bool,
+    equaliser: PuschEqualiser,
+    scratch: &mut PuschScratch<'_>,
+) -> LteResult<(usize, f32, f32)> {
     cfg.validate()?;
     let n_sc_full = cfg.n_rb_ul * N_SC_RB;
     let m_sc = cfg.prb_len * N_SC_RB;
     let n_sym_sf = cfg.cp.symbols_per_subframe();
-    let total_samples = cfg.cp.subframe_samples(cfg.n_fft);
-    let coded_len = cfg.coded_bit_len();
+    let total_samples = if shortened_srs {
+        let last_cp = cfg.cp.cp_len(cfg.n_fft, cfg.cp.symbols_per_slot() - 1);
+        cfg.cp.subframe_samples(cfg.n_fft) - (last_cp + cfg.n_fft)
+    } else {
+        cfg.cp.subframe_samples(cfg.n_fft)
+    };
+    let coded_len = cfg.coded_bit_len_with_srs(shortened_srs);
 
     if rx_samples.len() < total_samples {
         return Err(LteError::BufferTooShort);
@@ -577,12 +672,13 @@ pub fn pusch_rx_llrs(
 
     // Pass 2: equalise, IDFT-deprecode, demap soft LLRs, descramble, and channel deinterleave.
     let mut gold = GoldSeq::new(pusch_c_init(cfg.n_rnti, 0, cfg.subframe_idx * 2, cfg.n_id_cell));
-    let c_mux = pusch_data_symbols_per_subframe(cfg.cp);
+    let c_mux = pusch_data_symbols_with_srs(cfg.cp, shortened_srs);
+    let active_syms = if shortened_srs { n_sym_sf - 1 } else { n_sym_sf };
     let span = (dmrs_syms[1] - dmrs_syms[0]) as f32;
     let mut sample_off = 0usize;
     let mut data_col = 0usize;
 
-    for sym in 0..n_sym_sf {
+    for sym in 0..active_syms {
         let cp_len = cfg.cp.cp_len(cfg.n_fft, sym % n_sym_slot);
         if sym == dmrs_syms[0] || sym == dmrs_syms[1] {
             sample_off += cp_len + cfg.n_fft;
@@ -680,8 +776,39 @@ pub fn pusch_rx_subframe_soft(
     turbo_scratch: &mut TurboScratch<'_>,
     out_tb_bytes: &mut [u8],
 ) -> LteResult<PuschRxResult> {
+    pusch_rx_subframe_soft_inner(
+        cfg,
+        false,
+        llrs,
+        turbo_cfg,
+        snr_db,
+        noise_var,
+        s0,
+        s1,
+        s2,
+        cb_bits,
+        turbo_scratch,
+        out_tb_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pusch_rx_subframe_soft_inner(
+    cfg: &PuschConfig,
+    shortened_srs: bool,
+    llrs: &[f32],
+    turbo_cfg: TurboConfig,
+    snr_db: f32,
+    noise_var: f32,
+    s0: &mut [f32],
+    s1: &mut [f32],
+    s2: &mut [f32],
+    cb_bits: &mut [u8],
+    turbo_scratch: &mut TurboScratch<'_>,
+    out_tb_bytes: &mut [u8],
+) -> LteResult<PuschRxResult> {
     cfg.validate()?;
-    let coded_len = cfg.coded_bit_len();
+    let coded_len = cfg.coded_bit_len_with_srs(shortened_srs);
     if llrs.len() < coded_len {
         return Err(LteError::BufferTooShort);
     }
@@ -788,6 +915,33 @@ pub fn pusch_rx_subframe(
     let (coded_len, snr_db, noise_var) = pusch_rx_llrs(cfg, rx_samples, equaliser, scratch)?;
     pusch_rx_subframe_soft(
         cfg,
+        &scratch.llrs[..coded_len],
+        turbo_cfg,
+        snr_db,
+        noise_var,
+        scratch.s0,
+        scratch.s1,
+        scratch.s2,
+        scratch.cb_bits,
+        &mut scratch.turbo,
+        out_tb_bytes,
+    )
+}
+
+/// Full end-to-end SRS-shortened PUSCH subframe receiver (`N_SRS = 1`, omitting symbol 13).
+pub fn pusch_rx_subframe_shortened(
+    cfg: &PuschConfig,
+    rx_samples: &[Complex32],
+    equaliser: PuschEqualiser,
+    turbo_cfg: TurboConfig,
+    scratch: &mut PuschScratch<'_>,
+    out_tb_bytes: &mut [u8],
+) -> LteResult<PuschRxResult> {
+    let (coded_len, snr_db, noise_var) =
+        pusch_rx_llrs_shortened(cfg, rx_samples, equaliser, scratch)?;
+    pusch_rx_subframe_soft_inner(
+        cfg,
+        true,
         &scratch.llrs[..coded_len],
         turbo_cfg,
         snr_db,

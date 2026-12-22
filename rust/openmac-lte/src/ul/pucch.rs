@@ -20,6 +20,28 @@ use crate::{LteError, LteResult};
 
 /// Normal-CP data symbol indices within each `7`-symbol slot for PUCCH Format `1/1a/1b`.
 pub const PUCCH_F1_DATA_SYMS_NORMAL: [usize; 4] = [0, 1, 5, 6];
+/// PUCCH Format `1 / 1a / 1b` data symbol positions in the shortened second slot (`N_SF,1 = 3`,
+/// symbol `6` of slot 1 / subframe symbol `13` omitted per 3GPP TS 36.211 §5.4.1).
+pub const PUCCH_F1_DATA_SYMS_SHORTENED: [usize; 3] = [0, 1, 5];
+/// Orthogonal sequences `w(m)` for `N_SF^PUCCH = 3` (3GPP TS 36.211 Table 5.4.1-3):
+/// `[1, 1, 1]`, `[1, e^{j2pi/3}, e^{j4pi/3}]`, `[1, e^{j4pi/3}, e^{j2pi/3}]`.
+pub const W_OC_3: [[Complex32; 3]; 3] = [
+    [
+        Complex32::new(1.0, 0.0),
+        Complex32::new(1.0, 0.0),
+        Complex32::new(1.0, 0.0),
+    ],
+    [
+        Complex32::new(1.0, 0.0),
+        Complex32::new(-0.5, 0.866_025_4),
+        Complex32::new(-0.5, -0.866_025_4),
+    ],
+    [
+        Complex32::new(1.0, 0.0),
+        Complex32::new(-0.5, -0.866_025_4),
+        Complex32::new(-0.5, 0.866_025_4),
+    ],
+];
 /// Normal-CP DM-RS symbol indices within each `7`-symbol slot for PUCCH Format `1/1a/1b`.
 pub const PUCCH_F1_DMRS_SYMS_NORMAL: [usize; 3] = [2, 3, 4];
 
@@ -442,6 +464,187 @@ pub fn detect_pucch_format1(
         },
         PucchFormat::Format1b => {
             // Table 5.4.1-1: (0,0)->+1, (0,1)->-j, (1,0)->+j, (1,1)->-1.
+            if d_norm.re.abs() >= d_norm.im.abs() {
+                PucchPayload::Format1b {
+                    ack0: d_norm.re < 0.0,
+                    ack1: d_norm.re < 0.0,
+                }
+            } else {
+                PucchPayload::Format1b {
+                    ack0: d_norm.im >= 0.0,
+                    ack1: d_norm.im < 0.0,
+                }
+            }
+        }
+        PucchFormat::Format2 => return Err(LteError::InvalidArg),
+    };
+
+    Ok(PucchRxResult {
+        payload,
+        snr_db,
+        metric: data_energy,
+    })
+}
+
+/// Writes one shortened `1.0 ms` subframe (`N_SF,0 = 4`, `N_SF,1 = 3`, symbol 13 blank) for
+/// PUCCH Format `1/1a/1b` per 3GPP TS 36.211 §5.4.1 Table 5.4.1-3.
+#[cfg(any(test, feature = "tx-lab"))]
+pub fn modulate_pucch_format1_grid_shortened(
+    cfg: &PucchFormat1Config,
+    payload: PucchPayload,
+    out_grid: &mut [Complex32; 14 * N_SC_RB],
+    _permit: &TxPermitToken,
+) -> LteResult<()> {
+    let d0 = format1_symbol_value(payload)?;
+    for x in out_grid.iter_mut() {
+        *x = Complex32::ZERO;
+    }
+    if matches!(payload, PucchPayload::Format1 { sr: false }) {
+        return Ok(());
+    }
+
+    let w_data_s0 = W_OC_4[(cfg.n_oc % 3) as usize];
+    let w_data_s1 = W_OC_3[(cfg.n_oc % 3) as usize];
+    let w_rs = format1_dmrs_oc(cfg.n_oc);
+
+    for slot_rel in 0..2usize {
+        let slot_idx = cfg.subframe_idx * 2 + slot_rel as u8;
+        let sym_base = slot_rel * 7;
+        let (u, v) = ul_dmrs_group_u_v(
+            cfg.n_id_cell,
+            slot_idx,
+            0,
+            cfg.group_hopping,
+            cfg.seq_hopping,
+            1,
+        );
+        let mut base = [Complex32::ZERO; N_SC_RB];
+        ul_dmrs_base_seq(1, u, v, &mut base)?;
+
+        if slot_rel == 0 {
+            for (m, &sym_in_slot) in PUCCH_F1_DATA_SYMS_NORMAL.iter().enumerate() {
+                let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
+                let row = (sym_base + sym_in_slot) * N_SC_RB;
+                for n in 0..N_SC_RB {
+                    let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                    out_grid[row + n] = shifted * d0.scale(w_data_s0[m]);
+                }
+            }
+        } else {
+            for (m, &sym_in_slot) in PUCCH_F1_DATA_SYMS_SHORTENED.iter().enumerate() {
+                let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
+                let row = (sym_base + sym_in_slot) * N_SC_RB;
+                for n in 0..N_SC_RB {
+                    let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                    out_grid[row + n] = shifted * d0 * w_data_s1[m];
+                }
+            }
+        }
+        for (m, &sym_in_slot) in PUCCH_F1_DMRS_SYMS_NORMAL.iter().enumerate() {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
+            let row = (sym_base + sym_in_slot) * N_SC_RB;
+            for n in 0..N_SC_RB {
+                let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                out_grid[row + n] = shifted * w_rs[m];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Detects shortened PUCCH Format `1`, `1a`, or `1b` (`N_SF,0 = 4`, `N_SF,1 = 3`, symbol 13 blank).
+pub fn detect_pucch_format1_shortened(
+    cfg: &PucchFormat1Config,
+    rx_grid: &[Complex32; 14 * N_SC_RB],
+    sr_threshold_db: f32,
+) -> LteResult<PucchRxResult> {
+    let w_data_s0 = W_OC_4[(cfg.n_oc % 3) as usize];
+    let w_data_s1 = W_OC_3[(cfg.n_oc % 3) as usize];
+    let w_rs = format1_dmrs_oc(cfg.n_oc);
+
+    let mut d_acc = Complex32::ZERO;
+    let mut sig_power = 0.0f32;
+    let mut noise_power = 0.0f32;
+    let mut noise_count = 0usize;
+
+    for slot_rel in 0..2usize {
+        let slot_idx = cfg.subframe_idx * 2 + slot_rel as u8;
+        let sym_base = slot_rel * 7;
+        let (u, v) = ul_dmrs_group_u_v(
+            cfg.n_id_cell,
+            slot_idx,
+            0,
+            cfg.group_hopping,
+            cfg.seq_hopping,
+            1,
+        );
+        let mut base = [Complex32::ZERO; N_SC_RB];
+        ul_dmrs_base_seq(1, u, v, &mut base)?;
+
+        let mut h_est = Complex32::ZERO;
+        let mut rs_samples = [Complex32::ZERO; 3];
+        for (m, &sym_in_slot) in PUCCH_F1_DMRS_SYMS_NORMAL.iter().enumerate() {
+            let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
+            let row = (sym_base + sym_in_slot) * N_SC_RB;
+            let mut corr = Complex32::ZERO;
+            for n in 0..N_SC_RB {
+                let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                corr += rx_grid[row + n] * shifted.conj();
+            }
+            let despread = corr.scale(1.0 / (N_SC_RB as f32)) * w_rs[m].conj();
+            rs_samples[m] = despread;
+            h_est += despread;
+        }
+        h_est = h_est.scale(1.0 / 3.0);
+        for &s in &rs_samples {
+            noise_power += (s - h_est).norm_sq();
+            noise_count += 1;
+        }
+        sig_power += h_est.norm_sq();
+
+        let mut data_est = Complex32::ZERO;
+        if slot_rel == 0 {
+            for (m, &sym_in_slot) in PUCCH_F1_DATA_SYMS_NORMAL.iter().enumerate() {
+                let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
+                let row = (sym_base + sym_in_slot) * N_SC_RB;
+                let mut corr = Complex32::ZERO;
+                for n in 0..N_SC_RB {
+                    let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                    corr += rx_grid[row + n] * shifted.conj();
+                }
+                data_est += corr.scale(w_data_s0[m] / (N_SC_RB as f32));
+            }
+            data_est = data_est.scale(0.25);
+        } else {
+            for (m, &sym_in_slot) in PUCCH_F1_DATA_SYMS_SHORTENED.iter().enumerate() {
+                let alpha = pucch_symbol_alpha(cfg.n_id_cell, slot_idx, sym_in_slot, cfg.n_cs);
+                let row = (sym_base + sym_in_slot) * N_SC_RB;
+                let mut corr = Complex32::ZERO;
+                for n in 0..N_SC_RB {
+                    let shifted = base[n] * Complex32::from_polar(1.0, alpha * (n as f32));
+                    corr += rx_grid[row + n] * shifted.conj();
+                }
+                data_est += corr.scale(1.0 / (N_SC_RB as f32)) * w_data_s1[m].conj();
+            }
+            data_est = data_est.scale(1.0 / 3.0);
+        }
+        d_acc += data_est * h_est.conj();
+    }
+
+    let h_avg = max_f32(sig_power * 0.5, 1.0e-9);
+    let n_var = max_f32(noise_power / (noise_count.max(1) as f32), 1.0e-9);
+    let d_norm = d_acc.scale(0.5 / h_avg);
+    let data_energy = d_norm.norm_sq();
+    let snr_db = 10.0 * log10_f32(max_f32((h_avg * data_energy) / n_var, 1.0e-6));
+
+    let payload = match cfg.format {
+        PucchFormat::Format1 => PucchPayload::Format1 {
+            sr: snr_db >= sr_threshold_db && d_norm.norm() > 0.25,
+        },
+        PucchFormat::Format1a => PucchPayload::Format1a {
+            ack0: d_norm.re < 0.0,
+        },
+        PucchFormat::Format1b => {
             if d_norm.re.abs() >= d_norm.im.abs() {
                 PucchPayload::Format1b {
                     ack0: d_norm.re < 0.0,
