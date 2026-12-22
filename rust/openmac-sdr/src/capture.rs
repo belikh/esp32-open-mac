@@ -2032,9 +2032,67 @@ static CUBIC_24_25_Q15: [[i16; 4]; 24] = [
     [-27, 793, 32629, -627],
 ];
 
+/// 16-byte-aligned deinterleaved PIE SIMD table for `CUBIC_24_25_Q15` (`.dram0.data`).
+#[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
+#[repr(C, align(16))]
+struct PieCubicTable([[i16; 8]; 48]);
+
+#[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
+#[cfg_attr(target_arch = "xtensa", link_section = ".dram0.data")]
+static CUBIC_24_25_PIE_Q15: PieCubicTable = PieCubicTable([
+    [0, 0, 32767, 0, 0, 0, 0, 0],
+    [0, 0, 0, 32767, 0, 0, 0, 0],
+    [-627, 0, 32629, 0, 793, 0, -27, 0],
+    [0, -627, 0, 32629, 0, 793, 0, -27],
+    [-1147, 0, 32227, 0, 1792, 0, -104, 0],
+    [0, -1147, 0, 32227, 0, 1792, 0, -104],
+    [-1568, 0, 31584, 0, 2976, 0, -224, 0],
+    [0, -1568, 0, 31584, 0, 2976, 0, -224],
+    [-1896, 0, 30719, 0, 4324, 0, -379, 0],
+    [0, -1896, 0, 30719, 0, 4324, 0, -379],
+    [-2139, 0, 29657, 0, 5813, 0, -563, 0],
+    [0, -2139, 0, 29657, 0, 5813, 0, -563],
+    [-2304, 0, 28416, 0, 7424, 0, -768, 0],
+    [0, -2304, 0, 28416, 0, 7424, 0, -768],
+    [-2398, 0, 27019, 0, 9134, 0, -987, 0],
+    [0, -2398, 0, 27019, 0, 9134, 0, -987],
+    [-2427, 0, 25486, 0, 10923, 0, -1214, 0],
+    [0, -2427, 0, 25486, 0, 10923, 0, -1214],
+    [-2400, 0, 23840, 0, 12768, 0, -1440, 0],
+    [0, -2400, 0, 23840, 0, 12768, 0, -1440],
+    [-2323, 0, 22101, 0, 14649, 0, -1659, 0],
+    [0, -2323, 0, 22101, 0, 14649, 0, -1659],
+    [-2203, 0, 20291, 0, 16544, 0, -1864, 0],
+    [0, -2203, 0, 20291, 0, 16544, 0, -1864],
+    [-2048, 0, 18432, 0, 18432, 0, -2048, 0],
+    [0, -2048, 0, 18432, 0, 18432, 0, -2048],
+    [-1864, 0, 16543, 0, 20292, 0, -2203, 0],
+    [0, -1864, 0, 16543, 0, 20292, 0, -2203],
+    [-1659, 0, 14649, 0, 22101, 0, -2323, 0],
+    [0, -1659, 0, 14649, 0, 22101, 0, -2323],
+    [-1440, 0, 12768, 0, 23840, 0, -2400, 0],
+    [0, -1440, 0, 12768, 0, 23840, 0, -2400],
+    [-1214, 0, 10923, 0, 25486, 0, -2427, 0],
+    [0, -1214, 0, 10923, 0, 25486, 0, -2427],
+    [-987, 0, 9134, 0, 27019, 0, -2398, 0],
+    [0, -987, 0, 9134, 0, 27019, 0, -2398],
+    [-768, 0, 7424, 0, 28416, 0, -2304, 0],
+    [0, -768, 0, 7424, 0, 28416, 0, -2304],
+    [-563, 0, 5813, 0, 29657, 0, -2139, 0],
+    [0, -563, 0, 5813, 0, 29657, 0, -2139],
+    [-379, 0, 4323, 0, 30720, 0, -1896, 0],
+    [0, -379, 0, 4323, 0, 30720, 0, -1896],
+    [-224, 0, 2976, 0, 31584, 0, -1568, 0],
+    [0, -224, 0, 2976, 0, 31584, 0, -1568],
+    [-104, 0, 1791, 0, 32228, 0, -1147, 0],
+    [0, -104, 0, 1791, 0, 32228, 0, -1147],
+    [-27, 0, 793, 0, 32629, 0, -627, 0],
+    [0, -27, 0, 793, 0, 32629, 0, -627],
+]);
+
 /// Resample a contiguous `2.0 MS/s` `[i, q]` stream to `1.92 MS/s` (`24:25`) using precomputed
-/// Q15 4-point Catmull-Rom cubic weights with incremental phase (zero div/mod, pure `i32` MACs,
-/// `.iram1.openmac` on Xtensa). Returns the number of output samples written into `out`.
+/// Q15 4-point Catmull-Rom cubic weights with incremental phase (`#80`/`#81`).
+/// Uses **ESP32-S3 PIE SIMD (`ee.vmulas.s16.accx`)** inside the aligned interior loop on Xtensa.
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 pub fn resample_2m_to_1p92m_cubic(src: &[[i16; 2]], out: &mut [[i16; 2]]) -> usize {
     let src_len = src.len();
@@ -2046,6 +2104,10 @@ pub fn resample_2m_to_1p92m_cubic(src: &[[i16; 2]], out: &mut [[i16; 2]]) -> usi
     let src_ptr = src.as_ptr();
     let dst_ptr = out.as_mut_ptr();
     let tbl_ptr = CUBIC_24_25_Q15.as_ptr();
+    #[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
+    let pie_ptr = CUBIC_24_25_PIE_Q15.0.as_ptr();
+    #[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
+    let safe_hi = src_len.saturating_sub(6);
 
     let mut idx = 0usize;
     let mut f = 0usize;
@@ -2053,35 +2115,66 @@ pub fn resample_2m_to_1p92m_cubic(src: &[[i16; 2]], out: &mut [[i16; 2]]) -> usi
     while m < max_out {
         if f == 0 {
             let s = unsafe { *src_ptr.add(idx) };
-            let oi = s[0].clamp(-512, 511);
-            let oq = s[1].clamp(-512, 511);
-            unsafe {
-                dst_ptr.add(m).write([oi, oq]);
-            }
+            unsafe { dst_ptr.add(m).write([s[0].clamp(-512, 511), s[1].clamp(-512, 511)]); }
         } else {
-            let (s0, s1, s2, s3) = unsafe {
-                let i0 = if idx > 0 { idx - 1 } else { 0 };
+            #[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
+            let (ai, aq): (i32, i32) = if idx >= 1 && idx < safe_hi {
+                let ai_r: i32;
+                let aq_r: i32;
+                unsafe {
+                    let s = src_ptr.add(idx - 1) as *const u8;
+                    let wp = pie_ptr.add(f << 1) as *const u8;
+                    core::arch::asm!(
+                        "ee.ld.128.usar.ip q0, {s}, 16",
+                        "ee.ld.128.usar.ip q3, {s}, 0",
+                        "ee.src.q q0, q0, q3",
+                        "ee.vld.128.ip q1, {wp}, 16",
+                        "ee.vld.128.ip q2, {wp}, 0",
+                        "ee.zero.accx",
+                        "ee.vmulas.s16.accx q0, q1",
+                        "rur.accx_0 {ai}",
+                        "ee.zero.accx",
+                        "ee.vmulas.s16.accx q0, q2",
+                        "rur.accx_0 {aq}",
+                        s = inout(reg) s => _,
+                        wp = inout(reg) wp => _,
+                        ai = out(reg) ai_r,
+                        aq = out(reg) aq_r,
+                        options(nostack, readonly),
+                    );
+                }
+                (ai_r, aq_r)
+            } else {
+                let (s0, s1, s2, s3) = unsafe {
+                    let i0 = if idx > 0 { idx - 1 } else { 0 };
+                    (*src_ptr.add(i0), *src_ptr.add(idx), *src_ptr.add(idx + 1), *src_ptr.add(idx + 2))
+                };
+                let w = unsafe { &*tbl_ptr.add(f) };
+                let (w0, w1, w2, w3) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
                 (
-                    *src_ptr.add(i0),
-                    *src_ptr.add(idx),
-                    *src_ptr.add(idx + 1),
-                    *src_ptr.add(idx + 2),
+                    s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3,
+                    s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3,
                 )
             };
-            let w = unsafe { &*tbl_ptr.add(f) };
-            let w0 = w[0] as i32;
-            let w1 = w[1] as i32;
-            let w2 = w[2] as i32;
-            let w3 = w[3] as i32;
-            let ai = s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3;
-            let aq = s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3;
+
+            #[cfg(not(all(openmac_target_esp32s3, target_arch = "xtensa")))]
+            let (ai, aq): (i32, i32) = {
+                let (s0, s1, s2, s3) = unsafe {
+                    let i0 = if idx > 0 { idx - 1 } else { 0 };
+                    (*src_ptr.add(i0), *src_ptr.add(idx), *src_ptr.add(idx + 1), *src_ptr.add(idx + 2))
+                };
+                let w = unsafe { &*tbl_ptr.add(f) };
+                let (w0, w1, w2, w3) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
+                (
+                    s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3,
+                    s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3,
+                )
+            };
+
             let oi = ((ai + (1 << 14)) >> 15).clamp(-512, 511) as i16;
             let oq = ((aq + (1 << 14)) >> 15).clamp(-512, 511) as i16;
-            unsafe {
-                dst_ptr.add(m).write([oi, oq]);
-            }
+            unsafe { dst_ptr.add(m).write([oi, oq]); }
         }
-        // Step 25/24 = 1 + 1/24 without division or modulo.
         idx += 1;
         f += 1;
         if f == 24 {

@@ -454,10 +454,9 @@ static TWIDDLE_128_Q15: [(i16, i16); 64] = [
     (-32728, 1608),
 ];
 
-/// Fast fixed-point Q15 `128`-point inverse FFT in place (zero `f32`, zero trig calls, zero
-/// bounds checks, internal DRAM LUTs, `.iram1.openmac` on Xtensa ESP32-S3, `HW-1`).
-///
-/// Stages 1 (`w = 1`) and 2 (`w in {1, +j}`) execute zero multiplications.
+/// Fast fixed-point Q15 `128`-point inverse FFT in place using **1 Radix-2 + 3 Radix-4 stages**
+/// (`4` memory passes instead of `7`, zero `f32`, zero bounds checks, `.dram0.data` LUTs,
+/// `.iram1.openmac` on Xtensa ESP32-S3, `#80`/`#81`).
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 pub fn ifft_128_q15(buf: &mut [(i16, i16); 128]) {
     unsafe {
@@ -465,7 +464,7 @@ pub fn ifft_128_q15(buf: &mut [(i16, i16); 128]) {
         let br = BITREV_128.as_ptr();
         let tw = TWIDDLE_128_Q15.as_ptr();
 
-        // Bit-reversal swap using internal-DRAM LUT (zero bounds checks).
+        // Bit-reversal swap using internal-DRAM LUT.
         let mut i = 0usize;
         while i < 128 {
             let j = *br.add(i) as usize;
@@ -477,7 +476,7 @@ pub fn ifft_128_q15(buf: &mut [(i16, i16); 128]) {
             i += 1;
         }
 
-        // Stage 1: len = 2, half = 1, w = 1 (zero multiplies).
+        // Stage 1: Radix-2 (len = 2, w = 1, zero multiplies).
         let mut base = 0usize;
         while base < 128 {
             let u = *bp.add(base);
@@ -489,60 +488,79 @@ pub fn ifft_128_q15(buf: &mut [(i16, i16); 128]) {
             base += 2;
         }
 
-        // Stage 2: len = 4, half = 2, w = {1, +j} (zero multiplies).
-        let mut base = 0usize;
-        while base < 128 {
-            // k = 0: w = 1
-            let u0 = *bp.add(base);
-            let v0 = *bp.add(base + 2);
-            let (ur, ui) = (u0.0 as i32, u0.1 as i32);
-            let (vr, vi) = (v0.0 as i32, v0.1 as i32);
-            *bp.add(base) = (((ur + vr) >> 1) as i16, ((ui + vi) >> 1) as i16);
-            *bp.add(base + 2) = (((ur - vr) >> 1) as i16, ((ui - vi) >> 1) as i16);
-            // k = 1: w = +j => v*w = (-vi, +vr)
-            let u1 = *bp.add(base + 1);
-            let v1 = *bp.add(base + 3);
-            let (ur, ui) = (u1.0 as i32, u1.1 as i32);
-            let (vr, vi) = (v1.0 as i32, v1.1 as i32);
-            *bp.add(base + 1) = (((ur - vi) >> 1) as i16, ((ui + vr) >> 1) as i16);
-            *bp.add(base + 3) = (((ur + vi) >> 1) as i16, ((ui - vr) >> 1) as i16);
-            base += 4;
-        }
-
-        // Stages 3..=7: len = 8, 16, 32, 64, 128 (raw pointers, zero bounds checks).
+        // Stages 2, 3, 4: Radix-4 (len = 8, 32, 128; q = 2, 8, 32; 3 passes vs 6!).
+        // Total scaling: >> 2 per radix-4 stage => 1/2 * 1/4^3 = 1/128 exact.
         let mut len = 8usize;
-        let mut step = 16usize;
+        let mut step = 16usize; // 128 / 8
         while len <= 128 {
-            let half = len >> 1;
+            let q = len >> 2;
+            let q2 = q << 1;
+            let q3 = q2 + q;
+            let step2 = step << 1;
             let mut base = 0usize;
             while base < 128 {
-                let mut u_ptr = bp.add(base);
-                let mut v_ptr = u_ptr.add(half);
-                let mut tw_ptr = tw;
+                let mut p0 = bp.add(base);
+                let mut p1 = p0.add(q);
+                let mut p2 = p0.add(q2);
+                let mut p3 = p0.add(q3);
+                let mut tw1_idx = 0usize;
+                let mut tw2_idx = 0usize;
                 let mut k = 0usize;
-                while k < half {
-                    let w = *tw_ptr;
-                    let wr = w.0 as i32;
-                    let wi = w.1 as i32;
-                    let u = *u_ptr;
-                    let v = *v_ptr;
-                    let ur = u.0 as i32;
-                    let ui = u.1 as i32;
-                    let vr = v.0 as i32;
-                    let vi = v.1 as i32;
-                    let tr = (vr * wr - vi * wi + (1 << 14)) >> 15;
-                    let ti = (vr * wi + vi * wr + (1 << 14)) >> 15;
-                    *u_ptr = (((ur + tr) >> 1) as i16, ((ui + ti) >> 1) as i16);
-                    *v_ptr = (((ur - tr) >> 1) as i16, ((ui - ti) >> 1) as i16);
-                    u_ptr = u_ptr.add(1);
-                    v_ptr = v_ptr.add(1);
-                    tw_ptr = tw_ptr.add(step);
+                while k < q {
+                    let x0 = *p0;
+                    let x1 = *p1;
+                    let x2 = *p2;
+                    let x3 = *p3;
+                    let w1 = *tw.add(tw1_idx);
+                    let w2 = *tw.add(tw2_idx);
+                    let (w1r, w1i) = (w1.0 as i32, w1.1 as i32);
+                    let (w2r, w2i) = (w2.0 as i32, w2.1 as i32);
+
+                    let t0r = x0.0 as i32;
+                    let t0i = x0.1 as i32;
+                    let t2r = x2.0 as i32;
+                    let t2i = x2.1 as i32;
+
+                    // t1 = x1 * w2, t3 = x3 * w2
+                    let (x1r, x1i) = (x1.0 as i32, x1.1 as i32);
+                    let t1r = (x1r * w2r - x1i * w2i + (1 << 14)) >> 15;
+                    let t1i = (x1r * w2i + x1i * w2r + (1 << 14)) >> 15;
+                    let (x3r, x3i) = (x3.0 as i32, x3.1 as i32);
+                    let t3r = (x3r * w2r - x3i * w2i + (1 << 14)) >> 15;
+                    let t3i = (x3r * w2i + x3i * w2r + (1 << 14)) >> 15;
+
+                    let u0r = t0r + t1r;
+                    let u0i = t0i + t1i;
+                    let u1r = t0r - t1r;
+                    let u1i = t0i - t1i;
+                    let s2r = t2r + t3r;
+                    let s2i = t2i + t3i;
+                    // (t2 - t3) * j = (-(t2i - t3i), +(t2r - t3r))
+                    let d2r = -(t2i - t3i);
+                    let d2i = t2r - t3r;
+
+                    let u2r = (s2r * w1r - s2i * w1i + (1 << 14)) >> 15;
+                    let u2i = (s2r * w1i + s2i * w1r + (1 << 14)) >> 15;
+                    let u3r = (d2r * w1r - d2i * w1i + (1 << 14)) >> 15;
+                    let u3i = (d2r * w1i + d2i * w1r + (1 << 14)) >> 15;
+
+                    *p0 = (((u0r + u2r) >> 2) as i16, ((u0i + u2i) >> 2) as i16);
+                    *p1 = (((u1r + u3r) >> 2) as i16, ((u1i + u3i) >> 2) as i16);
+                    *p2 = (((u0r - u2r) >> 2) as i16, ((u0i - u2i) >> 2) as i16);
+                    *p3 = (((u1r - u3r) >> 2) as i16, ((u1i - u3i) >> 2) as i16);
+
+                    p0 = p0.add(1);
+                    p1 = p1.add(1);
+                    p2 = p2.add(1);
+                    p3 = p3.add(1);
+                    tw1_idx += step;
+                    tw2_idx += step2;
                     k += 1;
                 }
                 base += len;
             }
-            len <<= 1;
-            step >>= 1;
+            len <<= 2;
+            step >>= 2;
         }
     }
 }

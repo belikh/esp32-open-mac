@@ -13,8 +13,8 @@ use openmac_sdr::lte_scan::{
 };
 use openmac_sdr::tx_lab::{
     benchmark_tdd_dsp_stages, expand_5m_to_40m_bank_zoh8, plan_tdd_cp_aligned_slices,
-    resample_1p92m_to_5m_packed, BankSelect, TddRadioSession, TxPermit, TX_BENCH_MAX_POWER_STEP,
-    TX_SAMPLES_MAX,
+    resample_1p92m_to_5m_packed, resample_1p92m_to_5m_packed_q, BankSelect, TddRadioSession,
+    TxPermit, TDD_TX_INVERT_Q, TX_BENCH_MAX_POWER_STEP, TX_SAMPLES_MAX,
 };
 use openmac_sdr::{IqSample, SdrError};
 
@@ -147,6 +147,40 @@ fn tdd_resample_1p92m_to_5m_to_40m_all_7_slices_with_seams() {
     }
     let rej_db = 20.0 * (sig_re.hypot(sig_im) / img_re.hypot(img_im).max(1e-9)).log10();
     assert!(rej_db >= 30.0, "1.92 MHz image rejection {rej_db:.2} dB < 30 dB");
+}
+
+#[test]
+fn tdd_tx_rx_q_polarity_preserves_plus_500khz() {
+    use openmac_sdr::capture::unpack_iq10;
+    let n_in = 512usize;
+    let f_hz = 500_000.0f64;
+    let fs_in = 1_920_000.0f64;
+    let mut tx_iq = Vec::with_capacity(n_in);
+    for n in 0..n_in {
+        let ph = 2.0 * PI * f_hz * (n as f64) / fs_in;
+        tx_iq.push(((300.0 * ph.cos()) as i16, (300.0 * ph.sin()) as i16));
+    }
+    let mut packed = vec![0u32; (n_in * 125 + 47) / 48];
+    let n_out = resample_1p92m_to_5m_packed_q(&tx_iq, 32_768, TDD_TX_INVERT_Q, &mut packed).unwrap();
+    // Simulate RX `DUMP_CONFIG_IQ` unpack with `invert_q = true` (cancels TX pre-negation).
+    let mut pos_re = 0.0f64;
+    let mut pos_im = 0.0f64;
+    let mut neg_re = 0.0f64;
+    let mut neg_im = 0.0f64;
+    for (k, &w) in packed[40..n_out.min(1040)].iter().enumerate() {
+        let (ri, rq) = unpack_iq10(w, true);
+        let (x, y) = (ri as f64, rq as f64);
+        let ap = -2.0 * PI * f_hz * (k as f64) / 5_000_000.0;
+        let an = 2.0 * PI * f_hz * (k as f64) / 5_000_000.0;
+        pos_re += x * ap.cos() - y * ap.sin();
+        pos_im += x * ap.sin() + y * ap.cos();
+        neg_re += x * an.cos() - y * an.sin();
+        neg_im += x * an.sin() + y * an.cos();
+    }
+    assert!(
+        pos_re.hypot(pos_im) > 20.0 * neg_re.hypot(neg_im),
+        "+500 kHz TX must arrive at +500 kHz RX after TDD_TX_INVERT_Q"
+    );
 }
 
 #[test]
