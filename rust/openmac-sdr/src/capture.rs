@@ -1879,86 +1879,247 @@ impl Boxcar8Decimator {
         // packed u32 store writes [oi, oq] in one instruction).
         // `w ^ 0x0008_0200` maps signed 10-bit I/Q [-512, 511] to unsigned [0, 1023].
         // Summing 8 biased values in [0, 8184] and subtracting 4096 is exact; for negated Q,
-        // only all-(-512) yields +512 after rounding, capped by a single `.min(511)`.
+        // only all-(-512) yields +512 after rounding, capped by a single `min(511)`.
         const IQ10_BIAS: u32 = 0x0008_0200;
         let blocks = ((len - idx) >> 3).min(out_len - out_pos);
         if blocks != 0 {
-            let mut src_p = unsafe { words.as_ptr().add(idx) };
-            let mut dst_p = unsafe { (out.as_mut_ptr() as *mut u32).add(out_pos) };
-            if invert_q {
-                for _ in 0..blocks {
-                    let b0 = unsafe { *src_p.add(0) } ^ IQ10_BIAS;
-                    let b1 = unsafe { *src_p.add(1) } ^ IQ10_BIAS;
-                    let b2 = unsafe { *src_p.add(2) } ^ IQ10_BIAS;
-                    let b3 = unsafe { *src_p.add(3) } ^ IQ10_BIAS;
-                    let b4 = unsafe { *src_p.add(4) } ^ IQ10_BIAS;
-                    let b5 = unsafe { *src_p.add(5) } ^ IQ10_BIAS;
-                    let b6 = unsafe { *src_p.add(6) } ^ IQ10_BIAS;
-                    let b7 = unsafe { *src_p.add(7) } ^ IQ10_BIAS;
-                    src_p = unsafe { src_p.add(8) };
-
-                    let acc_i = (b0 & 0x3ff)
-                        + (b1 & 0x3ff)
-                        + (b2 & 0x3ff)
-                        + (b3 & 0x3ff)
-                        + (b4 & 0x3ff)
-                        + (b5 & 0x3ff)
-                        + (b6 & 0x3ff)
-                        + (b7 & 0x3ff);
-                    let acc_q = (b0 & 0x000f_fc00)
-                        + (b1 & 0x000f_fc00)
-                        + (b2 & 0x000f_fc00)
-                        + (b3 & 0x000f_fc00)
-                        + (b4 & 0x000f_fc00)
-                        + (b5 & 0x000f_fc00)
-                        + (b6 & 0x000f_fc00)
-                        + (b7 & 0x000f_fc00);
-                    let si = (acc_i as i32) - 4096;
-                    let sq = ((acc_q >> 10) as i32) - 4096;
-                    let oi = ((si + 4) >> 3) as i16;
-                    let oq = ((-sq + 4) >> 3).min(511) as i16;
-                    let packed = (oi as u16 as u32) | ((oq as u16 as u32) << 16);
-                    unsafe {
-                        *dst_p = packed;
-                        dst_p = dst_p.add(1);
-                    }
+            #[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
+            unsafe {
+                let mut src_p = words.as_ptr().add(idx);
+                let mut dst_p = (out.as_mut_ptr() as *mut u32).add(out_pos);
+                let dst_end = dst_p.add(blocks);
+                let bias: u32 = IQ10_BIAS;
+                if invert_q {
+                    let c_m4092: i32 = -4092;
+                    let c_4100: i32 = 4100;
+                    let sat_hi: i32 = 511;
+                    // 10 GPRs total; zero spills; sequential loads avoid 8-live-reg pressure.
+                    core::arch::asm!(
+                        "1:",
+                        "l32i.n {b}, {sp}, 0",
+                        "xor {b}, {b}, {bias}",
+                        "extui {ai}, {b}, 0, 10",
+                        "extui {aq}, {b}, 10, 10",
+                        "l32i.n {b}, {sp}, 4",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 8",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 12",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 16",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 20",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 24",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 28",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "addi {sp}, {sp}, 32",
+                        "add.n {ai}, {ai}, {c_m4092}",
+                        "srai {ai}, {ai}, 3",
+                        "extui {ai}, {ai}, 0, 16",
+                        "sub {aq}, {c_4100}, {aq}",
+                        "srai {aq}, {aq}, 3",
+                        "min {aq}, {aq}, {sat_hi}",
+                        "slli {aq}, {aq}, 16",
+                        "or {ai}, {ai}, {aq}",
+                        "s32i.n {ai}, {dp}, 0",
+                        "addi.n {dp}, {dp}, 4",
+                        "bltu {dp}, {dp_end}, 1b",
+                        sp = inout(reg) src_p,
+                        dp = inout(reg) dst_p,
+                        dp_end = in(reg) dst_end,
+                        bias = in(reg) bias,
+                        c_m4092 = in(reg) c_m4092,
+                        c_4100 = in(reg) c_4100,
+                        sat_hi = in(reg) sat_hi,
+                        ai = out(reg) _,
+                        aq = out(reg) _,
+                        b = out(reg) _,
+                        t = out(reg) _,
+                        options(nostack),
+                    );
+                } else {
+                    let c_m4092: i32 = -4092;
+                    core::arch::asm!(
+                        "1:",
+                        "l32i.n {b}, {sp}, 0",
+                        "xor {b}, {b}, {bias}",
+                        "extui {ai}, {b}, 0, 10",
+                        "extui {aq}, {b}, 10, 10",
+                        "l32i.n {b}, {sp}, 4",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 8",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 12",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 16",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 20",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 24",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "l32i.n {b}, {sp}, 28",
+                        "xor {b}, {b}, {bias}",
+                        "extui {t}, {b}, 0, 10",
+                        "add.n {ai}, {ai}, {t}",
+                        "extui {t}, {b}, 10, 10",
+                        "add.n {aq}, {aq}, {t}",
+                        "addi {sp}, {sp}, 32",
+                        "add.n {ai}, {ai}, {c_m4092}",
+                        "srai {ai}, {ai}, 3",
+                        "extui {ai}, {ai}, 0, 16",
+                        "add.n {aq}, {aq}, {c_m4092}",
+                        "srai {aq}, {aq}, 3",
+                        "slli {aq}, {aq}, 16",
+                        "or {ai}, {ai}, {aq}",
+                        "s32i.n {ai}, {dp}, 0",
+                        "addi.n {dp}, {dp}, 4",
+                        "bltu {dp}, {dp_end}, 1b",
+                        sp = inout(reg) src_p,
+                        dp = inout(reg) dst_p,
+                        dp_end = in(reg) dst_end,
+                        bias = in(reg) bias,
+                        c_m4092 = in(reg) c_m4092,
+                        ai = out(reg) _,
+                        aq = out(reg) _,
+                        b = out(reg) _,
+                        t = out(reg) _,
+                        options(nostack),
+                    );
                 }
-            } else {
-                for _ in 0..blocks {
-                    let b0 = unsafe { *src_p.add(0) } ^ IQ10_BIAS;
-                    let b1 = unsafe { *src_p.add(1) } ^ IQ10_BIAS;
-                    let b2 = unsafe { *src_p.add(2) } ^ IQ10_BIAS;
-                    let b3 = unsafe { *src_p.add(3) } ^ IQ10_BIAS;
-                    let b4 = unsafe { *src_p.add(4) } ^ IQ10_BIAS;
-                    let b5 = unsafe { *src_p.add(5) } ^ IQ10_BIAS;
-                    let b6 = unsafe { *src_p.add(6) } ^ IQ10_BIAS;
-                    let b7 = unsafe { *src_p.add(7) } ^ IQ10_BIAS;
-                    src_p = unsafe { src_p.add(8) };
+            }
+            #[cfg(not(all(openmac_target_esp32s3, target_arch = "xtensa")))]
+            {
+                let mut src_p = unsafe { words.as_ptr().add(idx) };
+                let mut dst_p = unsafe { (out.as_mut_ptr() as *mut u32).add(out_pos) };
+                if invert_q {
+                    for _ in 0..blocks {
+                        let b0 = unsafe { *src_p.add(0) } ^ IQ10_BIAS;
+                        let b1 = unsafe { *src_p.add(1) } ^ IQ10_BIAS;
+                        let b2 = unsafe { *src_p.add(2) } ^ IQ10_BIAS;
+                        let b3 = unsafe { *src_p.add(3) } ^ IQ10_BIAS;
+                        let b4 = unsafe { *src_p.add(4) } ^ IQ10_BIAS;
+                        let b5 = unsafe { *src_p.add(5) } ^ IQ10_BIAS;
+                        let b6 = unsafe { *src_p.add(6) } ^ IQ10_BIAS;
+                        let b7 = unsafe { *src_p.add(7) } ^ IQ10_BIAS;
+                        src_p = unsafe { src_p.add(8) };
 
-                    let acc_i = (b0 & 0x3ff)
-                        + (b1 & 0x3ff)
-                        + (b2 & 0x3ff)
-                        + (b3 & 0x3ff)
-                        + (b4 & 0x3ff)
-                        + (b5 & 0x3ff)
-                        + (b6 & 0x3ff)
-                        + (b7 & 0x3ff);
-                    let acc_q = (b0 & 0x000f_fc00)
-                        + (b1 & 0x000f_fc00)
-                        + (b2 & 0x000f_fc00)
-                        + (b3 & 0x000f_fc00)
-                        + (b4 & 0x000f_fc00)
-                        + (b5 & 0x000f_fc00)
-                        + (b6 & 0x000f_fc00)
-                        + (b7 & 0x000f_fc00);
-                    let si = (acc_i as i32) - 4096;
-                    let sq = ((acc_q >> 10) as i32) - 4096;
-                    let oi = ((si + 4) >> 3) as i16;
-                    let oq = ((sq + 4) >> 3) as i16;
-                    let packed = (oi as u16 as u32) | ((oq as u16 as u32) << 16);
-                    unsafe {
-                        *dst_p = packed;
-                        dst_p = dst_p.add(1);
+                        let acc_i = (b0 & 0x3ff)
+                            + (b1 & 0x3ff)
+                            + (b2 & 0x3ff)
+                            + (b3 & 0x3ff)
+                            + (b4 & 0x3ff)
+                            + (b5 & 0x3ff)
+                            + (b6 & 0x3ff)
+                            + (b7 & 0x3ff);
+                        let acc_q = (b0 & 0x000f_fc00)
+                            + (b1 & 0x000f_fc00)
+                            + (b2 & 0x000f_fc00)
+                            + (b3 & 0x000f_fc00)
+                            + (b4 & 0x000f_fc00)
+                            + (b5 & 0x000f_fc00)
+                            + (b6 & 0x000f_fc00)
+                            + (b7 & 0x000f_fc00);
+                        let si = (acc_i as i32) - 4096;
+                        let sq = ((acc_q >> 10) as i32) - 4096;
+                        let oi = ((si + 4) >> 3) as i16;
+                        let oq = ((-sq + 4) >> 3).min(511) as i16;
+                        let packed = (oi as u16 as u32) | ((oq as u16 as u32) << 16);
+                        unsafe {
+                            *dst_p = packed;
+                            dst_p = dst_p.add(1);
+                        }
+                    }
+                } else {
+                    for _ in 0..blocks {
+                        let b0 = unsafe { *src_p.add(0) } ^ IQ10_BIAS;
+                        let b1 = unsafe { *src_p.add(1) } ^ IQ10_BIAS;
+                        let b2 = unsafe { *src_p.add(2) } ^ IQ10_BIAS;
+                        let b3 = unsafe { *src_p.add(3) } ^ IQ10_BIAS;
+                        let b4 = unsafe { *src_p.add(4) } ^ IQ10_BIAS;
+                        let b5 = unsafe { *src_p.add(5) } ^ IQ10_BIAS;
+                        let b6 = unsafe { *src_p.add(6) } ^ IQ10_BIAS;
+                        let b7 = unsafe { *src_p.add(7) } ^ IQ10_BIAS;
+                        src_p = unsafe { src_p.add(8) };
+
+                        let acc_i = (b0 & 0x3ff)
+                            + (b1 & 0x3ff)
+                            + (b2 & 0x3ff)
+                            + (b3 & 0x3ff)
+                            + (b4 & 0x3ff)
+                            + (b5 & 0x3ff)
+                            + (b6 & 0x3ff)
+                            + (b7 & 0x3ff);
+                        let acc_q = (b0 & 0x000f_fc00)
+                            + (b1 & 0x000f_fc00)
+                            + (b2 & 0x000f_fc00)
+                            + (b3 & 0x000f_fc00)
+                            + (b4 & 0x000f_fc00)
+                            + (b5 & 0x000f_fc00)
+                            + (b6 & 0x000f_fc00)
+                            + (b7 & 0x000f_fc00);
+                        let si = (acc_i as i32) - 4096;
+                        let sq = ((acc_q >> 10) as i32) - 4096;
+                        let oi = ((si + 4) >> 3) as i16;
+                        let oq = ((sq + 4) >> 3) as i16;
+                        let packed = (oi as u16 as u32) | ((oq as u16 as u32) << 16);
+                        unsafe {
+                            *dst_p = packed;
+                            dst_p = dst_p.add(1);
+                        }
                     }
                 }
             }
@@ -2112,75 +2273,144 @@ pub fn resample_2m_to_1p92m_cubic(src: &[[i16; 2]], out: &mut [[i16; 2]]) -> usi
     let mut idx = 0usize;
     let mut f = 0usize;
     let mut m = 0usize;
+
+    #[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
+    {
+        // Leading samples until idx >= 1.
+        while m < max_out && idx < 1 {
+            if f == 0 {
+                let s = unsafe { *src_ptr.add(idx) };
+                unsafe { dst_ptr.add(m).write([s[0].clamp(-512, 511), s[1].clamp(-512, 511)]); }
+            } else {
+                let (s0, s1, s2, s3) = unsafe {
+                    (*src_ptr.add(0), *src_ptr.add(idx), *src_ptr.add(idx + 1), *src_ptr.add(idx + 2))
+                };
+                let w = unsafe { &*tbl_ptr.add(f) };
+                let (w0, w1, w2, w3) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
+                let ai = s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3;
+                let aq = s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3;
+                let oi = ((ai + (1 << 14)) >> 15).clamp(-512, 511) as i16;
+                let oq = ((aq + (1 << 14)) >> 15).clamp(-512, 511) as i16;
+                unsafe { dst_ptr.add(m).write([oi, oq]); }
+            }
+            idx += 1;
+            f += 1;
+            if f == 24 { f = 0; idx += 1; }
+            m += 1;
+        }
+        // Single pure-Xtensa PIE SIMD asm! interior loop (11 GPRs, MAC-scheduled, valid Xtensa branches).
+        if m < max_out && idx < safe_hi {
+            unsafe {
+                let mut s_base = src_ptr.add(idx - 1) as *const u8;
+                let s_end = src_ptr.add(safe_hi - 1) as *const u8;
+                let mut dst = dst_ptr.add(m) as *mut u32;
+                let dst_end = dst_ptr.add(max_out) as *mut u32;
+                let mut cur_f = f;
+                let pbase = pie_ptr as usize;
+                let half_q: i32 = 1 << 14;
+                let sat_hi: i32 = 511;
+                core::arch::asm!(
+                    "1:",
+                    "bnez {cur_f}, 2f",
+                    "l32i.n {ai}, {s_base}, 4",
+                    "srai {aq}, {ai}, 16",
+                    "sext {ai}, {ai}, 15",
+                    "neg {tmp}, {sat_hi}",
+                    "addi.n {tmp}, {tmp}, -1",
+                    "min {ai}, {ai}, {sat_hi}",
+                    "max {ai}, {ai}, {tmp}",
+                    "min {aq}, {aq}, {sat_hi}",
+                    "max {aq}, {aq}, {tmp}",
+                    "extui {ai}, {ai}, 0, 16",
+                    "slli {aq}, {aq}, 16",
+                    "or {ai}, {ai}, {aq}",
+                    "s32i.n {ai}, {dst}, 0",
+                    "addi.n {dst}, {dst}, 4",
+                    "addi.n {s_base}, {s_base}, 4",
+                    "addi.n {cur_f}, {cur_f}, 1",
+                    "bgeu {dst}, {dst_end}, 3f",
+                    "bltu {s_base}, {s_end}, 1b",
+                    "j 3f",
+                    "2:",
+                    "slli {tmp}, {cur_f}, 5",
+                    "add {tmp}, {pbase}, {tmp}",
+                    "ee.ld.128.usar.ip q0, {s_base}, 16",
+                    "ee.ld.128.usar.ip q3, {s_base}, -16",
+                    "ee.src.q q0, q0, q3",
+                    "ee.vld.128.ip q1, {tmp}, 16",
+                    "ee.zero.accx",
+                    "ee.vmulas.s16.accx q0, q1",
+                    "ee.vld.128.ip q2, {tmp}, 0",
+                    "rur.accx_0 {ai}",
+                    "ee.zero.accx",
+                    "ee.vmulas.s16.accx q0, q2",
+                    "neg {tmp}, {sat_hi}",
+                    "addi.n {tmp}, {tmp}, -1",
+                    "add {ai}, {ai}, {half_q}",
+                    "srai {ai}, {ai}, 15",
+                    "min {ai}, {ai}, {sat_hi}",
+                    "max {ai}, {ai}, {tmp}",
+                    "extui {ai}, {ai}, 0, 16",
+                    "rur.accx_0 {aq}",
+                    "add {aq}, {aq}, {half_q}",
+                    "srai {aq}, {aq}, 15",
+                    "min {aq}, {aq}, {sat_hi}",
+                    "max {aq}, {aq}, {tmp}",
+                    "slli {aq}, {aq}, 16",
+                    "or {ai}, {ai}, {aq}",
+                    "s32i.n {ai}, {dst}, 0",
+                    "addi.n {dst}, {dst}, 4",
+                    "addi.n {s_base}, {s_base}, 4",
+                    "addi.n {cur_f}, {cur_f}, 1",
+                    "bgeu {dst}, {dst_end}, 3f",
+                    "addi {tmp}, {cur_f}, -24",
+                    "bnez {tmp}, 4f",
+                    "movi.n {cur_f}, 0",
+                    "addi.n {s_base}, {s_base}, 4",
+                    "4:",
+                    "bltu {s_base}, {s_end}, 1b",
+                    "3:",
+                    s_base = inout(reg) s_base,
+                    s_end = in(reg) s_end,
+                    dst = inout(reg) dst,
+                    dst_end = in(reg) dst_end,
+                    cur_f = inout(reg) cur_f,
+                    pbase = in(reg) pbase,
+                    half_q = in(reg) half_q,
+                    sat_hi = in(reg) sat_hi,
+                    tmp = out(reg) _,
+                    ai = out(reg) _,
+                    aq = out(reg) _,
+                    options(nostack),
+                );
+                m = (dst as usize - dst_ptr as usize) >> 2;
+                idx = ((s_base as usize - src_ptr as usize) >> 2) + 1;
+                f = cur_f;
+            }
+        }
+    }
+
+    // Scalar tail (or full loop on host).
     while m < max_out {
         if f == 0 {
             let s = unsafe { *src_ptr.add(idx) };
             unsafe { dst_ptr.add(m).write([s[0].clamp(-512, 511), s[1].clamp(-512, 511)]); }
         } else {
-            #[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
-            let (ai, aq): (i32, i32) = if idx >= 1 && idx < safe_hi {
-                let ai_r: i32;
-                let aq_r: i32;
-                unsafe {
-                    let s = src_ptr.add(idx - 1) as *const u8;
-                    let wp = pie_ptr.add(f << 1) as *const u8;
-                    core::arch::asm!(
-                        "ee.ld.128.usar.ip q0, {s}, 16",
-                        "ee.ld.128.usar.ip q3, {s}, 0",
-                        "ee.src.q q0, q0, q3",
-                        "ee.vld.128.ip q1, {wp}, 16",
-                        "ee.vld.128.ip q2, {wp}, 0",
-                        "ee.zero.accx",
-                        "ee.vmulas.s16.accx q0, q1",
-                        "rur.accx_0 {ai}",
-                        "ee.zero.accx",
-                        "ee.vmulas.s16.accx q0, q2",
-                        "rur.accx_0 {aq}",
-                        s = inout(reg) s => _,
-                        wp = inout(reg) wp => _,
-                        ai = out(reg) ai_r,
-                        aq = out(reg) aq_r,
-                        options(nostack, readonly),
-                    );
-                }
-                (ai_r, aq_r)
-            } else {
-                let (s0, s1, s2, s3) = unsafe {
-                    let i0 = if idx > 0 { idx - 1 } else { 0 };
-                    (*src_ptr.add(i0), *src_ptr.add(idx), *src_ptr.add(idx + 1), *src_ptr.add(idx + 2))
-                };
-                let w = unsafe { &*tbl_ptr.add(f) };
-                let (w0, w1, w2, w3) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
-                (
-                    s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3,
-                    s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3,
-                )
+            let (s0, s1, s2, s3) = unsafe {
+                let i0 = if idx > 0 { idx - 1 } else { 0 };
+                (*src_ptr.add(i0), *src_ptr.add(idx), *src_ptr.add(idx + 1), *src_ptr.add(idx + 2))
             };
-
-            #[cfg(not(all(openmac_target_esp32s3, target_arch = "xtensa")))]
-            let (ai, aq): (i32, i32) = {
-                let (s0, s1, s2, s3) = unsafe {
-                    let i0 = if idx > 0 { idx - 1 } else { 0 };
-                    (*src_ptr.add(i0), *src_ptr.add(idx), *src_ptr.add(idx + 1), *src_ptr.add(idx + 2))
-                };
-                let w = unsafe { &*tbl_ptr.add(f) };
-                let (w0, w1, w2, w3) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
-                (
-                    s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3,
-                    s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3,
-                )
-            };
-
+            let w = unsafe { &*tbl_ptr.add(f) };
+            let (w0, w1, w2, w3) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
+            let ai = s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3;
+            let aq = s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3;
             let oi = ((ai + (1 << 14)) >> 15).clamp(-512, 511) as i16;
             let oq = ((aq + (1 << 14)) >> 15).clamp(-512, 511) as i16;
             unsafe { dst_ptr.add(m).write([oi, oq]); }
         }
         idx += 1;
         f += 1;
-        if f == 24 {
-            f = 0;
-            idx += 1;
-        }
+        if f == 24 { f = 0; idx += 1; }
         m += 1;
     }
     max_out

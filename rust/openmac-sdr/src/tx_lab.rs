@@ -2116,9 +2116,90 @@ pub fn resample_1p92m_to_5m_packed_q(
         m += 1;
     }
 
-    // Interior: ESP32-S3 PIE SIMD (ee.vmulas.s16.accx) on Xtensa, unrolled i32 on host.
+    // Interior: single pure-Xtensa PIE SIMD asm! loop (11 GPRs, q0-cached across same bi,
+    // MAC-scheduled, bltz-branched, invert_q-specialised — zero Rust branches).
     #[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
-    {
+    if unity && m < out_len && base_idx < interior_hi {
+        let pie_ptr = POLYPHASE_125_48_PIE_Q15.0.as_ptr();
+        unsafe {
+            let mut s_base = in_ptr.add(base_idx - 1) as *const u8;
+            let s_end = in_ptr.add(interior_hi - 1) as *const u8;
+            let mut dst = out_ptr.add(m);
+            let dst_end = out_ptr.add(out_len);
+            let mut ph: i32 = (phase as i32) - 125;
+            // Offset table base by +125*32 bytes so negative ph in [-125, -1] indexes [0, 124].
+            let pbase = (pie_ptr as usize).wrapping_add(125 * 32);
+            let half_q: i32 = 1 << 14;
+            let sat_hi: i32 = 511;
+
+            macro_rules! fir_pie_unity_loop {
+                ($neg_q:literal) => {
+                    core::arch::asm!(
+                        "1:",
+                        "ee.ld.128.usar.ip q0, {s_base}, 16",
+                        "ee.ld.128.usar.ip q3, {s_base}, -16",
+                        "ee.src.q q0, q0, q3",
+                        "2:",
+                        "slli {tmp}, {ph}, 5",
+                        "add {tmp}, {pbase}, {tmp}",
+                        "ee.vld.128.ip q1, {tmp}, 16",
+                        "ee.zero.accx",
+                        "ee.vmulas.s16.accx q0, q1",
+                        "ee.vld.128.ip q2, {tmp}, 0",
+                        "rur.accx_0 {ai}",
+                        "ee.zero.accx",
+                        "ee.vmulas.s16.accx q0, q2",
+                        "neg {tmp}, {sat_hi}",
+                        "add {ai}, {ai}, {half_q}",
+                        "srai {ai}, {ai}, 15",
+                        "min {ai}, {ai}, {sat_hi}",
+                        "max {ai}, {ai}, {tmp}",
+                        "extui {ai}, {ai}, 0, 10",
+                        "rur.accx_0 {aq}",
+                        "add {aq}, {aq}, {half_q}",
+                        "srai {aq}, {aq}, 15",
+                        $neg_q,
+                        "min {aq}, {aq}, {sat_hi}",
+                        "max {aq}, {aq}, {tmp}",
+                        "extui {aq}, {aq}, 0, 10",
+                        "slli {aq}, {aq}, 10",
+                        "or {ai}, {ai}, {aq}",
+                        "s32i.n {ai}, {dst}, 0",
+                        "addi.n {dst}, {dst}, 4",
+                        "bgeu {dst}, {dst_end}, 3f",
+                        "addi {ph}, {ph}, 48",
+                        "bltz {ph}, 2b",
+                        "addi {ph}, {ph}, -125",
+                        "addi.n {s_base}, {s_base}, 4",
+                        "bltu {s_base}, {s_end}, 1b",
+                        "3:",
+                        s_base = inout(reg) s_base,
+                        s_end = in(reg) s_end,
+                        dst = inout(reg) dst,
+                        dst_end = in(reg) dst_end,
+                        ph = inout(reg) ph,
+                        pbase = in(reg) pbase,
+                        half_q = in(reg) half_q,
+                        sat_hi = in(reg) sat_hi,
+                        tmp = out(reg) _,
+                        ai = out(reg) _,
+                        aq = out(reg) _,
+                        options(nostack),
+                    );
+                };
+            }
+
+            if invert_q {
+                fir_pie_unity_loop!("neg {aq}, {aq}");
+            } else {
+                fir_pie_unity_loop!("");
+            }
+
+            m = (dst as usize - out_ptr as usize) >> 2;
+            base_idx = ((s_base as usize - in_ptr as usize) >> 2) + 1;
+            phase = (ph + 125) as usize;
+        }
+    } else if !unity {
         let pie_ptr = POLYPHASE_125_48_PIE_Q15.0.as_ptr();
         while m < out_len && base_idx < interior_hi {
             let ai: i32;
@@ -2128,7 +2209,7 @@ pub fn resample_1p92m_to_5m_packed_q(
                 let hp = pie_ptr.add(phase << 1) as *const u8;
                 core::arch::asm!(
                     "ee.ld.128.usar.ip q0, {s}, 16",
-                    "ee.ld.128.usar.ip q3, {s}, 0",
+                    "ee.ld.128.usar.ip q3, {s}, -16",
                     "ee.src.q q0, q0, q3",
                     "ee.vld.128.ip q1, {hp}, 16",
                     "ee.vld.128.ip q2, {hp}, 0",
@@ -2144,11 +2225,8 @@ pub fn resample_1p92m_to_5m_packed_q(
                     aq = out(reg) aq,
                     options(nostack, readonly),
                 );
-                let (gi, gq) = if unity {
-                    ((ai + (1 << 14)) >> 15, (aq + (1 << 14)) >> 15)
-                } else {
-                    ((((ai >> 15) * gain_q15) + (1 << 14)) >> 15, (((aq >> 15) * gain_q15) + (1 << 14)) >> 15)
-                };
+                let gi = (((ai >> 15) * gain_q15) + (1 << 14)) >> 15;
+                let gq = (((aq >> 15) * gain_q15) + (1 << 14)) >> 15;
                 out_ptr.add(m).write(pack_sat_q(gi, gq, invert_q));
             }
             phase += 48;
@@ -2256,28 +2334,76 @@ pub fn expand_5m_to_40m_bank_zoh8(
         tick += 1;
     }
 
-    // Aligned hot loop: 1 load + 8 stores per input word.
-    let mut src_idx = tick >> 3;
+    // Aligned hot loop: PIE 128-bit broadcast+store when 16-byte aligned, else tight asm! unroll.
+    let src_idx = tick >> 3;
     let rem = active_words_40m - j;
     let full_blocks = (rem >> 3).min(len_5m.saturating_sub(src_idx));
-    let mut b = 0usize;
-    while b < full_blocks {
+    if full_blocks != 0 {
+        #[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
         unsafe {
-            let w = *src.add(src_idx);
-            let p = dst.add(j);
-            p.write(w);
-            p.add(1).write(w);
-            p.add(2).write(w);
-            p.add(3).write(w);
-            p.add(4).write(w);
-            p.add(5).write(w);
-            p.add(6).write(w);
-            p.add(7).write(w);
+            let mut sp = src.add(src_idx);
+            let mut dp = dst.add(j);
+            let dp_end = dp.add(full_blocks << 3);
+            if ((dp as usize) & 15) == 0 {
+                core::arch::asm!(
+                    "1:",
+                    "ee.vldbc.32.ip q0, {sp}, 4",
+                    "ee.vst.128.ip q0, {dp}, 16",
+                    "ee.vst.128.ip q0, {dp}, 16",
+                    "bltu {dp}, {dp_end}, 1b",
+                    sp = inout(reg) sp,
+                    dp = inout(reg) dp,
+                    dp_end = in(reg) dp_end,
+                    options(nostack),
+                );
+            } else {
+                core::arch::asm!(
+                    "1:",
+                    "l32i.n {w}, {sp}, 0",
+                    "s32i.n {w}, {dp}, 0",
+                    "s32i.n {w}, {dp}, 4",
+                    "s32i.n {w}, {dp}, 8",
+                    "s32i.n {w}, {dp}, 12",
+                    "s32i.n {w}, {dp}, 16",
+                    "s32i.n {w}, {dp}, 20",
+                    "s32i.n {w}, {dp}, 24",
+                    "s32i.n {w}, {dp}, 28",
+                    "addi.n {sp}, {sp}, 4",
+                    "addi {dp}, {dp}, 32",
+                    "bltu {dp}, {dp_end}, 1b",
+                    sp = inout(reg) sp,
+                    dp = inout(reg) dp,
+                    dp_end = in(reg) dp_end,
+                    w = out(reg) _,
+                    options(nostack),
+                );
+            }
         }
-        src_idx += 1;
-        j += 8;
-        tick += 8;
-        b += 1;
+        #[cfg(not(all(openmac_target_esp32s3, target_arch = "xtensa")))]
+        {
+            let mut b = 0usize;
+            let mut sj = src_idx;
+            let mut dj = j;
+            while b < full_blocks {
+                unsafe {
+                    let w = *src.add(sj);
+                    let p = dst.add(dj);
+                    p.write(w);
+                    p.add(1).write(w);
+                    p.add(2).write(w);
+                    p.add(3).write(w);
+                    p.add(4).write(w);
+                    p.add(5).write(w);
+                    p.add(6).write(w);
+                    p.add(7).write(w);
+                }
+                sj += 1;
+                dj += 8;
+                b += 1;
+            }
+        }
+        j += full_blocks << 3;
+        tick += full_blocks << 3;
     }
 
     // Trailing 0..7 ticks (or past-end zeros).
@@ -2331,25 +2457,73 @@ pub unsafe fn expand_5m_to_40m_bank_zoh8_volatile(
         tick += 1;
     }
 
-    let mut src_idx = tick >> 3;
+    let src_idx = tick >> 3;
     let rem = active_words_40m - j;
     let full_blocks = (rem >> 3).min(len_5m.saturating_sub(src_idx));
-    let mut b = 0usize;
-    while b < full_blocks {
-        let w = *src.add(src_idx);
-        let p = bank_ptr.add(j);
-        p.write_volatile(w);
-        p.add(1).write_volatile(w);
-        p.add(2).write_volatile(w);
-        p.add(3).write_volatile(w);
-        p.add(4).write_volatile(w);
-        p.add(5).write_volatile(w);
-        p.add(6).write_volatile(w);
-        p.add(7).write_volatile(w);
-        src_idx += 1;
-        j += 8;
-        tick += 8;
-        b += 1;
+    if full_blocks != 0 {
+        #[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
+        {
+            let mut sp = src.add(src_idx);
+            let mut dp = bank_ptr.add(j);
+            let dp_end = dp.add(full_blocks << 3);
+            if ((dp as usize) & 15) == 0 {
+                core::arch::asm!(
+                    "1:",
+                    "ee.vldbc.32.ip q0, {sp}, 4",
+                    "ee.vst.128.ip q0, {dp}, 16",
+                    "ee.vst.128.ip q0, {dp}, 16",
+                    "bltu {dp}, {dp_end}, 1b",
+                    sp = inout(reg) sp,
+                    dp = inout(reg) dp,
+                    dp_end = in(reg) dp_end,
+                    options(nostack),
+                );
+            } else {
+                core::arch::asm!(
+                    "1:",
+                    "l32i.n {w}, {sp}, 0",
+                    "s32i.n {w}, {dp}, 0",
+                    "s32i.n {w}, {dp}, 4",
+                    "s32i.n {w}, {dp}, 8",
+                    "s32i.n {w}, {dp}, 12",
+                    "s32i.n {w}, {dp}, 16",
+                    "s32i.n {w}, {dp}, 20",
+                    "s32i.n {w}, {dp}, 24",
+                    "s32i.n {w}, {dp}, 28",
+                    "addi.n {sp}, {sp}, 4",
+                    "addi {dp}, {dp}, 32",
+                    "bltu {dp}, {dp_end}, 1b",
+                    sp = inout(reg) sp,
+                    dp = inout(reg) dp,
+                    dp_end = in(reg) dp_end,
+                    w = out(reg) _,
+                    options(nostack),
+                );
+            }
+        }
+        #[cfg(not(all(openmac_target_esp32s3, target_arch = "xtensa")))]
+        {
+            let mut b = 0usize;
+            let mut sj = src_idx;
+            let mut dj = j;
+            while b < full_blocks {
+                let w = *src.add(sj);
+                let p = bank_ptr.add(dj);
+                p.write_volatile(w);
+                p.add(1).write_volatile(w);
+                p.add(2).write_volatile(w);
+                p.add(3).write_volatile(w);
+                p.add(4).write_volatile(w);
+                p.add(5).write_volatile(w);
+                p.add(6).write_volatile(w);
+                p.add(7).write_volatile(w);
+                sj += 1;
+                dj += 8;
+                b += 1;
+            }
+        }
+        j += full_blocks << 3;
+        tick += full_blocks << 3;
     }
 
     while j < active_words_40m {
