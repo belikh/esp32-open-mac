@@ -2545,7 +2545,57 @@ pub fn demap_64qam_soft(y: Complex32, h: Complex32, noise_var: f32) -> [f32; 6] 
 }
 
 /// Returns `true` if PDSCH RE `(slot_idx, sym_in_slot, k)` must be skipped because it holds
-/// CRS or PBCH/PSS/SSS (in subframe 0 or 5 central 6 PRBs).
+/// CRS, PBCH, PSS, or SSS in the central 6 PRBs (3GPP TS 36.211 §6.11).
+///
+/// - When `is_tdd == false` (FDD): PSS/SSS occupy the last two symbols of slots `0` and `10`.
+/// - When `is_tdd == true` (TDD Frame Structure Type 2): SSS occupies the last symbol of slots
+///   `1` (`SF 0`) and `11` (`SF 5`), and PSS occupies symbol `2` of slots `2` (`SF 1 DwPTS`) and
+///   `12` (`SF 6 DwPTS`). Slots `0`/`10` symbols `5, 6` remain free for PDSCH.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn is_pdsch_excluded_re_duplex(
+    pci: u16,
+    slot_idx: u8,
+    sym_in_slot: usize,
+    k: usize,
+    n_rb_dl: usize,
+    num_ports: u8,
+    cp: CyclicPrefix,
+    skip_sync_pbch: bool,
+    is_tdd: bool,
+) -> bool {
+    if is_crs_re(pci, slot_idx, sym_in_slot as u8, k, num_ports, cp) {
+        return true;
+    }
+    if skip_sync_pbch {
+        let center_start = (n_rb_dl * N_SC_RB - 72) / 2;
+        if k >= center_start && k < center_start + 72 {
+            // PBCH in SF 0 slot 1 symbols 0..=3 (same for FDD and TDD).
+            if slot_idx == 1 && sym_in_slot < 4 {
+                return true;
+            }
+            let last = cp.symbols_per_slot();
+            if is_tdd {
+                // TDD SSS: last symbol of SF 0 (slot 1) and SF 5 (slot 11).
+                if (slot_idx == 1 || slot_idx == 11) && sym_in_slot + 1 == last {
+                    return true;
+                }
+                // TDD PSS: symbol 2 of DwPTS in SF 1 (slot 2) and SF 6 (slot 12).
+                if (slot_idx == 2 || slot_idx == 12) && sym_in_slot == 2 {
+                    return true;
+                }
+            } else {
+                // FDD PSS/SSS in slot 0 and slot 10, last two symbols (normal: 5, 6; ext: 4, 5).
+                if (slot_idx == 0 || slot_idx == 10) && sym_in_slot + 2 >= last {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// FDD-default wrapper preserving all existing callers of `is_pdsch_excluded_re`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn is_pdsch_excluded_re(
@@ -2558,24 +2608,17 @@ fn is_pdsch_excluded_re(
     cp: CyclicPrefix,
     skip_sync_pbch: bool,
 ) -> bool {
-    if is_crs_re(pci, slot_idx, sym_in_slot as u8, k, num_ports, cp) {
-        return true;
-    }
-    if skip_sync_pbch {
-        let center_start = (n_rb_dl * N_SC_RB - 72) / 2;
-        if k >= center_start && k < center_start + 72 {
-            // PBCH in slot 1 symbols 0..=3.
-            if slot_idx == 1 && sym_in_slot < 4 {
-                return true;
-            }
-            // PSS/SSS in slot 0 and slot 10, last two symbols (normal: 5, 6; ext: 4, 5).
-            let last = cp.symbols_per_slot();
-            if (slot_idx == 0 || slot_idx == 10) && sym_in_slot + 2 >= last {
-                return true;
-            }
-        }
-    }
-    false
+    is_pdsch_excluded_re_duplex(
+        pci,
+        slot_idx,
+        sym_in_slot,
+        k,
+        n_rb_dl,
+        num_ports,
+        cp,
+        skip_sync_pbch,
+        false,
+    )
 }
 
 /// Descramble `out_llrs[..written]` in place for PDSCH codeword `q = 0` (TS 36.211 §6.3.1).

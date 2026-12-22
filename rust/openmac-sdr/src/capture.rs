@@ -948,6 +948,56 @@ pub enum PingPongStatus {
     LengthInvalid,
 }
 
+/// Default 4-chunk TDD UL RX ping-pong thresholds (`31,600` raw `16 MS/s` words = `1.975 ms`,
+/// covering `2.9375..4.9125 ms`). Every chunk exceeds `PINGPONG_START_GUARD + PINGPONG_END_GUARD`
+/// (`3,968` words), preserving disjoint sentinel-window invariants (`A1`).
+pub const TDD_RX_PINGPONG_CHUNKS: [usize; 4] = [9_600, 9_600, 8_000, 4_400];
+
+/// Configurable per-chunk 2-bank ping-pong capture schedule (`A1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingPongChunkConfig {
+    /// Per-chunk raw `16 MS/s` sample counts (up to 4 chunks).
+    pub chunks: [usize; 4],
+    /// Number of active chunks (`1..=4`).
+    pub count: usize,
+    /// Maximum allowed software-poll switch lateness in words (`<= PINGPONG_LATE_LIMIT`).
+    pub late_limit: usize,
+}
+
+impl PingPongChunkConfig {
+    /// Default 4-chunk TDD UL window (`[9_600, 9_600, 8_000, 4_400] = 31,600` words).
+    pub const fn tdd_default() -> Self {
+        Self {
+            chunks: TDD_RX_PINGPONG_CHUNKS,
+            count: 4,
+            late_limit: PINGPONG_LATE_LIMIT,
+        }
+    }
+
+    /// Validates that every active chunk is 8-word aligned, fits in one bank, and exceeds
+    /// `PINGPONG_START_GUARD + PINGPONG_END_GUARD` (`3,968` words) so sentinel windows never overlap.
+    pub fn validate(&self) -> Result<(), SdrError> {
+        if self.count == 0 || self.count > 4 {
+            return Err(SdrError::InvalidArg);
+        }
+        let min_chunk = PINGPONG_START_GUARD + PINGPONG_END_GUARD;
+        for &c in &self.chunks[..self.count] {
+            if c <= min_chunk || c > DUMP_BANK_WORDS || (c % 8) != 0 {
+                return Err(SdrError::InvalidArg);
+            }
+            if c + self.late_limit > DUMP_BANK_WORDS {
+                return Err(SdrError::InvalidArg);
+            }
+        }
+        Ok(())
+    }
+
+    /// Total raw `16 MS/s` words across all active chunks.
+    pub fn total_words(&self) -> usize {
+        self.chunks[..self.count].iter().sum()
+    }
+}
+
 /// Sentinel guard windows to paint onto the just-drained bank prior to its next visit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PingPongSentinelPlan {
