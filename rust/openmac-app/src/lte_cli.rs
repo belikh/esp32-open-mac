@@ -779,7 +779,7 @@ pub mod device {
             let mut read_hex32 = |out: &mut [u8; 32]| -> bool {
                 let mut n = 0usize;
                 loop {
-                    let ch = crate::getchar();
+                    let ch = crate::util::getchar();
                     if ch < 0 {
                         bindings::vTaskDelay(1);
                         continue;
@@ -4246,9 +4246,13 @@ pub mod device {
                     return;
                 }
                 use openmac_sdr::runtime::{openmac_sdr_capture_and_report, openmac_sdr_set_freq};
-                let mhz = parse_u32_arg(argv[3]).unwrap_or(2350);
+                let parse_arg = |p: *const c_char| -> Option<u32> {
+                    let s = slice::from_raw_parts(p as *const u8, strlen(p));
+                    core::str::from_utf8(s).ok()?.parse::<u32>().ok()
+                };
+                let mhz = parse_arg(argv[3]).unwrap_or(2350);
                 let count = if argc >= 5 {
-                    parse_u32_arg(argv[4]).unwrap_or(1024) as usize
+                    parse_arg(argv[4]).unwrap_or(1024) as usize
                 } else {
                     1024
                 };
@@ -4265,13 +4269,17 @@ pub mod device {
                 );
             } else if strcmp(argv[2], c"rx-hops".as_ptr()) == 0 {
                 use openmac_sdr::runtime::openmac_sdr_pingpong_capture_1p92m;
+                let parse_arg = |p: *const c_char| -> Option<u32> {
+                    let s = slice::from_raw_parts(p as *const u8, strlen(p));
+                    core::str::from_utf8(s).ok()?.parse::<u32>().ok()
+                };
                 let windows = if argc >= 4 {
-                    parse_u32_arg(argv[3]).unwrap_or(1000).clamp(1, 5000)
+                    parse_arg(argv[3]).unwrap_or(1000).clamp(1, 5000)
                 } else {
                     1000
                 };
                 let max_samples = 3_840usize; // 2 ms @ 1.92 MS/s
-                let raw_ptr = alloc_psram_only(max_samples * core::mem::size_of::<[i16; 2]>())
+                let raw_ptr = alloc_psram_only(max_samples, core::mem::size_of::<[i16; 2]>())
                     as *mut [i16; 2];
                 if raw_ptr.is_null() {
                     printf(c"lte bench rx-hops err: PSRAM alloc failed\n".as_ptr());
@@ -4290,7 +4298,7 @@ pub mod device {
                     }
                     total_overruns = total_overruns.saturating_add(ov);
                 }
-                free_heap_buf(raw_ptr as *mut c_void);
+                free(raw_ptr as *mut c_void);
                 printf(
                     c"lte bench rx-hops: windows=%lu ok=%lu err=%lu overruns=%lu\n".as_ptr(),
                     windows as c_ulong,
