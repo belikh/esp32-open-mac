@@ -949,9 +949,10 @@ pub enum PingPongStatus {
 }
 
 /// Default 4-chunk TDD UL RX ping-pong thresholds (`31,600` raw `16 MS/s` words = `1.975 ms`,
-/// covering `2.9375..4.9125 ms`). Every chunk exceeds `PINGPONG_START_GUARD + PINGPONG_END_GUARD`
+/// split evenly into four `~494 µs` chunks so every chunk drains + repaints well inside the next
+/// chunk's fill window). Every chunk exceeds `PINGPONG_START_GUARD + PINGPONG_END_GUARD`
 /// (`3,968` words), preserving disjoint sentinel-window invariants (`A1`).
-pub const TDD_RX_PINGPONG_CHUNKS: [usize; 4] = [9_600, 9_600, 8_000, 4_400];
+pub const TDD_RX_PINGPONG_CHUNKS: [usize; 4] = [7_904, 7_904, 7_904, 7_888];
 
 /// Configurable per-chunk 2-bank ping-pong capture schedule (`A1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -965,7 +966,7 @@ pub struct PingPongChunkConfig {
 }
 
 impl PingPongChunkConfig {
-    /// Default 4-chunk TDD UL window (`[9_600, 9_600, 8_000, 4_400] = 31,600` words).
+    /// Default 4-chunk TDD UL window (`[7_904, 7_904, 7_904, 7_888] = 31,600` words).
     pub const fn tdd_default() -> Self {
         Self {
             chunks: TDD_RX_PINGPONG_CHUNKS,
@@ -1126,11 +1127,11 @@ impl PingPongChunkTracker {
     pub const fn sentinel_plan(start_pos: u32, threshold: usize) -> PingPongSentinelPlan {
         let mask = DUMP_RING_MASK;
         PingPongSentinelPlan {
-            start_origin: start_pos.wrapping_sub(PINGPONG_LEAD as u32) & mask,
+            start_origin: start_pos.wrapping_sub(PINGPONG_START_BACKSCAN as u32) & mask,
             start_len: PINGPONG_START_GUARD,
             end_origin: start_pos
                 .wrapping_add(threshold as u32)
-                .wrapping_sub(PINGPONG_LEAD as u32)
+                .wrapping_sub(512)
                 & mask,
             end_len: PINGPONG_END_GUARD,
         }
@@ -1234,7 +1235,9 @@ impl PingPongChunkTracker {
         let other_plan = Self::sentinel_plan(end, next_threshold_other);
         let next_start_same = end.wrapping_add(next_threshold_other as u32) & mask;
         let next_sentinels = Self::sentinel_plan(next_start_same, next_threshold_same);
-        self.pending_sentinels[slot ^ 1] = Some(other_plan);
+        if is_unit0 {
+            self.pending_sentinels[slot ^ 1] = Some(other_plan);
+        }
         self.pending_sentinels[slot] = Some(next_sentinels);
 
         let bank = self.banks[slot];

@@ -1705,9 +1705,17 @@ mod device {
 
         // Always disarm the dump engine and restore all three registers on every exit path.
         write32(DUMP_CTRL_REG, 0);
+        let disarm_us = openmac_idf_sys::rtos::time_us();
         write32(DUMP_CONFIG_REG, saved_cfg);
         write32(SRAM_USAGE_3_REG, saved_owner);
         write32(DUMP_CTRL_REG, saved_ctrl & !DUMP_CTRL_ENABLE_BIT);
+        LAST_PINGPONG_DISARM_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
+        LAST_PINGPONG_DISARM_LO.store(disarm_us as u32, core::sync::atomic::Ordering::Relaxed);
+        LAST_PINGPONG_DISARM_HI.store(
+            ((disarm_us as u64) >> 32) as u32,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        LAST_PINGPONG_DISARM_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
 
         // Yield after the capture window so IDLE1 feeds the task watchdog before resampling.
         vTaskDelay(1);
@@ -1745,6 +1753,32 @@ mod device {
         vTaskDelay(1);
         written as i32
     }
+
+    /// Returns the latched `esp_timer_get_time()` (`us`) recorded immediately when the last
+    /// [`openmac_sdr_pingpong_capture_1p92m`] stopped the dump engine (before `vTaskDelay`/resample).
+    #[no_mangle]
+    pub extern "C" fn openmac_sdr_last_pingpong_disarm_us() -> i64 {
+        loop {
+            let s1 = LAST_PINGPONG_DISARM_SEQ.load(core::sync::atomic::Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let lo = LAST_PINGPONG_DISARM_LO.load(core::sync::atomic::Ordering::Relaxed) as u64;
+            let hi = LAST_PINGPONG_DISARM_HI.load(core::sync::atomic::Ordering::Relaxed) as u64;
+            let s2 = LAST_PINGPONG_DISARM_SEQ.load(core::sync::atomic::Ordering::Acquire);
+            if s1 == s2 {
+                return ((hi << 32) | lo) as i64;
+            }
+        }
+    }
+
+    static LAST_PINGPONG_DISARM_SEQ: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    static LAST_PINGPONG_DISARM_LO: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    static LAST_PINGPONG_DISARM_HI: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
 
     /// Honest fallback when firmware is built without `reserve-two-banks` / `reserve-all-banks`.
     #[cfg(not(any(feature = "reserve-two-banks", feature = "reserve-all-banks")))]
@@ -2655,6 +2689,43 @@ mod device {
         )
     }
 
+    /// Stream an arbitrary-length `5.00 MS/s` packed DAC10 buffer via `Bank 0 <-> Bank 1`
+    /// (`ZOH8` -> `40 MS/s`), gated on the live operator `TxPermit`.
+    #[cfg(feature = "tx-lab")]
+    pub unsafe extern "C" fn openmac_sdr_tx_stream_5m_2bank(
+        freq_mhz: u32,
+        words_5m: *const u32,
+        words_len: usize,
+        power_step: u8,
+    ) -> c_int {
+        if words_5m.is_null() || words_len == 0 {
+            return -1;
+        }
+        let permit = tx::get_permit();
+        let mut session = match crate::tx_lab::TddRadioSession::open(
+            freq_mhz,
+            power_step as usize,
+            &permit,
+        ) {
+            Ok(s) => s,
+            Err(_) => {
+                crate::tx_lab::tx_stats().record_permit_denial();
+                return -1;
+            }
+        };
+        if session.tdd_switch_to_tx(&permit).is_err() {
+            let _ = session.tdd_switch_to_rx();
+            return -1;
+        }
+        let slice = core::slice::from_raw_parts(words_5m, words_len);
+        let rc = match session.dac_stream_2bank_window(slice, &permit) {
+            Ok(n) => n as c_int,
+            Err(_) => -2,
+        };
+        let _ = session.tdd_switch_to_rx();
+        rc
+    }
+
     // RX-only stubs when `tx-lab` is disabled: ZERO TX MMIO symbols compiled.
     #[cfg(not(feature = "tx-lab"))]
     pub unsafe extern "C" fn openmac_sdr_tx_permit(
@@ -2723,10 +2794,26 @@ mod device {
         -1
     }
 
+    #[cfg(not(feature = "tx-lab"))]
+    pub unsafe extern "C" fn openmac_sdr_tx_stream_5m_2bank(
+        _freq_mhz: u32,
+        _words_5m: *const u32,
+        _words_len: usize,
+        _power_step: u8,
+    ) -> c_int {
+        -1
+    }
+
 }
 
 #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
 pub use device::*;
+
+/// Host / non-ESP32-S3 fallback matching `openmac_sdr_last_pingpong_disarm_us`.
+#[cfg(not(all(target_arch = "xtensa", openmac_target_esp32s3)))]
+pub extern "C" fn openmac_sdr_last_pingpong_disarm_us() -> i64 {
+    0
+}
 
 /// Host / non-ESP32-S3 fallback matching the Xtensa `openmac_sdr_pingpong_capture_1p92m` ABI.
 #[cfg(not(all(target_arch = "xtensa", openmac_target_esp32s3)))]

@@ -406,6 +406,17 @@ pub mod device {
         fn heap_caps_get_free_size(caps: u32) -> usize;
         fn heap_caps_get_largest_free_block(caps: u32) -> usize;
         fn uxTaskGetStackHighWaterMark(xTask: bindings::TaskHandle_t) -> bindings::UBaseType_t;
+        fn xTaskCreatePinnedToCoreWithCaps(
+            pvTaskCode: Option<unsafe extern "C" fn(*mut c_void)>,
+            pcName: *const c_char,
+            usStackDepth: u32,
+            pvParameters: *mut c_void,
+            uxPriority: u32,
+            pvCreatedTask: *mut bindings::TaskHandle_t,
+            xCoreID: c_int,
+            uxMemoryCaps: u32,
+        ) -> c_int;
+        fn vTaskDeleteWithCaps(xTaskToDelete: bindings::TaskHandle_t);
         fn nvs_open(
             namespace_name: *const c_char,
             open_mode: c_int,
@@ -2527,9 +2538,10 @@ pub mod device {
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
         use openmac_sdr::IqSample;
 
+        let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let max_samples = (ms as usize) * SUBFRAME_SAMPLES_1P92M;
-        let win_len = SUBFRAME_SAMPLES_1P92M;
-        let win_step = SUBFRAME_SAMPLES_1P92M - 512;
+        let win_len = if is_tdd_band { 2_560 } else { SUBFRAME_SAMPLES_1P92M };
+        let win_step = if is_tdd_band { 1_920 } else { SUBFRAME_SAMPLES_1P92M - 512 };
 
         let raw_ptr = alloc_psram_only(max_samples, mem::size_of::<[i16; 2]>()) as *mut [i16; 2];
         let win_ptr = alloc_psram_only(win_len, mem::size_of::<IqSample>()) as *mut IqSample;
@@ -2811,12 +2823,18 @@ pub mod device {
     }
 
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
+    static S_SIB_CAPS_STACK: AtomicBool = AtomicBool::new(false);
+    #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     unsafe extern "C" fn lte_sib_task(arg: *mut c_void) {
         let job = &mut *(arg as *mut MibJob);
         run_lte_sib_inner(job.mhz, job.ms);
         job.hwm_bytes = stack_hwm_bytes();
         job.done.store(true, Ordering::Release);
-        bindings::vTaskDelete(ptr::null_mut());
+        if S_SIB_CAPS_STACK.load(Ordering::Acquire) {
+            vTaskDeleteWithCaps(ptr::null_mut());
+        } else {
+            bindings::vTaskDelete(ptr::null_mut());
+        }
     }
 
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
@@ -2857,7 +2875,8 @@ pub mod device {
                 hwm_bytes: 0,
             },
         );
-        let created = bindings::xTaskCreatePinnedToCore(
+        S_SIB_CAPS_STACK.store(false, Ordering::Release);
+        let mut created = bindings::xTaskCreatePinnedToCore(
             Some(lte_sib_task),
             c"lte_sib".as_ptr(),
             SIB_TASK_STACK,
@@ -2866,6 +2885,19 @@ pub mod device {
             ptr::null_mut(),
             1,
         );
+        if created != bindings::APP_PD_PASS {
+            S_SIB_CAPS_STACK.store(true, Ordering::Release);
+            created = xTaskCreatePinnedToCoreWithCaps(
+                Some(lte_sib_task),
+                c"lte_sib".as_ptr(),
+                32_768,
+                job_ptr as *mut c_void,
+                4,
+                ptr::null_mut(),
+                1,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+            );
+        }
         if created != bindings::APP_PD_PASS {
             let largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
             free(job_ptr as *mut c_void);
@@ -2906,9 +2938,10 @@ pub mod device {
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
         use openmac_sdr::IqSample;
 
+        let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let max_samples = (ms as usize) * SUBFRAME_SAMPLES_1P92M;
-        let win_len = SUBFRAME_SAMPLES_1P92M;
-        let win_step = SUBFRAME_SAMPLES_1P92M - 512;
+        let win_len = if is_tdd_band { 2_560 } else { SUBFRAME_SAMPLES_1P92M };
+        let win_step = if is_tdd_band { 1_920 } else { SUBFRAME_SAMPLES_1P92M - 512 };
 
         let raw_ptr = alloc_psram_only(max_samples, mem::size_of::<[i16; 2]>()) as *mut [i16; 2];
         let win_ptr = alloc_psram_only(win_len, mem::size_of::<IqSample>()) as *mut IqSample;
@@ -2961,7 +2994,8 @@ pub mod device {
         let mut hit = None;
         let mut w_start = 0usize;
         let mut w_count = 0usize;
-        while w_start + win_len <= n && w_count < 10 {
+        let max_w = if is_tdd_band { 6usize } else { 10usize };
+        while w_start + win_len <= n && w_count < max_w {
             bindings::vTaskDelay(1);
             for (j, dst) in win.iter_mut().enumerate() {
                 let p = raw[w_start + j];
@@ -3624,6 +3658,8 @@ pub mod device {
     }
 
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
+    static S_ATTACH_CAPS_STACK: AtomicBool = AtomicBool::new(false);
+    #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     unsafe extern "C" fn lte_rf_attach_task(arg: *mut c_void) {
         let job = &mut *(arg as *mut RfAttachJob);
         run_lte_rf_attach_inner(
@@ -3634,7 +3670,11 @@ pub mod device {
         );
         job.done.store(true, Ordering::Release);
         S_LTE_SESSION_RUNNING.store(false, Ordering::Release);
-        bindings::vTaskDelete(ptr::null_mut());
+        if S_ATTACH_CAPS_STACK.load(Ordering::Acquire) {
+            vTaskDeleteWithCaps(ptr::null_mut());
+        } else {
+            bindings::vTaskDelete(ptr::null_mut());
+        }
     }
 
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
@@ -3643,14 +3683,17 @@ pub mod device {
         use openmac_lte::phy::{decode_mib_from_stream, SUBFRAME_SAMPLES_1P92M};
         use openmac_lte::stack::traits::MibInfo;
         use openmac_lte::Iq16;
-        use openmac_sdr::lte_scan::{scan_lte_1p92m_detailed, LteDuplex, LteScanConfig};
+        use openmac_sdr::lte_scan::{
+            scan_lte_1p92m_detailed, scan_lte_1p92m_tdd_13bin, LteDuplex, LteScanConfig,
+        };
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
         use openmac_sdr::IqSample;
 
-        const ATTACH_CAP_MS: u32 = 30;
+        const ATTACH_CAP_MS: u32 = 40;
+        let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let max_samples = (ATTACH_CAP_MS as usize) * SUBFRAME_SAMPLES_1P92M;
-        let win_len = SUBFRAME_SAMPLES_1P92M;
-        let win_step = SUBFRAME_SAMPLES_1P92M - 512;
+        let win_len = if is_tdd_band { 2_560 } else { SUBFRAME_SAMPLES_1P92M };
+        let win_step = if is_tdd_band { 1_920 } else { SUBFRAME_SAMPLES_1P92M - 512 };
 
         let raw_ptr = alloc_psram_only(max_samples, mem::size_of::<[i16; 2]>()) as *mut [i16; 2];
         let win_ptr = alloc_psram_only(win_len, mem::size_of::<IqSample>()) as *mut IqSample;
@@ -3678,22 +3721,6 @@ pub mod device {
         let win = slice::from_raw_parts_mut(win_ptr, win_len);
         let lte = slice::from_raw_parts_mut(lte_ptr, max_samples);
 
-        let mut overruns: u32 = 0;
-        let rc = openmac_sdr_pingpong_capture_1p92m(raw_ptr, max_samples, ATTACH_CAP_MS, &mut overruns);
-        let cap_done_us = bindings::esp_timer_get_time();
-        if rc <= 0 {
-            printf(
-                c"lte attach err: capture failed (%s, rc=%ld)\n".as_ptr(),
-                pingpong_err_name(rc),
-                rc as c_int,
-            );
-            free(raw_ptr as *mut c_void);
-            free(win_ptr as *mut c_void);
-            free(lte_ptr as *mut c_void);
-            return;
-        }
-        let n = (rc as usize).min(max_samples);
-
         let is_tdd_band = (2300..=2400).contains(&mhz) || (2500..=2690).contains(&mhz);
         let scan_cfg = LteScanConfig {
             min_pss_corr_x10k: 2_000,
@@ -3702,47 +3729,68 @@ pub mod device {
             enable_tdd: true,
             ..LteScanConfig::default()
         };
-        let mut hit = None;
-        let mut w_start = 0usize;
-        let mut w_count = 0usize;
-        while w_start + win_len <= n && w_count < 10 {
-            bindings::vTaskDelay(1);
-            for (j, dst) in win.iter_mut().enumerate() {
-                let p = raw[w_start + j];
-                *dst = IqSample { i: p[0], q: p[1], gain: 0 };
-            }
-            if let Ok((Some(o), _)) = scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg) {
-                hit = Some((o, w_start));
-                break;
-            }
-            w_start += win_step;
-            w_count += 1;
-        }
-        let Some((obs, obs_base)) = hit else {
-            printf(
-                c"lte attach err: no LTE cell detected @ %lu MHz (B%u)\n".as_ptr(),
-                mhz as c_ulong,
-                band_num as c_uint,
-            );
-            free(raw_ptr as *mut c_void);
-            free(win_ptr as *mut c_void);
-            free(lte_ptr as *mut c_void);
-            return;
-        };
 
-        for i in 0..n {
-            let p = raw[i];
-            lte[i] = Iq16::new(p[0], p[1]);
-        }
+        let mut final_obs = None;
+        let mut final_mib_res = None;
+        let mut final_disarm_us: i64 = 0;
+        let mut final_n: usize = 0;
+        let mut sib1_out = None;
+        let mut sib2_out = None;
 
-        let is_tdd = obs.duplex == LteDuplex::Tdd;
-        let mut decoded = None;
-        if !is_tdd {
+        for _attempt in 0..6u8 {
+            // Re-lock RX PBUS on every retry in case background Wi-Fi TX disturbed it.
+            let _ = openmac_sdr_set_freq(mhz);
+            let mut overruns: u32 = 0;
+            let rc = openmac_sdr_pingpong_capture_1p92m(raw_ptr, max_samples, ATTACH_CAP_MS, &mut overruns);
+            let cap_done_us = openmac_sdr::runtime::openmac_sdr_last_pingpong_disarm_us();
+            if rc <= 0 {
+                printf(
+                    c"lte attach err: capture failed (%s, rc=%ld)\n".as_ptr(),
+                    pingpong_err_name(rc),
+                    rc as c_int,
+                );
+                continue;
+            }
+            let n = (rc as usize).min(max_samples);
+
+            let mut hit = None;
+            let mut w_start = 0usize;
+            let mut w_count = 0usize;
+            let max_w = if is_tdd_band { 6usize } else { 10usize };
+            while w_start + win_len <= n && w_count < max_w {
+                bindings::vTaskDelay(1);
+                for (j, dst) in win.iter_mut().enumerate() {
+                    let p = raw[w_start + j];
+                    *dst = IqSample { i: p[0], q: p[1], gain: 0 };
+                }
+                let scan_res = if is_tdd_band {
+                    scan_lte_1p92m_tdd_13bin(win, mhz, 0, &scan_cfg)
+                } else {
+                    scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg)
+                };
+                if let Ok((Some(o), _)) = scan_res {
+                    hit = Some((o, w_start));
+                    break;
+                }
+                w_start += win_step;
+                w_count += 1;
+            }
+            let Some((obs, obs_base)) = hit else {
+                continue;
+            };
+            for i in 0..n {
+                let p = raw[i];
+                lte[i] = Iq16::new(p[0], p[1]);
+            }
+
+            let is_tdd = obs.duplex == LteDuplex::Tdd;
+            let mut decoded = None;
             let pss_global = obs_base + obs.pss_sample_idx;
-            let base_mod = ((pss_global as isize) - 832).rem_euclid(9_600) as usize;
+            let anchor_off = if is_tdd { 2_204isize } else { 832isize };
+            let base_mod = ((pss_global as isize) - anchor_off).rem_euclid(9_600) as usize;
             let mut sf_base = base_mod;
             'search: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
-                for delta in [0isize, -1, 1, -2, 2] {
+                for delta in [0isize, -1, 1, -2, 2, -3, 3] {
                     let cand = (sf_base as isize) + delta;
                     if cand < 0 { continue; }
                     let off = cand as usize;
@@ -3760,11 +3808,87 @@ pub mod device {
                 }
                 sf_base += 9_600;
             }
-        } else if let Ok(res) = decode_mib_from_stream(&lte[..n], obs.pci, obs.cfo_hz as f32) {
-            decoded = Some(res);
+            let Some(mib_res) = decoded else {
+                continue;
+            };
+            let mib = mib_res.mib;
+            if mib.dl_bw_prb > 50 {
+                final_obs = Some(obs);
+                final_mib_res = Some(mib_res);
+                final_disarm_us = cap_done_us;
+                final_n = n;
+                break;
+            }
+
+            if mib.dl_bw_prb == 6 {
+                let mut off = mib_res.subframe0_offset;
+                let mut sf = 0u8;
+                let mut tries = 0u32;
+                while off + SUBFRAME_SAMPLES_1P92M <= n && tries < 24 {
+                    if sf == 4 || sf == 5 {
+                        bindings::vTaskDelay(1);
+                        tries += 1;
+                        let mut raw_tb = ([0u8; 256], 0usize);
+                        match try_decode_sib_subframe(
+                            &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                            obs.pci,
+                            sf,
+                            obs.cfo_hz as f32,
+                            6,
+                            128,
+                            &mib,
+                            is_tdd,
+                            true,
+                            Some(&mut raw_tb),
+                        ) {
+                            Ok(DecodedSib::Sib1(s1)) => sib1_out = Some((s1, raw_tb.0, raw_tb.1)),
+                            Ok(DecodedSib::Sib2(s2)) => sib2_out = Some((s2, raw_tb.0, raw_tb.1)),
+                            _ => {}
+                        }
+                        if sib1_out.is_some() && sib2_out.is_some() {
+                            break;
+                        }
+                    }
+                    off += SUBFRAME_SAMPLES_1P92M;
+                    sf = (sf + 1) % 10;
+                }
+            } else {
+                let _ = decode_wideband_sib_staggered(
+                    obs.pci,
+                    obs.cfo_hz as f32,
+                    &mib,
+                    is_tdd,
+                    mib_res.subframe0_offset,
+                    n,
+                    cap_done_us,
+                    5,
+                    true,
+                    &mut sib1_out,
+                    &mut sib2_out,
+                );
+            }
+            final_obs = Some(obs);
+            final_mib_res = Some(mib_res);
+            final_disarm_us = cap_done_us;
+            final_n = n;
+            if sib1_out.is_some() && sib2_out.is_some() {
+                break;
+            }
         }
 
-        let Some(mib_res) = decoded else {
+        let Some(obs) = final_obs else {
+            printf(
+                c"lte attach err: no LTE cell detected @ %lu MHz (B%u)\n".as_ptr(),
+                mhz as c_ulong,
+                band_num as c_uint,
+            );
+            free(raw_ptr as *mut c_void);
+            free(win_ptr as *mut c_void);
+            free(lte_ptr as *mut c_void);
+            return;
+        };
+        let is_tdd = obs.duplex == LteDuplex::Tdd;
+        let Some(mib_res) = final_mib_res else {
             printf(
                 c"lte attach err: MIB decode failed for pci=%u @ %lu MHz\n".as_ptr(),
                 obs.pci as c_uint,
@@ -3787,54 +3911,6 @@ pub mod device {
             free(win_ptr as *mut c_void);
             free(lte_ptr as *mut c_void);
             return;
-        }
-
-        let mut sib1_out = None;
-        let mut sib2_out = None;
-        if mib.dl_bw_prb == 6 {
-            let mut off = mib_res.subframe0_offset;
-            let mut sf = 0u8;
-            let mut tries = 0u32;
-            while off + SUBFRAME_SAMPLES_1P92M <= n && tries < 12 {
-                bindings::vTaskDelay(1);
-                tries += 1;
-                let mut raw_tb = ([0u8; 256], 0usize);
-                match try_decode_sib_subframe(
-                    &lte[off..off + SUBFRAME_SAMPLES_1P92M],
-                    obs.pci,
-                    sf,
-                    obs.cfo_hz as f32,
-                    6,
-                    128,
-                    &mib,
-                    is_tdd,
-                    true,
-                    Some(&mut raw_tb),
-                ) {
-                    Ok(DecodedSib::Sib1(s1)) => sib1_out = Some((s1, raw_tb.0, raw_tb.1)),
-                    Ok(DecodedSib::Sib2(s2)) => sib2_out = Some((s2, raw_tb.0, raw_tb.1)),
-                    _ => {}
-                }
-                if sib1_out.is_some() && sib2_out.is_some() {
-                    break;
-                }
-                off += SUBFRAME_SAMPLES_1P92M;
-                sf = (sf + 1) % 10;
-            }
-        } else {
-            let _ = decode_wideband_sib_staggered(
-                obs.pci,
-                obs.cfo_hz as f32,
-                &mib,
-                is_tdd,
-                mib_res.subframe0_offset,
-                n,
-                cap_done_us,
-                5,
-                true,
-                &mut sib1_out,
-                &mut sib2_out,
-            );
         }
 
         free(raw_ptr as *mut c_void);
@@ -3926,17 +4002,22 @@ pub mod device {
 
         #[cfg(feature = "tx-lab")]
         {
-            use openmac_lte::phy::Complex32;
+            use openmac_lte::phy::{sin_cos_f32, Complex32};
             use openmac_lte::ul::prach::PrachFormat;
-            use openmac_sdr::runtime::{openmac_sdr_tx_iq_burst, openmac_sdr_tx_status};
-            use openmac_sdr::tx_lab::{reserved_tx_bank_count, tx_stats, TX_SAMPLES_MAX};
+            use openmac_sdr::runtime::{
+                openmac_sdr_tx_iq_burst, openmac_sdr_tx_status, openmac_sdr_tx_stream_5m_2bank,
+            };
+            use openmac_sdr::tx_lab::{
+                reserved_tx_bank_count, resample_1p92m_to_5m_packed_q, tx_stats, TDD_TX_INVERT_Q,
+                TX_SAMPLES_MAX,
+            };
 
             openmac_sdr_tx_status();
 
-            // Select Format 0 when 3 SRAM banks are reserved (fits 1920 @ 1.92M -> 40k @ 40M),
-            // else Format 4 (302 @ 1.92M -> 6.3k @ 40M, fits single bank).
+            // Select Format 0 on TDD (matches SIB2 prach_cfg=0 via 2-bank 5 MS/s streaming)
+            // or when >= 3 banks are reserved; otherwise Format 4 (single-bank short preamble).
             let tx_banks = reserved_tx_bank_count();
-            let prach_fmt = if tx_banks >= 3 {
+            let prach_fmt = if is_tdd || tx_banks >= 3 {
                 PrachFormat::Format0
             } else {
                 PrachFormat::Format4
@@ -4016,25 +4097,102 @@ pub mod device {
                 }
             };
 
-            let max_in_for_banks =
-                (tx_banks.saturating_mul(TX_SAMPLES_MAX).saturating_sub(4) * 192) / 4_000;
-            let tx_len = n_iq.min(max_in_for_banks);
+            // Apply CFO pre-correction (+obs.cfo_hz) so UE UL lands near 0 Hz at eNodeB RX.
+            let cfo_hz = obs.cfo_hz as f32;
+            let iq_slice = slice::from_raw_parts_mut(iq_ptr, n_iq);
+            if openmac_lte::phy::abs_f32(cfo_hz) >= 1.0 {
+                let phase_step = core::f32::consts::TAU * cfo_hz / 1_920_000.0;
+                for (k, s) in iq_slice.iter_mut().enumerate() {
+                    let (sn, cs) = sin_cos_f32(phase_step * (k as f32));
+                    let xi = s[0] as f32;
+                    let xq = s[1] as f32;
+                    s[0] = (xi * cs - xq * sn).clamp(-420.0, 420.0) as i16;
+                    s[1] = (xi * sn + xq * cs).clamp(-420.0, 420.0) as i16;
+                }
+            }
 
-            // `openmac_sdr_tx_iq_burst` enforces `validate_tx_permit` BEFORE touching hardware.
+            // `openmac_sdr_tx_stream_5m_2bank` / `tx_iq_burst` enforce `validate_tx_permit`.
             let stats_before = tx_stats().snapshot();
-            let tx_rc = openmac_sdr_tx_iq_burst(
-                ul_mhz,
-                iq_ptr as *const [i16; 2],
-                tx_len,
-                1_920_000,
-                420,
-                0,
-                1, // 40 MS/s DAC playback
-                false,
-            );
+            let (tx_rc, tx_len, tx_slices) = if is_tdd && tx_banks >= 2 {
+                let w_cap = (n_iq * 250) / 96 + 64;
+                let in_p = alloc_psram_only(n_iq, mem::size_of::<(i16, i16)>()) as *mut (i16, i16);
+                let w_p = alloc_psram_only(w_cap, mem::size_of::<u32>()) as *mut u32;
+                if in_p.is_null() || w_p.is_null() {
+                    if !in_p.is_null() { free(in_p as *mut c_void); }
+                    if !w_p.is_null() { free(w_p as *mut c_void); }
+                    free(iq_ptr as *mut c_void);
+                    printf(c"lte attach err: psram oom for 5M PRACH stream\n".as_ptr());
+                    ptr::drop_in_place(ue_ptr);
+                    free(ue_ptr as *mut c_void);
+                    return;
+                }
+                let in_pairs = slice::from_raw_parts_mut(in_p, n_iq);
+                for (dst, src) in in_pairs.iter_mut().zip(iq_slice.iter()) {
+                    *dst = (src[0], src[1]);
+                }
+                let words = slice::from_raw_parts_mut(w_p, w_cap);
+                let res = resample_1p92m_to_5m_packed_q(in_pairs, 32_768, TDD_TX_INVERT_Q, words);
+                let rc = match res {
+                    Ok(nw) => {
+                        // Synchronise PRACH Format 0 TX to eNodeB's even-SFN SF 3 (+3,000 us after SF 0).
+                        // Fire up to 3 bursts spaced +20,000 us apart (210 us pre-roll lead).
+                        let t_sf0_us = final_disarm_us
+                            - (((final_n.saturating_sub(mib_res.subframe0_offset)) as i64 * 1_000)
+                                / 1_920);
+                        let first_even_sf3_us = t_sf0_us
+                            + if (mib.sfn() & 1) == 0 {
+                                3_000
+                            } else {
+                                13_000
+                            };
+                        let mut last_rc = -1;
+                        let mut target_us = first_even_sf3_us - 210;
+                        let now_us = bindings::esp_timer_get_time();
+                        if target_us <= now_us + 2_000 {
+                            let step = ((now_us + 2_000 - target_us) + 19_999) / 20_000;
+                            target_us += step * 20_000;
+                        }
+                        for _shot in 0..3u8 {
+                            let cur = bindings::esp_timer_get_time();
+                            if target_us > cur + 1_500 {
+                                let ms = ((target_us - cur - 1_500) / 1_000) as u32;
+                                if ms > 0 {
+                                    bindings::vTaskDelay(ms);
+                                }
+                            }
+                            while bindings::esp_timer_get_time() < target_us {}
+                            last_rc = openmac_sdr_tx_stream_5m_2bank(ul_mhz, w_p, nw, 0);
+                            if last_rc < 0 {
+                                break;
+                            }
+                            target_us += 20_000;
+                        }
+                        last_rc
+                    }
+                    Err(_) => -3,
+                };
+                free(in_p as *mut c_void);
+                free(w_p as *mut c_void);
+                (rc, n_iq, rc.max(0) as u32)
+            } else {
+                let max_in_for_banks =
+                    (tx_banks.saturating_mul(TX_SAMPLES_MAX).saturating_sub(4) * 192) / 4_000;
+                let tx_len = n_iq.min(max_in_for_banks);
+                let rc = openmac_sdr_tx_iq_burst(
+                    ul_mhz,
+                    iq_ptr as *const [i16; 2],
+                    tx_len,
+                    1_920_000,
+                    420,
+                    0,
+                    1, // 40 MS/s DAC playback
+                    TDD_TX_INVERT_Q,
+                );
+                (rc, tx_len, 0u32)
+            };
             free(iq_ptr as *mut c_void);
 
-            if tx_rc != 0 {
+            if tx_rc < 0 || (!is_tdd && tx_rc != 0) {
                 let stats_after = tx_stats().snapshot();
                 if stats_after.permit_denials > stats_before.permit_denials {
                     printf(
@@ -4074,11 +4232,14 @@ pub mod device {
             });
 
             printf(
-                c"lte attach: PRACH preamble=%u sent @ %lu MHz (%lu samples @ 1.92 MS/s); monitoring RAR window on %lu MHz...\n"
+                c"lte attach: PRACH fmt=%u preamble=%u sent @ %lu MHz (%lu samples @ 1.92 MS/s, cfo_corr=%+ldHz, slices=%lu); monitoring RAR window on %lu MHz...\n"
                     .as_ptr(),
+                if prach_fmt == PrachFormat::Format0 { 0 } else { 4 } as c_uint,
                 preamble_id as c_uint,
                 ul_mhz as c_ulong,
                 tx_len as c_ulong,
+                obs.cfo_hz as c_int,
+                tx_slices as c_ulong,
                 mhz as c_ulong,
             );
 
@@ -4212,7 +4373,8 @@ pub mod device {
                 job.apn_len = n as u8;
             }
 
-            let created = bindings::xTaskCreatePinnedToCore(
+            S_ATTACH_CAPS_STACK.store(false, Ordering::Release);
+            let mut created = bindings::xTaskCreatePinnedToCore(
                 Some(lte_rf_attach_task),
                 c"lte_attach".as_ptr(),
                 ATTACH_TASK_STACK,
@@ -4221,6 +4383,19 @@ pub mod device {
                 ptr::null_mut(),
                 1,
             );
+            if created != bindings::APP_PD_PASS {
+                S_ATTACH_CAPS_STACK.store(true, Ordering::Release);
+                created = xTaskCreatePinnedToCoreWithCaps(
+                    Some(lte_rf_attach_task),
+                    c"lte_attach".as_ptr(),
+                    32_768,
+                    job_ptr as *mut c_void,
+                    4,
+                    ptr::null_mut(),
+                    1,
+                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                );
+            }
             if created != bindings::APP_PD_PASS {
                 let largest =
                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -4234,7 +4409,7 @@ pub mod device {
                 return;
             }
             let mut waited_ms = 0u32;
-            while !(*job_ptr).done.load(Ordering::Acquire) && waited_ms < 30_000 {
+            while !(*job_ptr).done.load(Ordering::Acquire) && waited_ms < 45_000 {
                 bindings::vTaskDelay(pd_ms_to_ticks(10).max(1));
                 waited_ms += 10;
             }
