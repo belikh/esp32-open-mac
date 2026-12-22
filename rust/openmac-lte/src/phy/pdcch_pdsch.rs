@@ -1288,6 +1288,120 @@ pub fn decode_pcfich_4port(
     Ok(finish_pcfich_decode(llrs, pci, subframe_idx))
 }
 
+/// One PHICH HARQ indicator entry (`3GPP TS 36.211 §6.9`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhichHi {
+    /// PHICH group index `n_group^PHICH` (`0..num_phich_groups`).
+    pub n_group: u8,
+    /// Orthogonal sequence index `n_seq^PHICH` (`0..=7` normal CP, `0..=3` extended CP).
+    pub n_seq: u8,
+    /// `true` = ACK (`HI = 1`), `false` = NACK (`HI = 0`).
+    pub ack: bool,
+}
+
+/// Encodes and adds one or more PHICH HARQ indicators into a 1-port normal-CP DL resource grid
+/// (`3GPP TS 36.211 §6.9.1–6.9.3`: 3× repetition, `N_SF^PHICH = 4` Table 6.9.1-2 orthogonal cover,
+/// Gold scrambling `c_init = (floor(n_s / 2) + 1) * (2 * N_ID^cell + 1) * 2^9 + N_ID^cell`).
+///
+/// Returns the number of PHICH entries encoded.
+pub fn encode_phich_into_grid(
+    entries: &[PhichHi],
+    pci: u16,
+    subframe_idx: u8,
+    n_rb_dl: usize,
+    mib: &Mib,
+    cp: CyclicPrefix,
+    grid_buf: &mut [Complex32],
+) -> LteResult<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    if cp != CyclicPrefix::Normal {
+        return Err(LteError::Unsupported);
+    }
+    let phich_groups = num_phich_groups(mib, n_rb_dl, cp);
+    if phich_groups == 0 {
+        return Err(LteError::InvalidArg);
+    }
+    let n_sc = n_rb_dl * N_SC_RB;
+    if grid_buf.len() < n_sc {
+        return Err(LteError::BufferTooSmall);
+    }
+
+    // TS 36.211 Table 6.9.1-2 orthogonal sequences for N_SF^PHICH = 4.
+    const W_PHICH_4: [[Complex32; 4]; 8] = [
+        [Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0)],
+        [Complex32::new(1.0, 0.0), Complex32::new(-1.0, 0.0), Complex32::new(1.0, 0.0), Complex32::new(-1.0, 0.0)],
+        [Complex32::new(1.0, 0.0), Complex32::new(1.0, 0.0), Complex32::new(-1.0, 0.0), Complex32::new(-1.0, 0.0)],
+        [Complex32::new(1.0, 0.0), Complex32::new(-1.0, 0.0), Complex32::new(-1.0, 0.0), Complex32::new(1.0, 0.0)],
+        [Complex32::new(0.0, 1.0), Complex32::new(0.0, 1.0), Complex32::new(0.0, 1.0), Complex32::new(0.0, 1.0)],
+        [Complex32::new(0.0, 1.0), Complex32::new(0.0, -1.0), Complex32::new(0.0, 1.0), Complex32::new(0.0, -1.0)],
+        [Complex32::new(0.0, 1.0), Complex32::new(0.0, 1.0), Complex32::new(0.0, -1.0), Complex32::new(0.0, -1.0)],
+        [Complex32::new(0.0, 1.0), Complex32::new(0.0, -1.0), Complex32::new(0.0, -1.0), Complex32::new(0.0, 1.0)],
+    ];
+
+    // Collect non-PCFICH REG start subcarriers in symbol 0 (mirrors collect_pdcch_regs).
+    let mut free_reg_k0 = [0usize; 220];
+    let mut n0 = 0usize;
+    for prb in 0..n_rb_dl {
+        for half in 0..2usize {
+            let k0 = prb * N_SC_RB + half * 6;
+            if !is_pcfich_reg(pci, n_rb_dl, 0, k0) {
+                free_reg_k0[n0] = k0;
+                n0 += 1;
+            }
+        }
+    }
+    if n0 == 0 {
+        return Err(LteError::InvalidArg);
+    }
+
+    let c_init = ((subframe_idx as u32) + 1) * (2 * (pci as u32) + 1) * 512 + (pci as u32);
+    let mut gold = GoldSeq::new(c_init);
+    let mut scr = [0u8; 12];
+    for b in scr.iter_mut() {
+        *b = gold.next_bit();
+    }
+    let scale_hi = INV_SQRT2;
+    let slot0 = subframe_idx * 2;
+    let mut encoded = 0usize;
+
+    for e in entries {
+        let m = e.n_group as usize;
+        if m >= phich_groups || e.n_seq >= 8 {
+            continue;
+        }
+        // BPSK: HI=0 (NACK) -> +1, HI=1 (ACK) -> -1; 3x repetition => 3 bits -> 12 chips.
+        let z = if e.ack { -scale_hi } else { scale_hi };
+        let w = W_PHICH_4[e.n_seq as usize];
+        let mut d = [Complex32::ZERO; 12];
+        for i in 0..12usize {
+            let c_sgn = 1.0 - 2.0 * (scr[i] as f32);
+            d[i] = w[i & 3].scale(z * c_sgn);
+        }
+
+        // Map 3 quadruplets onto normal-CP symbol 0 REGs (TS 36.211 §6.9.3).
+        let base_n = (pci as usize) % n0;
+        for reg_i in 0..3usize {
+            let target = (base_n + m + (reg_i * n0) / 3) % n0;
+            let k0 = free_reg_k0[target];
+            let mut chip = 0usize;
+            for off in 0..6usize {
+                let k = (k0 + off) % n_sc;
+                if is_crs_re(pci, slot0, 0, k, 2, cp) {
+                    continue;
+                }
+                if chip < 4 {
+                    grid_buf[k] += d[reg_i * 4 + chip];
+                    chip += 1;
+                }
+            }
+        }
+        encoded += 1;
+    }
+    Ok(encoded)
+}
+
 /// Computes the number of PHICH groups `N_group_PHICH` (TS 36.211 §6.9).
 pub fn num_phich_groups(mib: &Mib, n_rb_dl: usize, cp: CyclicPrefix) -> usize {
     let (num, den) = mib.phich_ng_ratio();
@@ -2593,32 +2707,6 @@ pub fn is_pdsch_excluded_re_duplex(
         }
     }
     false
-}
-
-/// FDD-default wrapper preserving all existing callers of `is_pdsch_excluded_re`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn is_pdsch_excluded_re(
-    pci: u16,
-    slot_idx: u8,
-    sym_in_slot: usize,
-    k: usize,
-    n_rb_dl: usize,
-    num_ports: u8,
-    cp: CyclicPrefix,
-    skip_sync_pbch: bool,
-) -> bool {
-    is_pdsch_excluded_re_duplex(
-        pci,
-        slot_idx,
-        sym_in_slot,
-        k,
-        n_rb_dl,
-        num_ports,
-        cp,
-        skip_sync_pbch,
-        false,
-    )
 }
 
 /// Descramble `out_llrs[..written]` in place for PDSCH codeword `q = 0` (TS 36.211 §6.3.1).

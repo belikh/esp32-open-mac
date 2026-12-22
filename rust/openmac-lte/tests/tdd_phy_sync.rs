@@ -307,3 +307,134 @@ fn srs_shortened_pusch_and_pucch_roundtrip() {
         assert_eq!(det.payload, PucchPayload::Format1a { ack0: ack });
     }
 }
+
+#[test]
+fn tdd_sf5_sib1_and_sf0_pdsch_encode_decode_crc_pass() {
+    use openmac_lte::phy::{
+        decode_dl_data_subframe, encode_dl_data_subframe, lookup_tbs_bits, mcs_to_mod_itbs_dl,
+        DciFormat, DciGrant, Mib, PdcchRegCoord, SI_RNTI,
+    };
+    use openmac_lte::Iq16;
+
+    let pci = 42u16;
+    let mib = Mib {
+        dl_bw_prb: 6,
+        phich_duration_extended: false,
+        phich_resource_raw: 2,
+        sfn_msb8: 0,
+        sfn_mod4: 0,
+        spare: 0,
+        num_ant_ports: 1,
+    };
+    let mut grid_buf = vec![Complex32::ZERO; 14 * 72];
+    let mut fft_w = vec![Complex32::ZERO; 128];
+    let mut reg_s = vec![PdcchRegCoord { sym: 0, k_start: 0 }; 64];
+    let mut ba = vec![0u8; TURBO_MAX_K + 4];
+    let mut bb = vec![0u8; TURBO_MAX_K + 4];
+    let mut bc = vec![0u8; TURBO_MAX_K + 4];
+    let mut bd = vec![0u8; TURBO_MAX_K + 4];
+    let mut e_buf = vec![0u8; 16 * 1024];
+
+    for (sf, rnti, mcs) in [(5u8, SI_RNTI, 2u8), (0u8, 0x4567u16, 2u8)] {
+        let (modul, i_tbs) = mcs_to_mod_itbs_dl(mcs).unwrap();
+        let prb_len = if rnti == SI_RNTI { 2 } else { 6 };
+        let tbs_bits = lookup_tbs_bits(i_tbs, prb_len).unwrap();
+        let tb_bytes = tbs_bits / 8;
+        let tb: Vec<u8> = (0..tb_bytes).map(|i| (i * 17 + sf as usize + 5) as u8).collect();
+        let grant = DciGrant {
+            format: DciFormat::Format1A,
+            rnti,
+            aggregation: 2,
+            cce_start: 0,
+            prb_start: 0,
+            prb_len: prb_len as u8,
+            distributed: false,
+            mcs,
+            harq_pid: 0,
+            ndi: true,
+            rv_idx: 0,
+            tpc: if rnti == SI_RNTI { 0 } else { 1 },
+            gap_value: 0,
+        };
+        let mut iq = [Iq16::new(0, 0); 1920];
+        encode_dl_data_subframe(
+            &tb,
+            tbs_bits,
+            pci,
+            sf,
+            2,
+            &mib,
+            Some(&grant),
+            None,
+            modul,
+            6,
+            128,
+            CyclicPrefix::Normal,
+            true,
+            1,
+            14,
+            true, // skip_sync_pbch = true exercises TDD RE exclusion!
+            4096.0,
+            &mut iq,
+            &mut grid_buf,
+            &mut fft_w,
+            &mut reg_s,
+            &mut ba,
+            &mut bb,
+            &mut bc,
+            &mut bd,
+            &mut e_buf,
+        )
+        .unwrap();
+
+        let mut rx_grid = vec![Complex32::ZERO; 14 * 72];
+        let mut h0 = vec![Complex32::ZERO; 14 * 72];
+        let mut llrs = vec![0.0f32; 8192];
+        let mut s0 = vec![0.0f32; TURBO_MAX_K + 4];
+        let mut s1 = vec![0.0f32; TURBO_MAX_K + 4];
+        let mut s2 = vec![0.0f32; TURBO_MAX_K + 4];
+        let mut ext = vec![0.0f32; TURBO_MAX_K];
+        let mut ext_tmp = vec![0.0f32; TURBO_MAX_K];
+        let mut alpha_cp = vec![[0.0f32; 8]; (TURBO_MAX_K + TURBO_WIN - 1) / TURBO_WIN];
+        let mut ts = TurboScratch {
+            ext: &mut ext,
+            ext_tmp: &mut ext_tmp,
+            alpha_cp: &mut alpha_cp,
+        };
+        let mut bits = vec![0u8; TURBO_MAX_K];
+        let mut out_tb = vec![0u8; tb_bytes];
+        let (dg, meta, _m) = decode_dl_data_subframe(
+            &iq,
+            pci,
+            sf,
+            0.0,
+            1_920_000.0,
+            6,
+            128,
+            CyclicPrefix::Normal,
+            &mib,
+            true,
+            1,
+            14,
+            &[rnti],
+            modul,
+            true,
+            &mut fft_w,
+            &mut rx_grid,
+            &mut h0,
+            None,
+            &mut reg_s,
+            &mut llrs,
+            &mut s0,
+            &mut s1,
+            &mut s2,
+            &mut ts,
+            &mut bits,
+            &mut out_tb,
+        )
+        .unwrap();
+        assert_eq!(dg.rnti, rnti);
+        assert_eq!(meta.bit_len, tbs_bits);
+        assert_eq!(&out_tb[..tb_bytes], tb.as_slice());
+    }
+}
