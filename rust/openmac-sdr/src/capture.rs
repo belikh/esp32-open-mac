@@ -2002,56 +2002,92 @@ impl Boxcar8Decimator {
     }
 }
 
-/// Resample a contiguous `2.0 MS/s` `[i, q]` stream to `1.92 MS/s` (`24:25`) using
-/// exact integer 4-point Catmull-Rom cubic interpolation (`D = 2 * 24^3 = 27_648`).
-///
-/// Zero heap allocation and zero floating-point operations. Returns the number of
-/// output samples written into `out`.
-pub fn resample_2m_to_1p92m_cubic(src: &[[i16; 2]], out: &mut [[i16; 2]]) -> usize {
-    const DEN: i32 = 27_648;
-    const HALF: i32 = DEN / 2;
+/// Precomputed Q15 Catmull-Rom 24-phase cubic weights (`24:25`, sum = `32_768` per row).
+/// Eliminates all divisions, modulo, and polynomial evaluations inside the hot loop (`HW-1`).
+const CUBIC_24_25_Q15: [[i16; 4]; 24] = [
+    [0, 32767, 0, 0],
+    [-627, 32629, 793, -27],
+    [-1147, 32227, 1792, -104],
+    [-1568, 31584, 2976, -224],
+    [-1896, 30719, 4324, -379],
+    [-2139, 29657, 5813, -563],
+    [-2304, 28416, 7424, -768],
+    [-2398, 27019, 9134, -987],
+    [-2427, 25486, 10923, -1214],
+    [-2400, 23840, 12768, -1440],
+    [-2323, 22101, 14649, -1659],
+    [-2203, 20291, 16544, -1864],
+    [-2048, 18432, 18432, -2048],
+    [-1864, 16543, 20292, -2203],
+    [-1659, 14649, 22101, -2323],
+    [-1440, 12768, 23840, -2400],
+    [-1214, 10923, 25486, -2427],
+    [-987, 9134, 27019, -2398],
+    [-768, 7424, 28416, -2304],
+    [-563, 5813, 29657, -2139],
+    [-379, 4323, 30720, -1896],
+    [-224, 2976, 31584, -1568],
+    [-104, 1791, 32228, -1147],
+    [-27, 793, 32629, -627],
+];
 
-    if src.len() < 4 || out.is_empty() {
+/// Resample a contiguous `2.0 MS/s` `[i, q]` stream to `1.92 MS/s` (`24:25`) using precomputed
+/// Q15 4-point Catmull-Rom cubic weights with incremental phase (zero div/mod, pure `i32` MACs,
+/// `.iram1.openmac` on Xtensa). Returns the number of output samples written into `out`.
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
+pub fn resample_2m_to_1p92m_cubic(src: &[[i16; 2]], out: &mut [[i16; 2]]) -> usize {
+    let src_len = src.len();
+    if src_len < 4 || out.is_empty() {
         return 0;
     }
-    let max_by_src = (((src.len() - 2) * 24) + 24) / 25;
+    let max_by_src = (((src_len - 2) * 24) + 24) / 25;
     let max_out = max_by_src.min(out.len());
-    for (m, dst) in out.iter_mut().take(max_out).enumerate() {
-        let num = m * 25;
-        let idx = num / 24;
-        let f = (num % 24) as i32;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = out.as_mut_ptr();
+    let tbl_ptr = CUBIC_24_25_Q15.as_ptr();
 
+    let mut idx = 0usize;
+    let mut f = 0usize;
+    let mut m = 0usize;
+    while m < max_out {
         if f == 0 {
-            let s = src[idx];
-            *dst = [s[0].clamp(-512, 511), s[1].clamp(-512, 511)];
-            continue;
+            let s = unsafe { *src_ptr.add(idx) };
+            let oi = s[0].clamp(-512, 511);
+            let oq = s[1].clamp(-512, 511);
+            unsafe {
+                dst_ptr.add(m).write([oi, oq]);
+            }
+        } else {
+            let (s0, s1, s2, s3) = unsafe {
+                let i0 = if idx > 0 { idx - 1 } else { 0 };
+                (
+                    *src_ptr.add(i0),
+                    *src_ptr.add(idx),
+                    *src_ptr.add(idx + 1),
+                    *src_ptr.add(idx + 2),
+                )
+            };
+            let w = unsafe { &*tbl_ptr.add(f) };
+            let w0 = w[0] as i32;
+            let w1 = w[1] as i32;
+            let w2 = w[2] as i32;
+            let w3 = w[3] as i32;
+            let ai = s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3;
+            let aq = s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3;
+            let oi = ((ai + (1 << 14)) >> 15).clamp(-512, 511) as i16;
+            let oq = ((aq + (1 << 14)) >> 15).clamp(-512, 511) as i16;
+            unsafe {
+                dst_ptr.add(m).write([oi, oq]);
+            }
         }
-
-        let i0 = idx.saturating_sub(1);
-        let s0 = src[i0];
-        let s1 = src[idx];
-        let s2 = src[idx + 1];
-        let s3 = src[idx + 2];
-
-        let f2 = f * f;
-        let w0 = f * (48 * f - f2 - 576);
-        let w1 = DEN + f2 * (3 * f - 120);
-        let w2 = f * (576 + f * (96 - 3 * f));
-        let w3 = f2 * (f - 24);
-
-        let acc_i = s0[0] as i32 * w0 + s1[0] as i32 * w1 + s2[0] as i32 * w2 + s3[0] as i32 * w3;
-        let acc_q = s0[1] as i32 * w0 + s1[1] as i32 * w1 + s2[1] as i32 * w2 + s3[1] as i32 * w3;
-        let oi = if acc_i >= 0 {
-            (acc_i + HALF) / DEN
-        } else {
-            (acc_i - HALF) / DEN
-        };
-        let oq = if acc_q >= 0 {
-            (acc_q + HALF) / DEN
-        } else {
-            (acc_q - HALF) / DEN
-        };
-        *dst = [oi.clamp(-512, 511) as i16, oq.clamp(-512, 511) as i16];
+        // Step 25/24 = 1 + 1/24 without division or modulo.
+        idx += 1;
+        f += 1;
+        if f == 24 {
+            f = 0;
+            idx += 1;
+        }
+        m += 1;
     }
     max_out
 }

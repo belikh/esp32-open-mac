@@ -181,6 +181,30 @@ fn tdd_sync_generators_and_dwpts_shape() {
 }
 
 #[test]
+fn ifft_128_q15_matches_f32_reference() {
+    use openmac_lte::phy::{ifft_128, ifft_128_q15};
+    let mut f_buf = [Complex32::ZERO; 128];
+    let mut q_buf = [(0i16, 0i16); 128];
+    // Single-tone + multi-tone test vector within safe Q15 dynamic range.
+    for (k, amp) in [(1usize, 16000i16), (5, -12000), (19, 9000), (120, -10000)] {
+        f_buf[k] = Complex32::new(amp as f32, (amp / 2) as f32);
+        q_buf[k] = (amp, amp / 2);
+    }
+    ifft_128(&mut f_buf);
+    ifft_128_q15(&mut q_buf);
+    let mut err_sq = 0.0f64;
+    let mut sig_sq = 0.0f64;
+    for i in 0..128 {
+        let er = (q_buf[i].0 as f64) - (f_buf[i].re as f64);
+        let ei = (q_buf[i].1 as f64) - (f_buf[i].im as f64);
+        err_sq += er * er + ei * ei;
+        sig_sq += (f_buf[i].re as f64).powi(2) + (f_buf[i].im as f64).powi(2);
+    }
+    let rel_rms = (err_sq / sig_sq).sqrt();
+    assert!(rel_rms < 0.01, "Q15 IFFT rel RMS error too high: {rel_rms:.5}");
+}
+
+#[test]
 fn srs_shortened_pusch_and_pucch_roundtrip() {
     let permit = TxPermitToken::issue_lab_permit();
     let cfg = PuschConfig {

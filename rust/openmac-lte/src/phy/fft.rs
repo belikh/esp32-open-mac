@@ -380,3 +380,140 @@ pub fn ofdm_mod_slot(
     }
     Ok(())
 }
+
+/// Precomputed 7-bit reversal permutation for `128`-point FFT/IFFT.
+const BITREV_128: [u8; 128] = [0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120, 4, 68, 36, 100, 20, 84, 52, 116, 12, 76, 44, 108, 28, 92, 60, 124, 2, 66, 34, 98, 18, 82, 50, 114, 10, 74, 42, 106, 26, 90, 58, 122, 6, 70, 38, 102, 22, 86, 54, 118, 14, 78, 46, 110, 30, 94, 62, 126, 1, 65, 33, 97, 17, 81, 49, 113, 9, 73, 41, 105, 25, 89, 57, 121, 5, 69, 37, 101, 21, 85, 53, 117, 13, 77, 45, 109, 29, 93, 61, 125, 3, 67, 35, 99, 19, 83, 51, 115, 11, 75, 43, 107, 27, 91, 59, 123, 7, 71, 39, 103, 23, 87, 55, 119, 15, 79, 47, 111, 31, 95, 63, 127];
+
+/// Precomputed Q15 twiddle factors `e^(+j 2 pi k / 128)` for `k = 0..64` (IFFT).
+const TWIDDLE_128_Q15: [(i16, i16); 64] = [
+    (32767, 0),
+    (32728, 1608),
+    (32609, 3212),
+    (32412, 4808),
+    (32137, 6393),
+    (31785, 7962),
+    (31356, 9512),
+    (30852, 11039),
+    (30273, 12539),
+    (29621, 14010),
+    (28898, 15446),
+    (28105, 16846),
+    (27245, 18204),
+    (26319, 19519),
+    (25329, 20787),
+    (24279, 22005),
+    (23170, 23170),
+    (22005, 24279),
+    (20787, 25329),
+    (19519, 26319),
+    (18204, 27245),
+    (16846, 28105),
+    (15446, 28898),
+    (14010, 29621),
+    (12539, 30273),
+    (11039, 30852),
+    (9512, 31356),
+    (7962, 31785),
+    (6393, 32137),
+    (4808, 32412),
+    (3212, 32609),
+    (1608, 32728),
+    (0, 32767),
+    (-1608, 32728),
+    (-3212, 32609),
+    (-4808, 32412),
+    (-6393, 32137),
+    (-7962, 31785),
+    (-9512, 31356),
+    (-11039, 30852),
+    (-12539, 30273),
+    (-14010, 29621),
+    (-15446, 28898),
+    (-16846, 28105),
+    (-18204, 27245),
+    (-19519, 26319),
+    (-20787, 25329),
+    (-22005, 24279),
+    (-23170, 23170),
+    (-24279, 22005),
+    (-25329, 20787),
+    (-26319, 19519),
+    (-27245, 18204),
+    (-28105, 16846),
+    (-28898, 15446),
+    (-29621, 14010),
+    (-30273, 12539),
+    (-30852, 11039),
+    (-31356, 9512),
+    (-31785, 7962),
+    (-32137, 6393),
+    (-32412, 4808),
+    (-32609, 3212),
+    (-32728, 1608),
+];
+
+/// Fast fixed-point Q15 `128`-point inverse FFT in place (zero `f32`, zero trig calls,
+/// `.iram1.openmac` on Xtensa ESP32-S3, `HW-1`).
+///
+/// Each of the 7 radix-2 stages applies `>> 1` scaling to prevent overflow (`total = 1/128`,
+/// matching standard normalised IFFT).
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
+pub fn ifft_128_q15(buf: &mut [(i16, i16); 128]) {
+    // Bit-reversal swap using precomputed LUT.
+    let mut i = 0usize;
+    while i < 128 {
+        let j = BITREV_128[i] as usize;
+        if i < j {
+            buf.swap(i, j);
+        }
+        i += 1;
+    }
+
+    // Stage 1 (len=2, half=1, w=1).
+    let mut base = 0usize;
+    while base < 128 {
+        let (ur, ui) = (buf[base].0 as i32, buf[base].1 as i32);
+        let (vr, vi) = (buf[base + 1].0 as i32, buf[base + 1].1 as i32);
+        buf[base] = (((ur + vr) >> 1) as i16, ((ui + vi) >> 1) as i16);
+        buf[base + 1] = (((ur - vr) >> 1) as i16, ((ui - vi) >> 1) as i16);
+        base += 2;
+    }
+
+    // Stages 2..=7 (len = 4, 8, 16, 32, 64, 128).
+    let mut len = 4usize;
+    let mut step = 32usize; // 128 / 4
+    while len <= 128 {
+        let half = len >> 1;
+        let mut base = 0usize;
+        while base < 128 {
+            let mut k = 0usize;
+            let mut tw_idx = 0usize;
+            while k < half {
+                let (wr, wi) = (
+                    TWIDDLE_128_Q15[tw_idx].0 as i32,
+                    TWIDDLE_128_Q15[tw_idx].1 as i32,
+                );
+                let u = buf[base + k];
+                let v = buf[base + k + half];
+                let (ur, ui) = (u.0 as i32, u.1 as i32);
+                let (vr, vi) = (v.0 as i32, v.1 as i32);
+                // Complex multiply v * w in Q15 (safe in i32: |v|<=32767, |w|<=32767 -> |prod|<=2.14e9).
+                let tr = (vr * wr - vi * wi + (1 << 14)) >> 15;
+                let ti = (vr * wi + vi * wr + (1 << 14)) >> 15;
+                buf[base + k] = (
+                    ((ur + tr) >> 1).clamp(-32767, 32767) as i16,
+                    ((ui + ti) >> 1).clamp(-32767, 32767) as i16,
+                );
+                buf[base + k + half] = (
+                    ((ur - tr) >> 1).clamp(-32767, 32767) as i16,
+                    ((ui - ti) >> 1).clamp(-32767, 32767) as i16,
+                );
+                k += 1;
+                tw_idx += step;
+            }
+            base += len;
+        }
+        len <<= 1;
+        step >>= 1;
+    }
+}

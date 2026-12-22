@@ -1750,50 +1750,141 @@ const POLYPHASE_125_48_Q15: [[i16; 8]; 125] = [
 /// droop pre-emphasis (`+0.17 dB` at band edge for downstream `×8` ZOH), `±511` clamp, and
 /// `IqSample::to_raw()` `u32` packing.
 ///
+/// Optimised for ESP32-S3 Xtensa LX7 (`.iram1.openmac_dsp`): pure `i32` MACs (verified safe for
+/// full `i16` range: `max L1 = 51,296`, `32,767 * 51,296 = 1.68e9 < i32::MAX`), incremental
+/// `phase += 48` cursor (zero div/mod), and a branchless unrolled 8-tap interior loop.
+///
 /// For `4,252` input samples (`D + D + DwPTS`), writes exact `ceil(4252 * 125 / 48) = 11,073`
 /// packed `u32` DAC words into `out_words` and returns the number of words written.
+#[cfg_attr(
+    all(openmac_target_esp32s3, target_arch = "xtensa"),
+    link_section = ".iram1.openmac_dsp"
+)]
 pub fn resample_1p92m_to_5m_packed(
     in_iq: &[(i16, i16)],
     gain_q15: i32,
     out_words: &mut [u32],
 ) -> Result<usize, SdrError> {
-    if in_iq.is_empty() {
+    let in_len = in_iq.len();
+    if in_len == 0 {
         return Ok(0);
     }
-    let out_len = (in_iq.len() * 125 + 47) / 48;
+    let out_len = (in_len * 125 + 47) / 48;
     if out_words.len() < out_len {
         return Err(SdrError::InvalidArg);
     }
-    let in_len = in_iq.len() as isize;
-    for m in 0..out_len {
-        let num = m * 48;
-        let base_idx = (num / 125) as isize;
-        let phase = num % 125;
-        let taps = &POLYPHASE_125_48_Q15[phase];
-        let mut acc_i = 0i64;
-        let mut acc_q = 0i64;
-        for (k, &h) in taps.iter().enumerate() {
-            let idx = base_idx + (k as isize) - 3;
-            let (si, sq) = if idx >= 0 && idx < in_len {
-                in_iq[idx as usize]
-            } else {
-                (0, 0)
-            };
-            acc_i += (si as i64) * (h as i64);
-            acc_q += (sq as i64) * (h as i64);
+
+    let unity_gain = gain_q15 == 32_768;
+    let mut base_idx: isize = 0;
+    let mut phase: usize = 0;
+    let interior_hi = (in_len as isize) - 4;
+    let in_ptr = in_iq.as_ptr();
+    let out_ptr = out_words.as_mut_ptr();
+    let tbl_ptr = POLYPHASE_125_48_Q15.as_ptr();
+
+    let mut m = 0usize;
+    while m < out_len {
+        let (acc_i, acc_q) = if base_idx >= 3 && base_idx < interior_hi {
+            // Fast path: 100% branchless unrolled 8-tap i32 dot product.
+            unsafe {
+                let h = &*tbl_ptr.add(phase);
+                let s = in_ptr.add((base_idx - 3) as usize);
+                let p0 = *s;
+                let p1 = *s.add(1);
+                let p2 = *s.add(2);
+                let p3 = *s.add(3);
+                let p4 = *s.add(4);
+                let p5 = *s.add(5);
+                let p6 = *s.add(6);
+                let p7 = *s.add(7);
+                let h0 = h[0] as i32;
+                let h1 = h[1] as i32;
+                let h2 = h[2] as i32;
+                let h3 = h[3] as i32;
+                let h4 = h[4] as i32;
+                let h5 = h[5] as i32;
+                let h6 = h[6] as i32;
+                let h7 = h[7] as i32;
+                let ai = p0.0 as i32 * h0
+                    + p1.0 as i32 * h1
+                    + p2.0 as i32 * h2
+                    + p3.0 as i32 * h3
+                    + p4.0 as i32 * h4
+                    + p5.0 as i32 * h5
+                    + p6.0 as i32 * h6
+                    + p7.0 as i32 * h7;
+                let aq = p0.1 as i32 * h0
+                    + p1.1 as i32 * h1
+                    + p2.1 as i32 * h2
+                    + p3.1 as i32 * h3
+                    + p4.1 as i32 * h4
+                    + p5.1 as i32 * h5
+                    + p6.1 as i32 * h6
+                    + p7.1 as i32 * h7;
+                (ai, aq)
+            }
+        } else {
+            let h = &POLYPHASE_125_48_Q15[phase];
+            let mut ai = 0i32;
+            let mut aq = 0i32;
+            let mut k = 0usize;
+            while k < 8 {
+                let idx = base_idx + (k as isize) - 3;
+                if idx >= 0 && (idx as usize) < in_len {
+                    let (si, sq) = in_iq[idx as usize];
+                    let hk = h[k] as i32;
+                    ai += si as i32 * hk;
+                    aq += sq as i32 * hk;
+                }
+                k += 1;
+            }
+            (ai, aq)
+        };
+
+        let (gi, gq) = if unity_gain {
+            ((acc_i + (1 << 14)) >> 15, (acc_q + (1 << 14)) >> 15)
+        } else {
+            (
+                (((acc_i >> 15) * gain_q15) + (1 << 14)) >> 15,
+                (((acc_q >> 15) * gain_q15) + (1 << 14)) >> 15,
+            )
+        };
+        let ci = if gi > 511 {
+            511
+        } else if gi < -511 {
+            -511
+        } else {
+            gi
+        };
+        let cq = if gq > 511 {
+            511
+        } else if gq < -511 {
+            -511
+        } else {
+            gq
+        };
+        unsafe {
+            out_ptr
+                .add(m)
+                .write(((ci as u32) & 0x3ff) | (((cq as u32) & 0x3ff) << 10));
         }
-        // Apply gain_q15 and round back from Q15*Q15.
-        let gi = (((acc_i >> 15) * (gain_q15 as i64)) + (1 << 14)) >> 15;
-        let gq = (((acc_q >> 15) * (gain_q15 as i64)) + (1 << 14)) >> 15;
-        let ci = gi.clamp(-511, 511) as i16;
-        let cq = gq.clamp(-511, 511) as i16;
-        out_words[m] = IqSample { i: ci, q: cq, gain: 0 }.to_raw();
+
+        phase += 48;
+        if phase >= 125 {
+            phase -= 125;
+            base_idx += 1;
+        }
+        m += 1;
     }
     Ok(out_len)
 }
 
-/// Expands `5.00 MS/s` packed DAC words into a `40.00 MS/s` SRAM bank slice via exact `×8`
-/// zero-order hold, returning the number of `40 MS/s` words written.
+/// Expands `5.00 MS/s` packed DAC words into a `40.00 MS/s` slice via exact `×8`
+/// zero-order hold (unrolled `1 load + 8 stores` in the aligned interior, zero shifts/branches).
+#[cfg_attr(
+    all(openmac_target_esp32s3, target_arch = "xtensa"),
+    link_section = ".iram1.openmac_dsp"
+)]
 pub fn expand_5m_to_40m_bank_zoh8(
     in_5m: &[u32],
     start_tick_40m: usize,
@@ -1806,21 +1897,73 @@ pub fn expand_5m_to_40m_bank_zoh8(
         return Err(SdrError::InvalidArg);
     }
     let len_5m = in_5m.len();
-    for j in 0..active_words_40m {
-        let src_idx = (start_tick_40m + j) >> 3;
-        out_bank[j] = if src_idx < len_5m { in_5m[src_idx] } else { 0 };
+    let mut j = 0usize;
+    let mut tick = start_tick_40m;
+    let dst = out_bank.as_mut_ptr();
+    let src = in_5m.as_ptr();
+
+    // Unaligned leading ticks until tick % 8 == 0.
+    while j < active_words_40m && (tick & 7) != 0 {
+        let idx = tick >> 3;
+        unsafe {
+            dst.add(j).write(if idx < len_5m { *src.add(idx) } else { 0 });
+        }
+        j += 1;
+        tick += 1;
     }
-    for j in active_words_40m..total {
-        out_bank[j] = 0;
+
+    // Aligned hot loop: 1 load + 8 stores per input word.
+    let mut src_idx = tick >> 3;
+    let rem = active_words_40m - j;
+    let full_blocks = (rem >> 3).min(len_5m.saturating_sub(src_idx));
+    let mut b = 0usize;
+    while b < full_blocks {
+        unsafe {
+            let w = *src.add(src_idx);
+            let p = dst.add(j);
+            p.write(w);
+            p.add(1).write(w);
+            p.add(2).write(w);
+            p.add(3).write(w);
+            p.add(4).write(w);
+            p.add(5).write(w);
+            p.add(6).write(w);
+            p.add(7).write(w);
+        }
+        src_idx += 1;
+        j += 8;
+        tick += 8;
+        b += 1;
+    }
+
+    // Trailing 0..7 ticks (or past-end zeros).
+    while j < active_words_40m {
+        let idx = tick >> 3;
+        unsafe {
+            dst.add(j).write(if idx < len_5m { *src.add(idx) } else { 0 });
+        }
+        j += 1;
+        tick += 1;
+    }
+    while j < total {
+        unsafe {
+            dst.add(j).write(0);
+        }
+        j += 1;
     }
     Ok(total)
 }
 
 /// Expands `5.00 MS/s` packed DAC words directly into a memory-mapped SRAM bank pointer via
-/// exact `×8` zero-order hold (zero stack allocation — closes `M3-C1`).
+/// exact `×8` zero-order hold (unrolled `1 load + 8 volatile stores` in `.iram1.openmac_dsp`,
+/// zero stack allocation — closes `M3-C1` & `HW-1`).
 ///
 /// # Safety
 /// `bank_ptr` must point to a reserved 64 KiB SRAM bank with capacity `>= active_words_40m + zero_tail_words`.
+#[cfg_attr(
+    all(openmac_target_esp32s3, target_arch = "xtensa"),
+    link_section = ".iram1.openmac_dsp"
+)]
 #[inline]
 pub unsafe fn expand_5m_to_40m_bank_zoh8_volatile(
     in_5m: &[u32],
@@ -1831,12 +1974,47 @@ pub unsafe fn expand_5m_to_40m_bank_zoh8_volatile(
 ) -> usize {
     let total = active_words_40m + zero_tail_words;
     let len_5m = in_5m.len();
+    let src = in_5m.as_ptr();
     let mut j = 0usize;
-    while j < active_words_40m {
-        let src_idx = (start_tick_40m + j) >> 3;
-        let w = if src_idx < len_5m { in_5m[src_idx] } else { 0 };
-        bank_ptr.add(j).write_volatile(w);
+    let mut tick = start_tick_40m;
+
+    while j < active_words_40m && (tick & 7) != 0 {
+        let idx = tick >> 3;
+        bank_ptr
+            .add(j)
+            .write_volatile(if idx < len_5m { *src.add(idx) } else { 0 });
         j += 1;
+        tick += 1;
+    }
+
+    let mut src_idx = tick >> 3;
+    let rem = active_words_40m - j;
+    let full_blocks = (rem >> 3).min(len_5m.saturating_sub(src_idx));
+    let mut b = 0usize;
+    while b < full_blocks {
+        let w = *src.add(src_idx);
+        let p = bank_ptr.add(j);
+        p.write_volatile(w);
+        p.add(1).write_volatile(w);
+        p.add(2).write_volatile(w);
+        p.add(3).write_volatile(w);
+        p.add(4).write_volatile(w);
+        p.add(5).write_volatile(w);
+        p.add(6).write_volatile(w);
+        p.add(7).write_volatile(w);
+        src_idx += 1;
+        j += 8;
+        tick += 8;
+        b += 1;
+    }
+
+    while j < active_words_40m {
+        let idx = tick >> 3;
+        bank_ptr
+            .add(j)
+            .write_volatile(if idx < len_5m { *src.add(idx) } else { 0 });
+        j += 1;
+        tick += 1;
     }
     while j < total {
         bank_ptr.add(j).write_volatile(0);

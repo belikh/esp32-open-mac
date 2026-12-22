@@ -26,8 +26,8 @@ pub use crs::{
 };
 pub use fft::{
     active_sc_to_fft_bin, fft_128, fft_inplace, fft_len_for_prb, fft_radix2_inplace, ifft_128,
-    ifft_inplace, ofdm_demod_slot, ofdm_demod_symbol, ofdm_demod_symbol_iq16, ofdm_mod_slot,
-    ofdm_mod_symbol, CyclicPrefix, N_SC_RB,
+    ifft_128_q15, ifft_inplace, ofdm_demod_slot, ofdm_demod_symbol, ofdm_demod_symbol_iq16,
+    ofdm_mod_slot, ofdm_mod_symbol, CyclicPrefix, N_SC_RB,
 };
 pub use math::{
     abs_f32, apply_cfo_correction_slice, clamp_f32, llr_f32_to_i16, llr_f32_to_i8, ln_f32,
