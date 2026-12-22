@@ -2712,26 +2712,35 @@ pub mod device {
                     sf_base += 9_600;
                 }
             } else {
-                let mut chunk = 0usize;
-                while chunk + 2 * SUBFRAME_SAMPLES_1P92M <= n && chunk < 12 * SUBFRAME_SAMPLES_1P92M
-                {
-                    bindings::vTaskDelay(1);
-                    tries += 1;
-                    match decode_mib_from_stream(
-                        &lte[chunk..chunk + 2 * SUBFRAME_SAMPLES_1P92M],
-                        obs.pci,
-                        obs.cfo_hz as f32,
-                    ) {
-                        Ok(mut res) => {
-                            res.subframe0_offset += chunk;
-                            decoded = Some(res);
-                            break;
-                        }
-                        Err(e) => {
-                            last_err = e;
+                // TDD Config 1 / SSP 0: DwPTS Sym 2 (PSS FFT) starts 1920 + 138 + 137 + 9 = 2204
+                // samples after the start of SF 0 (or SF 5); anchor directly and step by 9600.
+                let pss_global = obs_base + obs.pss_sample_idx;
+                let base_mod = ((pss_global as isize) - 2_204).rem_euclid(9_600) as usize;
+                let mut sf_base = base_mod;
+                'tdd_search: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
+                    for delta in [0isize, -1, 1, -2, 2, -3, 3] {
+                        let cand = (sf_base as isize) + delta;
+                        if cand < 0 { continue; }
+                        let off = cand as usize;
+                        if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
+                        tries += 1;
+                        bindings::vTaskDelay(1);
+                        match decode_mib_from_stream(
+                            &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                            obs.pci,
+                            obs.cfo_hz as f32,
+                        ) {
+                            Ok(mut res) => {
+                                res.subframe0_offset = off;
+                                decoded = Some(res);
+                                break 'tdd_search;
+                            }
+                            Err(e) => {
+                                last_err = e;
+                            }
                         }
                     }
-                    chunk += SUBFRAME_SAMPLES_1P92M;
+                    sf_base += 9_600;
                 }
             }
 
@@ -3309,33 +3318,28 @@ pub mod device {
                     }
                     let is_tdd = obs.duplex == LteDuplex::Tdd;
                     let mut mib_res = None;
-                    if !is_tdd {
-                        let pss_global = obs_base + obs.pss_sample_idx;
-                        let base_mod = ((pss_global as isize) - 832).rem_euclid(9_600) as usize;
-                        let mut sf_base = base_mod;
-                        'mib: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
-                            for delta in [0isize, -1, 1, -2, 2] {
-                                let cand = (sf_base as isize) + delta;
-                                if cand < 0 { continue; }
-                                let off = cand as usize;
-                                if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
-                                bindings::vTaskDelay(1);
-                                if let Ok(mut res) = decode_mib_from_stream(
-                                    &lte[off..off + SUBFRAME_SAMPLES_1P92M],
-                                    obs.pci,
-                                    obs.cfo_hz as f32,
-                                ) {
-                                    res.subframe0_offset = off;
-                                    mib_res = Some(res);
-                                    break 'mib;
-                                }
+                    let pss_global = obs_base + obs.pss_sample_idx;
+                    let anchor_off = if is_tdd { 2_204isize } else { 832isize };
+                    let base_mod = ((pss_global as isize) - anchor_off).rem_euclid(9_600) as usize;
+                    let mut sf_base = base_mod;
+                    'mib: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
+                        for delta in [0isize, -1, 1, -2, 2] {
+                            let cand = (sf_base as isize) + delta;
+                            if cand < 0 { continue; }
+                            let off = cand as usize;
+                            if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
+                            bindings::vTaskDelay(1);
+                            if let Ok(mut res) = decode_mib_from_stream(
+                                &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                                obs.pci,
+                                obs.cfo_hz as f32,
+                            ) {
+                                res.subframe0_offset = off;
+                                mib_res = Some(res);
+                                break 'mib;
                             }
-                            sf_base += 9_600;
                         }
-                    } else if let Ok(res) =
-                        decode_mib_from_stream(&lte[..n], obs.pci, obs.cfo_hz as f32)
-                    {
-                        mib_res = Some(res);
+                        sf_base += 9_600;
                     }
 
                     let mut entry = ScanHit {

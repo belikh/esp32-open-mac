@@ -1749,9 +1749,10 @@ static POLYPHASE_125_48_4TAP_Q15: [[i16; 4]; 125] = [
     [-788, 1998, 28075, 3483],
 ];
 
-/// Verified ESP32-S3 TX->RX quadrature polarity (`#79` / `#81`): `+500 kHz` TX arrived at
-/// `-500 kHz` on RX under `DUMP_CONFIG_IQ` (`invert_q = true`), so TX pre-negates `Q`.
-pub const TDD_TX_INVERT_Q: bool = true;
+/// Verified ESP32-S3 TX->RX quadrature polarity (`#96`): TX DAC hardware is non-inverting
+/// (`T = +1`), while RX `DUMP_CONFIG_IQ` hardware conjugates Q (`R = -1`) and is compensated
+/// on RX by `invert_q = true`. Therefore TX MUST NOT invert Q (`TDD_TX_INVERT_Q = false`).
+pub const TDD_TX_INVERT_Q: bool = false;
 
 /// 16-byte-aligned deinterleaved PIE SIMD table for `POLYPHASE_125_48_4TAP_Q15` (`.dram0.data`).
 /// Phase `p` occupies entries `2*p` (`[h0,0,h1,0,h2,0,h3,0]`) and `2*p+1` (`[0,h0,0,h1,0,h2,0,h3]`).

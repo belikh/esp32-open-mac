@@ -162,13 +162,16 @@ fn tdd_tx_rx_q_polarity_preserves_plus_500khz() {
     }
     let mut packed = vec![0u32; (n_in * 125 + 47) / 48];
     let n_out = resample_1p92m_to_5m_packed_q(&tx_iq, 32_768, TDD_TX_INVERT_Q, &mut packed).unwrap();
-    // Simulate RX `DUMP_CONFIG_IQ` unpack with `invert_q = true` (cancels TX pre-negation).
+    // Simulate ESP32-S3 RX hardware Q-conjugation (R = -1) followed by `unpack_iq10(..., true)`
+    // (matches `openmac_sdr_pingpong_capture_1p92m` and `TddRadioSession` UL RX).
     let mut pos_re = 0.0f64;
     let mut pos_im = 0.0f64;
     let mut neg_re = 0.0f64;
     let mut neg_im = 0.0f64;
     for (k, &w) in packed[40..n_out.min(1040)].iter().enumerate() {
-        let (ri, rq) = unpack_iq10(w, true);
+        let (hi, hq) = unpack_iq10(w, true); // hardware R = -1
+        let hw_word = (((hi as u32) & 0x3ff) | ((((hq as u32) & 0x3ff) << 10))) as u32;
+        let (ri, rq) = unpack_iq10(hw_word, true); // software invert_q = true restores I+jQ
         let (x, y) = (ri as f64, rq as f64);
         let ap = -2.0 * PI * f_hz * (k as f64) / 5_000_000.0;
         let an = 2.0 * PI * f_hz * (k as f64) / 5_000_000.0;
@@ -179,7 +182,7 @@ fn tdd_tx_rx_q_polarity_preserves_plus_500khz() {
     }
     assert!(
         pos_re.hypot(pos_im) > 20.0 * neg_re.hypot(neg_im),
-        "+500 kHz TX must arrive at +500 kHz RX after TDD_TX_INVERT_Q"
+        "+500 kHz TX must arrive at +500 kHz RX with T=+1, R=-1, RX invert_q=true"
     );
 }
 

@@ -658,7 +658,10 @@ mod device {
             let c16 = slice::from_raw_parts_mut(c16_ptr, fft_n);
             let db = slice::from_raw_parts_mut(db_ptr, fft_n);
             for i in 0..fft_n {
-                c16[i] = C16::from_iq_sample(IqSample::from_raw(bank_ptr.add(i).read_volatile()));
+                let mut s = IqSample::from_raw(bank_ptr.add(i).read_volatile());
+                // ESP32-S3 DUMP_CONFIG_IQ hardware conjugates Q (R = -1); negate to report true RF sign.
+                s.q = s.q.saturating_neg();
+                c16[i] = C16::from_iq_sample(s);
             }
             let dc = remove_dc_offset(c16);
             if let Some(edge) = detect_burst_edge(c16, rate, 100) {
@@ -1672,7 +1675,7 @@ mod device {
                     bank_ref,
                     unit.first,
                     unit.count,
-                    false,
+                    true,
                     &mut buf_2m[pos_2m..],
                 );
                 last_drain_cyc = read_ccount().wrapping_sub(d0);
