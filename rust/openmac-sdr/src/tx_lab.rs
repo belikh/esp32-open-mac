@@ -1260,9 +1260,9 @@ pub fn pack_baseband_to_dac10(
 // ESP32-S3 Xtensa targets. Default firmware builds contain ZERO TX MMIO code.
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
+#[cfg(all(openmac_target_esp32s3, target_arch = "xtensa"))]
 #[inline(always)]
-#[link_section = ".iram1.openmac_tx_lab"]
+#[link_section = ".iram1.openmac_sdr"]
 unsafe fn xtensa_memw_fence() {
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
     core::arch::asm!("memw", options(nostack, preserves_flags));
@@ -1934,7 +1934,7 @@ impl TddRadioSession {
         let clamped = clamp_power_step(requested_power_step, permit).min(TX_BENCH_MAX_POWER_STEP);
         #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
         let saved_sram_usage = unsafe {
-            crate::regs::read32(SENSITIVE_INTERNAL_SRAM_USAGE_3_REG)
+            openmac_idf_sys::mmio::read32(SENSITIVE_INTERNAL_SRAM_USAGE_3_REG)
         };
         #[cfg(not(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa")))]
         let saved_sram_usage = 0u32;
@@ -2220,11 +2220,12 @@ impl TddRadioSession {
                 Boxcar8Decimator, PingPongChunkTracker, PingPongStatus,
             };
             use crate::regs::{
-                apply_bank_owner, bank_base, bank_usage_bit, check_bank_safe_live, read32, write32,
-                DumpCtrl, DUMP_BANK_WORDS, DUMP_CONFIG_IQ, DUMP_CONFIG_REG, DUMP_CTRL_ENABLE_BIT,
+                apply_bank_owner, bank_base, bank_usage_bit, check_bank_safe_live, DumpCtrl,
+                DUMP_BANK_WORDS, DUMP_CONFIG_IQ, DUMP_CONFIG_REG, DUMP_CTRL_ENABLE_BIT,
                 DUMP_CTRL_REG, DUMP_RING_MASK, DUMP_WRITE_INDEX_REG, RING_SENTINEL,
                 SRAM_USAGE_3_REG,
             };
+            use openmac_idf_sys::mmio::{read32, write32};
             check_bank_safe_live(1).and_then(|_| check_bank_safe_live(2))?;
             let mut tracker = PingPongChunkTracker::new(cfg)?;
             let mut boxcar = Boxcar8Decimator::new();
