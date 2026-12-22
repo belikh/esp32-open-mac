@@ -62,6 +62,39 @@ Two hardware interrupt paths sit in IRAM. `openmac-hal` routes `ETS_WIFI_MAC_INT
 
 `openmac-ble` registers `rwble_isr` with `ESP_INTR_FLAG_IRAM` on `ETS_RWBLE_INTR_SOURCE`. On `INT_RX`, `INT_ENDEVT`, or `INT_SKIPEVT`, the ISR wakes `openmac_ble` using `vTaskGenericNotifyGiveFromISR` and yields via `_frxt_setup_switch`.
 
+## Boot initialisation sequence
+
+`app_main()` in `rust/openmac-app/src/main_app.rs` brings up NVS, network interfaces, Wi-Fi, OTA, and the serial CLI in deterministic order:
+
+1. Call `nvs_flash_init()`; erase and reinitialise the `nvs` partition if `ESP_ERR_NVS_NO_FREE_PAGES` or `ESP_ERR_NVS_NEW_VERSION_FOUND` occurs.
+2. Log `get_phy_version_str()` (`711,open-s3,rust` on ESP32-S3 or `,open-esp32,rust,0.1.0` on ESP32).
+3. Call `esp_netif_init()`, `esp_event_loop_create_default()`, `openmac_init_mac_addresses()`, and `openmac_netif_start()`.
+4. Bring up both `AP_2` and `MESH_1` virtual interfaces (`openmac_netif_up()`).
+5. Initialise Wi-Fi (`esp_wifi_init(&wifi_cfg)`), apply mesh or STA/AP config from `sdkconfig`, and start `wifi_hardware` (`Core 0`, priority `23`) plus `rust_mac_task`.
+6. Start `openmac_ota` on TCP port `8080` when `CONFIG_OPENMAC_OTA_ENABLE=y` and `openmac_cli` (`Core 1` on ESP32-S3) when `CONFIG_OPENMAC_BENCH_CLI=y`.
+
+BLE, SDR, LTE, and multi-protocol tasks remain idle with zero DMA/PSRAM allocations until triggered by CLI commands or C-ABI calls.
+
+## Cross-core locking and memory ownership
+
+Because Wi-Fi and BLE real-time state machines execute on Core 0 while CLI commands and DSP scan tasks execute on Core 1, cross-core callers never mutate active DMA descriptors directly:
+
+- `openmac-ble` stages advertising and scan configuration updates under `S_ADV_CFG_LOCK` (`S_STAGED_ADV`, `S_ADV_RECONFIG_PENDING`, `S_SCAN_RECONFIG_PENDING`) and wakes Core 0 via `ble_notify_sched_task()`.
+- `openmac-hal` drains `PENDING_DMA_INT_CAUSE` atomically in `wifi_hardware_task`, uses `tx_dma_memory_barrier()` (`fence(SeqCst)` plus Xtensa `memw`) before arming TX slots, and quiesces active slots under `S_TX_PAUSED` during channel switches.
+- `openmac-sdr` serialises radio tuning and capture sessions under `RadioSessionGuard` (`S_RADIO_BUSY`) and `S_STATE_LOCK`, while `tx-lab` bank playback executes inside `.iram1.openmac` under `IrqMaskGuard` (`rsil 15` / `wsr.ps + rsync`).
+- `openmac-app` allocates heavy transient buffers (`LteUe`, `LteModem`, `LoraWorkspace2G4`, `FlrcWorkspace`, `LteNetifSink` rings, and I/Q slices) in Octal PSRAM via `alloc_psram_only`, keeping `openmac_cli` stack usage under 3 KiB.
+
+## Subsystem architecture guides
+
+Each subsystem section documents its register maps, state machines, and crate internals in full:
+
+- [Wi-Fi 802.11](../wifi/overview.md) and [MAC architecture and FFI](../wifi/mac-architecture-and-ffi.md) for the 12-frame smart pool, A-MPDU recovery, and `esp_wifi` C ABI.
+- [PHY and mask ROM](../phy-hal/overview.md) for ESP32-S3/ESP32 ROM overrides and `openmac-idf-sys` MMIO/RTOS wrappers.
+- [BLE 5.0](../ble/overview.md) for RW-BLE Exchange Memory DMA, LLCP queue reservation, and ATT/GATT handling.
+- [SDR Engine](../sdr/overview.md) for bank reservation, FastLock LO, SWAR decimation, and gated DAC playback.
+- [LTE Stack](../lte/overview.md) for DL/UL PHY, UPER/NAS codecs, `LteModem`, SoftSIM, and `lte0`.
+- [Multi-Protocol Radio](../multi-protocol/overview.md) for standalone `no_std` ELRS, RC, ESB/ANT+, DECT, NTN, and DVB-T DSP crates.
+
 ESP32-S3 behaviour is verified on hardware. Legacy ESP32 is verified by blob-free builds, linker-map checks, and host tests because no ESP32 board sits on the test bench.
 
 **See also**
@@ -69,4 +102,5 @@ ESP32-S3 behaviour is verified on hardware. Legacy ESP32 is verified by blob-fre
 - [Zero-blob PHY and radio shims](zero-blob-phy.md)
 - [LTE and SDR design](lte-and-sdr-design.md)
 - [Crate reference](../reference/crates.md)
+- [Registers and error lookup](../reference/registers-and-errors.md)
 - [Build and test](../develop/build-and-test.md)

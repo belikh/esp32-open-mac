@@ -8,7 +8,7 @@ audience: users
 status: stable
 ---
 
-`esp32-open-mac` supports four IEEE 802.11 operating modes across three `esp_netif` interfaces: `WIFI_STA_DEF`, `WIFI_AP_DEF`, and `OPENMAC_MESH`. Select the startup mode with `CONFIG_OPENMAC_DEFAULT_MODE` in `menuconfig`, or switch at runtime via `esp_wifi_set_mode()` and the serial CLI (`CONFIG_OPENMAC_BENCH_CLI=y`).
+`esp32-open-mac` supports four IEEE 802.11 operating modes across three `esp_netif` interfaces: `WIFI_STA_DEF`, `WIFI_AP_DEF`, and `OPENMAC_MESH`. Select the startup mode via the `OPENMAC_DEFAULT_MODE` choice in `menuconfig` (which sets `CONFIG_OPENMAC_MODE_MESH`, `CONFIG_OPENMAC_MODE_STA`, `CONFIG_OPENMAC_MODE_AP`, or `CONFIG_OPENMAC_MODE_APSTA`), or switch at runtime via `esp_wifi_set_mode()` and the serial CLI (`CONFIG_OPENMAC_BENCH_CLI=y`).
 
 ## Operating modes
 
@@ -64,6 +64,32 @@ ping 192.168.10.1 10
 
 `chan` and `csa` accept channels `1` to `13` with optional `20`, `40+`, or `40-`. See [[reference/cli-commands|CLI command reference]] for `iperf`, `scan`, and `mac`.
 
+## Simultaneous SoftAP and mesh startup
+
+In `rust/openmac-app/src/main_app.rs`, `app_main()` brings up both `AP_2` and `MESH_1` `esp_netif` handles (`openmac_netif_up()`) when `CONFIG_OPENMAC_MODE_MESH=y`. That allows a bench node to join an encrypted 802.11s mesh backhaul while exposing a local SoftAP interface when switched to AP+STA or configured via `esp_wifi`.
+
+## Built-in TCP and UDP iperf
+
+Measure throughput across STA, SoftAP, or 802.11s mesh without external binaries using the `openmac_iperf` task (`4,096`-byte stack, `1,460`-byte packet buffer, TCP/UDP port `5001`):
+
+```text title="Run TCP and UDP iperf tests"
+iperf -s -t 30
+iperf -c 192.168.10.1 -t 15
+iperf -c 192.168.10.1 -u -t 15
+iperf stop
+```
+
+Server mode times out if no client connects within `-t <sec>` (or `3` seconds of UDP silence after traffic begins). Client mode defaults to `10` seconds when `-t` is omitted and backs off cleanly on `ENOMEM` or `ENOBUFS`.
+
+## Hardened TX scheduling and link stability
+
+Four MAC and HAL mechanisms protect links under congestion and channel switches:
+
+- **Priority TX slot `0`:** `openmac-hal` reserves hardware TX slot `0` for Management, Control, and EAPOL frames so heavy data or [[term:A-MPDU]] traffic on slots `1..3` (`1..4` on ESP32) cannot starve SAE, 4-way handshakes, or HWMP peering. See [[wifi/hal-dma-and-tx-hardening]].
+- **Non-dropping A-MPDU recovery:** `TxAmpduCollector` retries stalled TX batches up to `4` times (`20 ms` max queue age) before dropping and emitting a Compressed [[term:BAR]] to keep the receiver's reorder window synchronised. See [[wifi/ampdu-and-rate-control]].
+- **Rate probing stability:** `PeerRateState` ignores failed probe attempts when counting consecutive failures so transient interference does not trigger premature MCS step-downs.
+- **Quiesced channel switches:** `chan` and `csa` pause TX (`S_TX_PAUSED`), drain or abort active hardware slots over up to `20 ms`, update HT20/HT40 registers, and then resume transmission. See [[wifi/sta-ap-and-rsna]] and [[wifi/mesh-80211s]].
+
 ## Pair with an OpenWrt mesh router
 
 Configure a 2.4 GHz `mac80211` mesh interface on OpenWrt with `wpad-mesh-mbedtls` or `wpad-mesh-openssl` installed.
@@ -113,6 +139,18 @@ cat /tmp/dhcp.leases
 ```
 
 An active peer reports `mesh plink: ESTAB`, `authorized: yes`, and `MFP: yes`. OpenWrt device names (`radio1`) vary by board, so confirm your 2.4 GHz radio name with `uci show wireless` before committing.
+
+### Verify DHCP, ping, and throughput on the node
+
+Confirm the mesh interface obtained an IPv4 lease from OpenWrt and reaches the gateway cleanly:
+
+```text title="Verify mesh IPv4 connectivity on serial console"
+status
+ping 192.168.10.1 10
+iperf -c 192.168.10.1 -t 10
+```
+
+Expected `status` output prints `mesh netif: up=1 ip=192.168.10.<x> gw=192.168.10.1`. See [[wifi/mesh-80211s|IEEE 802.11s mesh]] for SAE Group 19, AMPE, and HWMP path discovery details.
 
 :::see-also
 - [[guides/ota-and-coex|OTA updates and BLE coexistence]]

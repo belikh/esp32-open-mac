@@ -53,7 +53,18 @@ python3 tools/ota_flash.py 192.168.10.100 --reboot
 | `--reboot` | Off | Restarts the node via `POST /reboot`. |
 | `--wait-confirm` | `35` | Seconds to poll `GET /status` after reboot waiting for the new slot with `pending_verify=false`. |
 
-`tools/ota_flash.py` refuses files missing the `0xE9` magic byte before contacting the node. For payloads over 4,096 bytes, it paces TCP writes in 4,096-byte chunks with a 10 ms pause between chunks.
+`tools/ota_flash.py` refuses files missing the `0xE9` magic byte before contacting the node. For payloads over 4,096 bytes, it paces TCP writes in 4,096-byte chunks with a 10 ms pause between chunks. When updating mesh nodes behind an OpenWrt gateway, pass `--via user@router` so `tools/ota_flash.py` forwards HTTP requests over SSH without exposing port `8080` to the WAN. After rebooting into the new slot, it polls `GET /status` for up to `--wait-confirm` seconds (`35` s default) until `pending_verify` drops to `false`.
+
+### HTTP error responses and `GET /status` fields
+
+| HTTP status | Triggering endpoint | Cause and recovery |
+| --- | --- | --- |
+| `400 Bad Request` | `POST /ota` | Missing `Content-Length`, missing `0xE9` ESP magic byte, or `sha256 mismatch` against `X-OTA-SHA256`. |
+| `401 Unauthorized` | `POST /ota`, `/ota/confirm`, `/cmd`, `/reboot` | `CONFIG_OPENMAC_OTA_TOKEN` is non-empty and `X-OTA-Token` header did not match in constant time. |
+| `413 Payload Too Large` | `POST /ota` | Firmware `.bin` exceeds inactive `ota_0`/`ota_1` slot size (`0x1f0000` bytes). |
+| `501 Not Implemented` | `POST /cmd` | Firmware was compiled with `CONFIG_OPENMAC_BENCH_CLI=n`. |
+
+During `POST /ota`, the server calls `aquila_stream_stop()` before writing flash so CSI DMA traffic never competes with flash writes. `GET /status` reports `mac`, `node_id`, `partition`, `version`, `sha256` (first 8 bytes), `pending_verify`, `uptime_s`, `free_dma`, `csi_enabled`, `ota_port`, and live BLE counters (`ble_inited`, `ble_adv`, `ble_scan`, `ble_conn`, `ble_gatt_rx`, `ble_gatt_tx`).
 
 ## BLE 5.0 GATT and 802.11s coexistence
 
@@ -89,6 +100,8 @@ ble status
 
 Inspect `ble_adv`, `ble_conn`, `ble_gatt_rx`, `ble_gatt_tx`, `ble_skip_irq`, and `ble_err_irq` in `ble status` or `GET /status` to monitor radio contention.
 
+`openmac_coex_pack_tx_plcp2_pti()` preserves bits `[3:0]` of `PLCP2`, and `openmac_coex_pack_tx_config_pti()` preserves bits `[27:0]` of `TX_CONFIG`. On the BLE side, `pack_et_entry()` clamps `pti` to `0..=15` (`BLE_PTI_MAX`) so priority values never spill into bit `12`. See [Coex PTI and crypto](../wifi/coex-pti-and-crypto.md) and [RW-BLE registers and Exchange Memory](../ble/rwble-registers-and-em.md) for full register bitfields.
+
 > [!WARNING]
 > BLE advertising retunes the shared [RFPLL](../reference/glossary.md#term-rfpll) roughly every 50 ms. Run `ble gatt off` (or `ble adv off`) before off-channel SDR or LTE captures, then restore `sdr freq 2412` and restart BLE afterward.
 
@@ -97,4 +110,6 @@ Inspect `ble_adv`, `ble_conn`, `ble_gatt_rx`, `ble_gatt_tx`, `ble_skip_irq`, and
 - [BLE 5.0 peripheral and GATT](ble.md)
 - [Operating modes and OpenWrt mesh](modes.md)
 - [SDR capture and LTE](sdr-and-lte.md)
+- [Coex PTI and crypto](../wifi/coex-pti-and-crypto.md)
+- [BLE 5.0 overview](../ble/overview.md)
 - [Configuration reference](../reference/configuration.md)

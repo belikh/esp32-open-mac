@@ -75,8 +75,35 @@ wifi:
 
 To flash the compiled image, run `esphome run esphome/esp32s3-openmac.yaml`. See [[develop/troubleshooting|Troubleshooting]] if the linker reports `__wrap_esp_log_format`.
 
+## Component wiring and Kconfig overrides
+
+`components/openmac_wifi/__init__.py` in `belikh/esphome-components` generates ESP-IDF `sdkconfig` options and registers the four replacement components (`components/esp_wifi`, `components/esp_phy`, `components/80211_mac_rust`, and HAL/PTI shims) inside ESPHome's build tree.
+
+| YAML key | Kconfig symbol set | Default in component |
+| --- | --- | --- |
+| `mode` (`STA`, `AP`, `APSTA`, `MESH`) | `CONFIG_OPENMAC_MODE_*` | `STA` |
+| `channel` (`1..=13`) | `CONFIG_OPENMAC_MESH_CHANNEL` | `1` |
+| `ht`, `ht40`, `ampdu` | `CONFIG_OPENMAC_HT_ENABLE`, `HT40_ENABLE`, `AMPDU_ENABLE` | `true`, `false`, `true` |
+| `hw_crypto` | `CONFIG_OPENMAC_HW_CRYPTO_ENABLE` | `true` |
+| `coex_pti` | `CONFIG_OPENMAC_COEX_PTI_ENABLE` | `true` (S3) / `false` (ESP32) |
+
+The component forces `CONFIG_APP_NO_BLOBS=y`, `CONFIG_BT_ENABLED=n`, `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=n`, `CONFIG_OPENMAC_BENCH_CLI=n`, and the MbedTLS ECP/CMAC/CCM/HKDF options needed for WPA3-SAE and mesh peering. See [[wifi/esp-wifi-shim-and-netif|esp_wifi shim and netif]] for how `esp_wifi_*` calls bridge into `rust_crate`.
+
+## Verify zero proprietary blobs in ESPHome builds
+
+Inspect the generated ESPHome linker map after compiling `esp32s3-openmac.yaml` to confirm zero Espressif wireless archives linked in:
+
+```sh title="Audit ESPHome linker map for zero proprietary archives"
+grep -E 'lib(phy|rtc|pp|net80211|core|coexist|mesh|smartconfig|espnow|btbb|btdm_app)\.a' \
+  esphome/.esphome/build/esp32s3-openmac/build/esp32s3-openmac.map
+```
+
+A clean build prints zero matching lines, matching the `esphome-check` CI job in `.github/workflows/ci.yml`. See [[develop/tx-lab-and-ci|TX lab gating and CI]] for CI details.
+
 :::see-also
 - [[start/install|Build and flash]]
+- [[wifi/esp-wifi-shim-and-netif|esp_wifi shim and netif]]
+- [[phy-hal/overview|PHY and mask ROM overview]]
 - [[reference/configuration|Configuration reference]]
 - [[develop/troubleshooting|Troubleshooting]]
 :::

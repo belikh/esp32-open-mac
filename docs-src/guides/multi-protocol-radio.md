@@ -136,6 +136,21 @@ VHF Band III (`174..=230 MHz`), UHF (`470..=862 MHz`), and Australian UHF (`520.
 
 `openmac-dvbt` implements ETSI EN 300 744 `2K`/`8K` COFDM, TPS `BCH(67,53)`, punctured Viterbi (`1/2, 2/3, 3/4, 5/6, 7/8`), Forney (`I=12, M=17`), `RS(204,188)`, and MPEG-TS sync verified on host I/Q.
 
+## Host-I/Q testing for out-of-band and TX DSP
+
+Protocols outside the ESP32-S3 RFPLL window (`elrs` sub-GHz, `dect`, `ntn` L-band, and `dvbt` VHF/UHF) and all `tx-lab` modulators are tested on Linux hosts with synthetic or recorded I/Q slices:
+
+```sh title="Run host-I/Q and tx-lab loopback tests per crate"
+cargo test -p openmac-elrs --features tx-lab
+cargo test -p openmac-rc --features tx-lab
+cargo test -p openmac-ism24 --features tx-lab
+cargo test -p openmac-dect --features tx-lab
+cargo test -p openmac-ntn --features tx-lab
+cargo test -p openmac-dvbt --features tx-lab
+```
+
+Enabling `tx-lab` in host tests exercises DAC10 scaling (`LoraModulator::modulate_scaled`, `FlrcModulator::modulate_scaled`, `openmac_ism24::gfsk::modulate_bits_scaled`, `openmac_dect::gfsk::modulate_bits_scaled`, `modulate_ira_burst`, `scale_to_iq16_dac10`), `invert_q` pre-compensation, and roundtrip CRC/FEC verification without touching hardware registers.
+
 ## Common errors
 
 - `another radio scan is running`: one scan job holds `S_RADIO_RUNNING`. Wait for the previous scan to print its summary or hit the `30 s` timeout.
@@ -145,9 +160,14 @@ VHF Band III (`174..=230 MHz`), UHF (`470..=862 MHz`), and Australian UHF (`520.
 - `UNSUPPORTED ...`: the requested frequency sits outside the ESP32-S3 native RFPLL window (`2000..=2800 MHz`, or `2000..=2200 MHz` for `ntn`). Feed captured host I/Q to the crate tests instead.
 
 :::see-also
+- [[multi-protocol/overview|Multi-protocol radio overview]]
+- [[multi-protocol/elrs|ELRS]]
+- [[multi-protocol/rc-protocols|RC protocols]]
+- [[multi-protocol/ism24-esb-and-ant|ISM 2.4 GHz ESB and ANT+]]
+- [[multi-protocol/dect|DECT]]
+- [[multi-protocol/ntn-satellite|NTN and MSS satellite]]
+- [[multi-protocol/dvbt-cofdm|DVB-T COFDM]]
 - [[guides/sdr-and-lte|SDR capture and LTE receiver]]
-- [[guides/ble|BLE controller and GATT server]]
 - [[reference/cli-commands|CLI commands]]
-- [[reference/crates|Rust workspace crates]]
-- [[develop/troubleshooting|Troubleshooting]]
+- [[develop/tx-lab-and-ci|TX lab gating and CI]]
 :::

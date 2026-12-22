@@ -47,10 +47,35 @@ On legacy ESP32, `phy_get_romfuncs()` resides at `0x40004100`, `rom_phyFuns` at 
 
 `openmac-idf-sys` supplies generated bindgen bindings, MMIO helpers, FreeRTOS wrappers, and `sdkconfig` constants shared across crates. `openmac-crypto` binds MbedTLS ECP, CMAC, CCM, and HKDF primitives for `rust_crate` without FreeRTOS coupling.
 
+## PLL tracking lock and chip revision handling
+
+Sharing one RFPLL across Wi-Fi, BLE, and SDR/LTE requires coordinating background calibration with off-channel captures and DAC playback:
+
+- `phy_track_pll_pause(pause: bool)` in `rust/openmac-phy/src/common.rs` maintains the atomic refcount `S_PLL_TRACK_PAUSE_CNT`. SDR `TxFrontendGuard` and capture loops pause background PLL tracking before tuning so periodic temperature adjustments do not overwrite manual SDM settings.
+- `phy_s3_get_chip_ver()` and `phy_s3_tx_power_step_params(step)` in `rust/openmac-phy/src/esp32s3/cal.rs` distinguish ESP32-S3 V0 (`-148..+48` qdB) from V1 (`-112..+40` qdB) TX PBUS and gain tables, ensuring `rom_set_tx_gain_mem()` receives the correct `dco_tbl` and `txiq_word` parameters.
+- `wait_rfpll_cal_end()` and `wait_freq_set_busy()` in `rust/openmac-phy/src/esp32s3/rfpll_freq.rs` bound hardware register polls at `HW_BUSY_SPIN_LIMIT = 100_000` iterations so an unclocked peripheral never hangs Core 0.
+
 `esp32s3` runs all five crates on physical silicon. Legacy `esp32` builds and passes host MMIO tests for `openmac-phy`, `openmac-hal`, and `openmac-wifi`, while `openmac-ble` and `openmac-coex` PTI target ESP32-S3 hardware.
+
+## Target verification matrix (ESP32-S3 vs classic ESP32)
+
+| Capability | ESP32-S3 (`esp32s3`) | Classic ESP32 (`esp32`) | Verification scope |
+| --- | --- | --- | --- |
+| Zero-blob Wi-Fi MAC (`rust_crate`, `openmac-wifi`, `openmac-hal`) | Supported (4 TX slots, HT20/40, A-MPDU) | Supported (5 TX slots, legacy rates) | S3 hardware + ESP32 zero-blob build and host tests |
+| Pure-Rust PHY & mask ROM (`openmac-phy`) | `0x4000_5c58` (165 slots, 30 overrides) | `0x4000_4100` (107 slots) | S3 hardware + ESP32 zero-blob build and host tests |
+| Hardware CCMP-128 & software fallback | 16 key slots (`0x6003_3800`) | 16 key slots (`0x3ff7_3800`) | S3 hardware + host crypto tests |
+| Hardware PTI coexistence (`openmac-coex`) | Supported (`0x6003_5084..`) | Disabled (`CONFIG_OPENMAC_COEX_PTI_ENABLE=n`) | S3 hardware + host packing tests |
+| Inline CSI & AQCI v1.1 (`openmac-csi`) | Supported (`640` B max, gain lock, CFO) | Returns `ESP_ERR_NOT_SUPPORTED` | S3 hardware + host codec tests |
+| Pure-Rust BLE 5.0 controller (`openmac-ble`) | Supported (`0x6003_1000`, 56 EMI slots) | Returns `-1` | S3 hardware + `ble_hw` host tests |
+| Dual-bank SDR & LTE RF (`openmac-sdr`, `openmac-lte`) | Supported (`2000..=2800` MHz, 128 KiB ring) | Returns `ESP32-S3 target only` | S3 hardware + host PHY/modem tests |
+| `lte loopback`, `lte sim`, and `lte netif` | Supported | Supported (no RF) | S3 hardware + host tests |
 
 :::see-also
 - [[concepts/architecture|Architecture]]
+- [[phy-hal/overview|PHY and mask ROM overview]]
+- [[phy-hal/esp32s3-phy-and-rom|ESP32-S3 PHY and ROM]]
+- [[phy-hal/esp32-phy-and-rom|ESP32 PHY and ROM]]
+- [[wifi/esp-wifi-shim-and-netif|esp_wifi shim and netif]]
 - [[guides/ble|BLE 5.0 GATT server]]
 - [[guides/ota-and-coex|OTA updates and coexistence]]
 - [[reference/crates|Crate reference]]

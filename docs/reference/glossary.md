@@ -8,7 +8,12 @@ Definitions below are loaded from `docs.config.json` and cross-linked from every
 - <a id="term-agc"></a>**AGC**: Automatic Gain Control: receiver baseband gain loop latched on RX start (0x6001c06c) and optionally locked via 0x6001c02c on ESP32-S3.
 - <a id="term-ampe"></a>**AMPE**: Authenticated Mesh Peering Exchange: IEEE 802.11s peering state machine protected by AES-SIV keys derived from SAE.
 - <a id="term-aqci"></a>**AQCI**: Aquila CSI wire protocol: UDP datagram framing (wire_major=1, wire_minor=1, default port 9100) carrying int8 I/Q subcarriers and a 16-byte directed metadata trailer.
+- <a id="term-att"></a>**ATT**: Attribute Protocol: BLE client/server protocol carrying service discovery, reads, writes, and notifications over L2CAP CID 0x0004.
+- <a id="term-bar"></a>**BAR**: Block Ack Request: IEEE 802.11 control frame (Compressed BAR) used to solicit an immediate Block Ack and advance the RX reorder window.
+- <a id="term-bip-cmac-128"></a>**BIP-CMAC-128**: Broadcast/Multicast Integrity Protocol using AES-128 CMAC to authenticate group-addressed IEEE 802.11w management frames.
 - <a id="term-ble"></a>**BLE**: Bluetooth Low Energy: 2.4 GHz low-power wireless protocol driven on ESP32-S3 by the pure-Rust RW-BLE 5.0 controller in openmac-ble.
+- <a id="term-block-ack"></a>**Block Ack**: IEEE 802.11n acknowledgement mechanism that reports reception of up to 64 (8 in OpenMAC) aggregated MPDUs in one bitmap.
+- <a id="term-bsr"></a>**BSR**: Buffer Status Report: LTE MAC control element (TS 36.321 Table 6.1.3.1-1 index 0..=63) reporting buffered uplink bytes to the eNodeB.
 - <a id="term-ccmp-128"></a>**CCMP-128**: AES-128 Counter Mode with CBC-MAC Protocol used to encrypt and authenticate IEEE 802.11 data and management frames.
 - <a id="term-cfo"></a>**CFO**: Carrier Frequency Offset: per-frame frequency error extracted from rx_ctrl Word 4 bits \[19:10\] (16/13 kHz per LSB) on ESP32-S3.
 - <a id="term-cir"></a>**CIR**: Channel Impulse Response: delay-domain multipath profile obtained from inverse FFT of stitched wideband CSI subcarriers.
@@ -16,23 +21,38 @@ Definitions below are loaded from `docs.config.json` and cross-linked from every
 - <a id="term-csi"></a>**CSI**: Channel State Information: complex per-subcarrier channel estimates captured inline from ESP32-S3 RX DMA buffers without proprietary blobs.
 - <a id="term-ctdo"></a>**CTDO**: Crystal-Disciplined Timing Offset: closed-loop LTE frequency and timing tracking that stores crystal corrections in ESP32-S3 frequency-memory slots.
 - <a id="term-dac"></a>**DAC**: Digital-to-Analogue Converter: baseband transmit waveform engine backed by three 64 KiB sample banks on ESP32-S3.
+- <a id="term-dci"></a>**DCI**: Downlink Control Information: LTE PDCCH scheduling payload (such as Format 0 for UL grants and Format 1A/1C for DL assignments).
 - <a id="term-dect"></a>**DECT**: Digital Enhanced Cordless Telecommunications: 1880 to 1930 MHz 1.152 Mbit/s GFSK TDMA cordless standard implemented as a no_std host-I/Q crate.
 - <a id="term-dvb-t"></a>**DVB-T**: Digital Video Broadcasting Terrestrial: ETSI EN 300 744 2K/8K COFDM broadcast television receiver DSP implemented in openmac-dvbt.
+- <a id="term-dwpts"></a>**DwPTS**: Downlink Pilot Time Slot: downlink portion of an LTE TDD special subframe whose symbol count (3 to 12) depends on special subframe configuration.
 - <a id="term-eea2"></a>**EEA2**: EPS Encryption Algorithm 2: AES-128 CTR cipher specified by 3GPP for LTE NAS and RRC confidentiality protection.
 - <a id="term-eia2"></a>**EIA2**: EPS Integrity Algorithm 2: AES-128 CMAC algorithm specified by 3GPP for LTE NAS and RRC integrity protection.
 - <a id="term-elrs"></a>**ELRS**: ExpressLRS: open-source low-latency radio control link using LoRa CSS and FLRC modulation, implemented in openmac-elrs.
+- <a id="term-emm"></a>**EMM**: EPS Mobility Management: 3GPP NAS protocol layer (PD 0x07) handling Attach, Detach, Authentication, Security Mode, and Tracking Area Updates.
 - <a id="term-esb"></a>**ESB**: Enhanced ShockBurst: Nordic 2.4 GHz packet protocol supporting 1 Mbps and 2 Mbps modes, dynamic payload length, and ACK payloads.
+- <a id="term-esm"></a>**ESM**: EPS Session Management: 3GPP NAS protocol layer (PD 0x02) handling PDN connectivity and EPS bearer activation inside EMM containers.
+- <a id="term-flrc"></a>**FLRC**: Fast Long Range Communication: 2.4 GHz GFSK-like packet modulation at 650 kbit/s or 1.3 Mbit/s supported by openmac-elrs.
 - <a id="term-fstd"></a>**FSTD**: Frequency Switched Transmit Diversity: LTE four-port diversity scheme paired with SFBC on PBCH, PDCCH, and PDSCH transmissions.
 - <a id="term-gatt"></a>**GATT**: Generic Attribute Profile: BLE application layer organising services, characteristics, reads, writes, and notifications over ATT and L2CAP.
+- <a id="term-gfsk"></a>**GFSK**: Gaussian Frequency-Shift Keying: continuous-phase frequency modulation with Gaussian pulse shaping used by BLE, ESB, ANT+, DECT, and RC links.
+- <a id="term-guti"></a>**GUTI**: Globally Unique Temporary Identifier: 3GPP NAS subscriber identity assigned by the MME in Attach Accept or TAU Accept.
+- <a id="term-harq"></a>**HARQ**: Hybrid Automatic Repeat Request: LTE L1/MAC retransmission protocol (8 FDD processes or TDD config-dependent processes) using redundancy versions 0, 2, 3, and 1.
 - <a id="term-hwmp"></a>**HWMP**: Hybrid Wireless Mesh Protocol: on-demand and proactive Layer 2 path selection protocol for IEEE 802.11s meshes.
+- <a id="term-l2cap"></a>**L2CAP**: Logical Link Control and Adaptation Protocol: BLE multiplexing layer carrying ATT (CID 0x0004), signalling (0x0005), and SMP (0x0006).
+- <a id="term-llcp"></a>**LLCP**: Link Layer Control Protocol: BLE Link Layer control channel (LLID = 3) for feature exchange, version exchange, and connection termination.
+- <a id="term-lora"></a>**LoRa**: Chirp Spread Spectrum modulation used by ExpressLRS across 2.4 GHz and sub-GHz bands with spreading factors SF5 to SF12.
 - <a id="term-mac"></a>**MAC**: Medium Access Control: Layer 2 sublayer that handles framing, association, security, rate control, and channel access.
 - <a id="term-mib"></a>**MIB**: Master Information Block: 24-bit LTE system configuration payload broadcast on PBCH carrying downlink bandwidth, PHICH config, and SFN.
 - <a id="term-milenage"></a>**Milenage**: 3GPP mutual authentication and key generation algorithm suite using AES-128 to compute RES, CK, IK, AK, and AUTS resync tokens.
+- <a id="term-nas"></a>**NAS**: Non-Access Stratum: 3GPP control plane layer between UE and MME comprising EMM mobility and ESM session management protocols.
 - <a id="term-ntn"></a>**NTN**: Non-Terrestrial Network: 3GPP Release 17 satellite LTE and MSS architecture with large Doppler shifts and timing advance, implemented in openmac-ntn.
 - <a id="term-pbch"></a>**PBCH**: Physical Broadcast Channel: LTE downlink channel carrying the MIB in subframe 0 of every radio frame.
+- <a id="term-pcfich"></a>**PCFICH**: Physical Control Format Indicator Channel: LTE downlink channel in symbol 0 carrying the CFI (1, 2, or 3 OFDM symbols for PDCCH).
 - <a id="term-pdcch"></a>**PDCCH**: Physical Downlink Control Channel: LTE control channel carrying scheduling grants across the full cell downlink bandwidth.
 - <a id="term-pdsch"></a>**PDSCH**: Physical Downlink Shared Channel: LTE downlink data channel carrying user traffic and System Information Blocks such as SIB1.
+- <a id="term-phich"></a>**PHICH**: Physical Hybrid-ARQ Indicator Channel: LTE downlink channel carrying ACK/NACK feedback for uplink PUSCH transmissions.
 - <a id="term-phy"></a>**PHY**: Physical Layer: pure-Rust radio baseband, RFPLL tuning, and calibration routines interfacing with silicon mask ROM.
+- <a id="term-plmn"></a>**PLMN**: Public Land Mobile Network: 3GPP operator identifier formed by a 3-digit MCC and 2- or 3-digit MNC.
 - <a id="term-pmf"></a>**PMF**: Management Frame Protection (IEEE 802.11w): protects unicast management frames with CCMP-128 and broadcast management frames with BIP-CMAC-128.
 - <a id="term-prach"></a>**PRACH**: Physical Random Access Channel: LTE uplink preamble channel used for initial cell access and timing alignment.
 - <a id="term-psram"></a>**PSRAM**: Pseudo-Static RAM: external 8 MB Octal SPI RAM on ESP32-S3R8 holding MacRuntime and captured SDR sample rings.
@@ -41,12 +61,19 @@ Definitions below are loaded from `docs.config.json` and cross-linked from every
 - <a id="term-pusch"></a>**PUSCH**: Physical Uplink Shared Channel: LTE uplink data channel carrying scheduled user payloads and control multiplexing.
 - <a id="term-rann"></a>**RANN**: Root Announcement: periodic HWMP frame flooded by a root mesh node to build proactive tree paths.
 - <a id="term-rfpll"></a>**RFPLL**: Radio Frequency Phase-Locked Loop: local oscillator shared by Wi-Fi, BLE, and SDR on ESP32-S3, tuning roughly 2.0 to 2.8 GHz.
+- <a id="term-riv"></a>**RIV**: Resource Indication Value: compact LTE DCI encoding of starting PRB and contiguous PRB allocation length.
+- <a id="term-rlc-am"></a>**RLC AM**: Radio Link Control Acknowledged Mode: LTE L2 ARQ and segmentation protocol supporting reliable DRB1 IPv4 delivery.
+- <a id="term-rrc"></a>**RRC**: Radio Resource Control: 3GPP Layer 3 access stratum protocol (TS 36.331) encoding SIBs, connection setup, security mode, and bearer reconfiguration.
 - <a id="term-sae"></a>**SAE**: Simultaneous Authentication of Equals: password-authenticated Diffie-Hellman key exchange on NIST P-256 (Group 19).
 - <a id="term-sc-fdma"></a>**SC-FDMA**: Single-Carrier Frequency-Division Multiple Access: DFT-spread OFDM modulation used on LTE uplinks to reduce peak-to-average power ratio.
 - <a id="term-sfbc"></a>**SFBC**: Space-Frequency Block Coding: LTE two-port Alamouti transmit diversity scheme applied across adjacent subcarrier pairs.
 - <a id="term-sib1"></a>**SIB1**: System Information Block 1: LTE broadcast scheduling message on PDSCH defining cell identity, PLMN, and scheduling for SIB2.
+- <a id="term-sib2"></a>**SIB2**: System Information Block 2: LTE broadcast message carrying PRACH parameters, UL bandwidth, and RRC timers T300/T301.
 - <a id="term-softsim"></a>**SoftSIM**: Software SIM profile stored in RAM or NVS holding subscriber keys for on-device Milenage authentication without a physical card.
 - <a id="term-swar"></a>**SWAR**: SIMD Within A Register: packed integer arithmetic processing multiple I/Q samples per CPU instruction inside IRAM.
+- <a id="term-tai"></a>**TAI**: Tracking Area Identity: 3GPP location area identifier combining a PLMN ID and a 16-bit Tracking Area Code (TAC).
+- <a id="term-tbs"></a>**TBS**: Transport Block Size: LTE payload bit/byte size selected from 3GPP TS 36.213 Table 7.1.7.2.1-1 using I_TBS and N_PRB.
+- <a id="term-uper"></a>**UPER**: Unaligned Packed Encoding Rules: ITU-T X.691 bit-packed ASN.1 wire encoding used by LTE RRC messages.
 - <a id="term-usim"></a>**USIM**: Universal Subscriber Identity Module: 3GPP subscriber identity and cryptographic authentication application emulated by SoftSIM.
 
 **See also**

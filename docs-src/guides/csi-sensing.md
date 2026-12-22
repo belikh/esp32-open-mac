@@ -109,6 +109,14 @@ Two stepped-band plans sweep 80 MHz of the 2.4 GHz band with a `40 ms` dwell per
 
 The task increments `sweep_id` every time `hop_idx` returns to `0`. Receivers stitch the subcarriers across one `sweep_id` and compute an inverse FFT to estimate the wideband [[term:CIR]].
 
+### Sounding probes and beacon clamping
+
+When passive background traffic is sparse, trigger explicit MCS0 HT Data-Null sounding frames on the transmitter or peer:
+
+- `csi probe ht20 4` (or `ht40`) emits `1..=32` Data-Null frames spaced by `15 ms`.
+- `csi beacon 40` schedules periodic HT20 Data-Null frames; non-zero intervals below `10 ms` clamp up to `10 ms` (`0` disables beacons).
+- Run `csi gain lock 40` on the receiver before collecting training datasets so `rx_gain_db_q4` stays constant across frames (`0..=80` max index).
+
 ## AQCI v1.1 wire format
 
 `aquila_encode_aqci_v11` writes little-endian `AQCI` v1.1 datagrams up to `1472` bytes (`AQCI_MAX_DATAGRAM_LEN`), capping subcarriers at `706` (`AQCI_MAX_DIRECTED_SC`).
@@ -121,6 +129,17 @@ The task increments `sweep_id` every time `hop_idx` returns to `0`. Receivers st
 | Directed trailer | `44 + 2 * n` | `16` bytes | `tx_node_id` (`u16`), `rx_gain_db_q4` (`i16`), `cfo_hz` (`i32`), `relay_turnaround_us` (`u32`), `sweep_id` (`u32`). |
 
 `aquila_node_id_from_mac` derives `node_id` and `tx_node_id` from the last two bytes of each MAC address (`(mac[4] << 8) | mac[5]`). `payload_len` equals `28 + 2 * n`.
+
+### Decoding `AQCI` v1.1 on a collector
+
+Collectors parsing UDP datagrams on port `9100` should apply four checks per packet:
+
+1. Verify the 4-byte magic `"AQCI"`, `version = (1, 1)`, `msg_type = 1`, `iq_fmt = 1`, and `payload_len == 28 + 2 * n_subcarriers`.
+2. Check `(flags & 0x01) != 0`; when set, the first 4-byte hardware CSI word was flagged invalid and zeroed during extraction.
+3. Group packets by `(node_id, tx_node_id, sweep_id)` when stitching stepped-band `ht20` or `ht40` sweeps into a wideband [[term:CIR]]. Use `(flags & 0x02) != 0` (`loop_ccw`) to distinguish forward vs reverse loop closures.
+4. Scale `rx_gain_db_q4` by `1/16` (`gain_idx * 16`) when normalising amplitude across captures, and check `relay_turnaround_us` (non-zero up to `1,000,000` us after a recent local TX).
+
+See [[wifi/csi-and-aquila|CSI and Aquila]] for register bitfields, `rx_ctrl` byte offsets, and `S_CSI_CONFIG` behaviour.
 
 ## Rust and C ABI hooks
 

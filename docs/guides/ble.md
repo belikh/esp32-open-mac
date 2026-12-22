@@ -97,7 +97,7 @@ Advertising payloads cap at `31` bytes (`BLE_ADV_MAX_PAYLOAD = 31`). Because fla
 | `0x000a` | `0x2902` | Telemetry CCCD (Read, Write; write `0x0001` to enable notifications). |
 | `0x000c` | `4f50454e-4d41-4300-0003-000000000001` | Control/Echo (Read, WriteNoRsp, Write, default `ready`, max `20` bytes). |
 
-When a central writes to Control (`0x000c`) while subscribed to Telemetry notifications, the server builds an `ack:<data>` notification (up to `16` bytes of `<data>`, `20` bytes total) and sends it on handle `0x0009`.
+When a central writes to Control (`0x000c`) while subscribed to Telemetry notifications, the server builds an `ack:<data>` notification (up to `16` bytes of `<data>`, `20` bytes total) and sends it on handle `0x0009`. Writes to Telemetry CCCD (`0x000a`) must be `2` bytes: `0x0001` enables Notify, `0x0000` disables Notify, and Indicate (`0x0002`) is rejected because handle `0x0009` supports Notify only.
 
 ## Switch between BLE and SDR or LTE
 
@@ -124,9 +124,23 @@ Use this sequence whenever you run off-channel SDR, LTE, or multi-protocol scans
 
 `ble_sched_task` remains parked when both advertising and scanning are off, so no background RF retunes occur.
 
+## Coexistence, TX power, and error diagnostics
+
+`openmac-ble` isolates Core 1 CLI callers from Core 0 Exchange Memory DMA:
+
+- **Cross-core staging:** `ble adv on` and `ble scan on` stage parameters under `S_ADV_CFG_LOCK` (`S_ADV_RECONFIG_PENDING`, `S_SCAN_RECONFIG_PENDING`) and signal Core 0 via `ble_notify_sched_task()`.
+- **LLCP queue reservation:** `TxQueue` holds `16` packets and reserves `4` slots (`TXQ_RESERVED_SLOTS`) strictly for `TxPrio::Control` (LLCP `LLID = 3` and ATT responses). Heavy `ble notify` traffic caps at `12` slots and returns `-3` rather than dropping link-control PDUs.
+- **TX power clamping:** `openmac_ble_set_tx_power()` defaults to index `9` (`+3 dBm`, max `15`) and clamps against `CONFIG_ESP_PHY_MAX_WIFI_TX_POWER` on Core 0.
+- **FSM recovery:** If `rwble_isr` captures `INT_ERROR`, `ble_sched_task` runs up to `MAX_FSM_RECOVERIES` (`8`) resets (`conn_force_teardown_on_error`, `reset_rx_ring_cursor`, `ble_recover_fsm`) automatically.
+
+See [BLE 5.0 overview](../ble/overview.md), [Connections and LLCP](../ble/connections-and-llcp.md), and [GATT server and C API](../ble/gatt-server-and-c-api.md) for internal structs and Exchange Memory layout.
+
 **See also**
 
+- [BLE 5.0 overview](../ble/overview.md)
+- [RW-BLE registers and Exchange Memory](../ble/rwble-registers-and-em.md)
+- [Connections and LLCP](../ble/connections-and-llcp.md)
+- [GATT server and C API](../ble/gatt-server-and-c-api.md)
 - [OTA updates and coexistence](ota-and-coex.md)
 - [SDR capture and LTE receiver](sdr-and-lte.md)
 - [CLI commands](../reference/cli-commands.md)
-- [Rust workspace crates](../reference/crates.md)

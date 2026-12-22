@@ -11,7 +11,7 @@ status: stable
 `openmac-sdr` runs gapless dual-bank ping-pong I/Q capture at `16 MS/s` (resampled to `1.92 MS/s`) into 8 MB Octal PSRAM on ESP32-S3. `openmac-lte` adds passive cell search, CTDO crystal disciplining, live `PBCH/MIB` decoding, SoftSIM management, and an on-device Milenage/EEA2/EIA2/UDP/TCP loopback test.
 
 :::warning Transmit paths disabled by default
-All SDR and cellular transmit helpers stay gated behind the `tx-lab` Cargo feature, which is off by default (`tx_enabled=0`). Do not transmit on licensed or shared cellular spectrum.
+All SDR and cellular transmit helpers stay gated behind the `tx-lab` Cargo feature, which is off by default (`tx_lab=disabled (rx-only)` in `sdr status` and `lte status`). Do not transmit on licensed or shared cellular spectrum.
 :::
 
 ## Dual-bank ping-pong capture
@@ -46,7 +46,7 @@ sdr ring 20
 
 - `sdr: inited=... cpu=...MHz reserved=0x... safe=[b0:.. b1:.. b2:..]`
 - `sdr: bounds data_end=... bss_end=... iram_end=... free_int=... largest_int=... free_psram=... largest_psram=...`
-- `sdr: freq=... MHz fofs=... kHz gain=... bw=... MHz tx_enabled=0 (rx-only)`
+- `sdr: freq=... MHz fofs=... kHz gain=... bw=... MHz tx_lab=disabled (rx-only)` (prints `tx_lab=enabled permit=...` when built with `tx-lab`)
 - `sdr: ctdo=... corr_ppb=... unc_ppb=... pci=... freq=... MHz obs=...`
 
 | Command | Arguments | Effect |
@@ -141,6 +141,16 @@ Manage downloadable SoftSIM profiles (no credentials are hardcoded in the reposi
 
 Inspect or initialise the `lte0` interface (`if_key = OPENMAC_LTE`) with `lte netif status` and `lte netif init`.
 
+1. Load a SoftSIM profile from KV text (`imsi`, `plmn`, `k`, `opc`, `sqn`, `amf`, `apn`) into RAM, inspect redacted status, and save to NVS (`openmac_sim`/`profile`):
+
+   ```text title="Provision and persist a SoftSIM profile"
+   lte sim load imsi=001010123456789,plmn=001-01,k=465b5ce8b199b49faa5f0a2ee238a6bc,opc=cd63cb71954a9f4e48a5994e37a02baf,apn=internet
+   lte sim status
+   lte sim save
+   ```
+
+2. Verify `k` and `opc` print as `<redacted>` in `lte sim status`, and erase both RAM and NVS storage with `lte sim clear` when finished.
+
 `CONFIG_LWIP_PPP_SUPPORT` is unset in `sdkconfig`, so `ESP_NETIF_NETSTACK_DEFAULT_PPP` returns `ESP_ERR_NOT_SUPPORTED`. Instead, `rust/openmac-app/src/lte_netif.rs` registers a custom raw L3 IPv4 lwIP netstack (`stack=raw_l3_ipv4`, no PPP, no Ethernet or ARP framing). It allocates two `4 × 1500 B` FIFO rings (`6,000 B` each, `12,000 B` total) in PSRAM and validates IPv4 version, header length, `total_len`, and MTU (`20..=1500`).
 
 `lte0` never starts DHCP or invents an address. It stays `down` and `0.0.0.0` until a real EPS bearer attaches, and rejects detached packets with `InvalidState`.
@@ -153,11 +163,46 @@ Run the real-crypto protocol stack test without emitting RF:
 lte loopback
 ```
 
-`lte loopback` launches a `12288`-byte task (`lte_loop`) using the `ts35.207-set1` lab vector. It verifies Milenage authentication, `AUTS` resynchronisation, `EEA2` ciphering, `EIA2` integrity, `200 B` UDP transfer, TCP transfer, and bearer detach. On the bench ESP32-S3 it finishes in `34 ms` with `tx_enabled=0`.
+`lte loopback` launches a `12288`-byte task (`lte_loop`) using the `ts35.207-set1` lab vector. It verifies Milenage authentication, `AUTS` resynchronisation, `EEA2` ciphering, `EIA2` integrity, `200 B` UDP transfer, TCP transfer, and bearer detach. On the bench ESP32-S3 it finishes in `34 ms` with `tx_lab=disabled (rx-only)`.
+
+## Band sweep, `lte0` loopback session, and `lte attach`
+
+Use `lte scan` to sweep reachable ESP32-S3 LTE downlink bands, `lte loopback netif` to test live `lte0` ICMP echo reflection without RF, and `lte attach` (with `lte detach`) for cell-selection flows:
+
+```text title="Sweep LTE bands and exercise local lte0 netif"
+ble gatt off
+lte scan all 5
+lte loopback netif internet
+lte status
+lte detach
+```
+
+1. `lte scan [b40|b41|b38|b7|b1|b3|all] [step_mhz]` sweeps selected bands (default `all`, `5 MHz` step, clamped `1..=20`) on Core 1 (`180 s` timeout) and prints any PSS/SSS/PBCH hits.
+2. `lte loopback netif [apn]` binds `FakeEnodeB` and `LteUe` onto `lte0`, brings `lte0` up, and reflects valid IPv4 ICMP Echo Requests via `reflect_icmp_echo()`.
+3. `lte attach <mhz> [apn]` requires an active SoftSIM (`lte sim load ...`). On RX-only builds, it selects the cell and reports that PRACH TX is uncompiled. On `tx-lab` builds with an active `TxPermit`, it transmits PRACH Format `4` (1-bank) or Format `0` (3-bank) and monitors the RAR window without fabricating a bearer if no eNodeB responds.
+
+## Shielded-lab `sdr tx` workflow (`tx-lab` builds only)
+
+When firmware is built without `tx-lab`, `sdr tx status` prints `sdr tx: disabled (rebuild openmac-app with feature tx-lab)`. In a shielded lab build with a dummy load or attenuator, inspect `TxPermit`, authorise flags explicitly, run bounded CW or two-tone tests, and revoke the permit immediately afterward:
+
+```text title="Authorise and revoke TxPermit in a shielded lab build"
+sdr tx status
+sdr tx permit show
+sdr tx permit 1 1 1 1 0
+sdr tx cw 2440 250000 300 0 0
+sdr tx stop
+sdr tx permit revoke
+```
+
+Passing `0` as the fifth `permit` flag keeps output power clamped to `TX_DEFAULT_POWER_STEP` (`0`). See [[sdr/tx-lab-and-dac|TX lab and DAC engine]] and [[develop/tx-lab-and-ci|TX lab gating and CI]] before enabling `tx-lab`.
 
 :::see-also
 - [[guides/ble|BLE controller and GATT server]]
 - [[guides/multi-protocol-radio|Multi-protocol radio scanning]]
+- [[sdr/overview|SDR overview]]
+- [[sdr/tx-lab-and-dac|TX lab and DAC engine]]
+- [[lte/modem-engine|LTE modem engine]]
+- [[lte/lte0-netif-and-cli|lte0 netif and CLI]]
 - [[concepts/lte-and-sdr-design|LTE and SDR design]]
 - [[reference/cli-commands|CLI commands]]
 - [[develop/troubleshooting|Troubleshooting]]

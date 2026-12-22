@@ -10,11 +10,13 @@ It forks [esp32-open-mac](https://github.com/esp32-open-mac/esp32-open-mac) and 
 
 ## Platform capabilities
 
-The Wi-Fi stack implements STA (Open, WPA2-PSK, WPA3-SAE), SoftAP (Open, WPA2-PSK), AP+STA concurrency, and encrypted IEEE 802.11s mesh. Mesh peering uses [SAE](reference/glossary.md#term-sae) Group 19, [AMPE](reference/glossary.md#term-ampe) AES-SIV, [PMF](reference/glossary.md#term-pmf) BIP-CMAC-128, and [HWMP](reference/glossary.md#term-hwmp) with proactive [RANN](reference/glossary.md#term-rann), PERR recovery, proxy updates, and channel switching. On ESP32-S3 it adds 802.11n HT20/HT40, dynamic MCS0 to MCS7 rate control, and [A-MPDU](reference/glossary.md#term-a-mpdu) with Block Ack.
+The Wi-Fi stack implements STA (Open, WPA2-PSK, WPA3-SAE), SoftAP (Open, WPA2-PSK), AP+STA concurrency, and encrypted IEEE 802.11s mesh. Mesh peering uses [SAE](reference/glossary.md#term-sae) Group 19, [AMPE](reference/glossary.md#term-ampe) AES-SIV, [PMF](reference/glossary.md#term-pmf) BIP-CMAC-128, and [HWMP](reference/glossary.md#term-hwmp) with proactive [RANN](reference/glossary.md#term-rann), PERR recovery, proxy updates, and channel switching. On ESP32-S3 it adds 802.11n HT20/HT40, dynamic MCS0 to MCS7 rate control, and [A-MPDU](reference/glossary.md#term-a-mpdu) with non-dropping flush retry and Compressed [BAR](reference/glossary.md#term-bar) recovery.
 
-Hardware [CCMP-128](reference/glossary.md#term-ccmp-128) offload protects STA and SoftAP unicast data frames with software fallback, while four-address mesh data always uses software CCMP. Inline [CSI](reference/glossary.md#term-csi) extraction captures raw subcarriers with fixed-gain [AGC](reference/glossary.md#term-agc) lock, hardware [CFO](reference/glossary.md#term-cfo) readout, and [AQCI](reference/glossary.md#term-aqci) v1.1 UDP streaming. A pure-Rust [BLE](reference/glossary.md#term-ble) 5.0 [GATT](reference/glossary.md#term-gatt) peripheral shares the radio using hardware [PTI](reference/glossary.md#term-pti) arbitration.
+Hardened TX/HAL scheduling in `openmac-hal` provides zero-loss TX interrupt accumulation, slot `0` priority reservation for management and EAPOL frames, invalid hardware crypto slot guards, channel-switch slot quiesce, and `+4 B` FCS handling in `esp_wifi_80211_tx()`. Inline [CSI](reference/glossary.md#term-csi) extraction captures raw subcarriers with fixed-gain [AGC](reference/glossary.md#term-agc) lock, hardware [CFO](reference/glossary.md#term-cfo) readout, and [AQCI](reference/glossary.md#term-aqci) v1.1 UDP streaming. A pure-Rust [BLE](reference/glossary.md#term-ble) 5.0 [GATT](reference/glossary.md#term-gatt) peripheral shares the radio using 4-bit hardware [PTI](reference/glossary.md#term-pti) arbitration, LLCP-reserved TX queues, and passive-scan `CONNECT_IND` filtering.
 
-The SDR stack captures dual-bank ping-pong I/Q samples into 8 MB Octal [PSRAM](reference/glossary.md#term-psram) and runs passive LTE cell locking with [CTDO](reference/glossary.md#term-ctdo) crystal tracking. It decodes live LTE [PBCH](reference/glossary.md#term-pbch)/[MIB](reference/glossary.md#term-mib) broadcasts and includes a [SoftSIM](reference/glossary.md#term-softsim) with [Milenage](reference/glossary.md#term-milenage), [EEA2](reference/glossary.md#term-eea2), and [EIA2](reference/glossary.md#term-eia2) loopback testing. Six `no_std` crates add [ELRS](reference/glossary.md#term-elrs), proprietary RC, Nordic [ESB](reference/glossary.md#term-esb) and ANT+, [DECT](reference/glossary.md#term-dect), [NTN](reference/glossary.md#term-ntn), and [DVB-T](reference/glossary.md#term-dvb-t). All transmit paths stay gated behind the `tx-lab` feature, which is off by default (`TX_LAB_HW_SYMS=0`).
+The SDR stack captures dual-bank ping-pong I/Q samples into 8 MB Octal [PSRAM](reference/glossary.md#term-psram) and runs passive LTE cell locking with [CTDO](reference/glossary.md#term-ctdo) crystal tracking. `openmac-lte` adds complete `1..=110 PRB` TBS tables, 1/2/4-port [SFBC](reference/glossary.md#term-sfbc)-[FSTD](reference/glossary.md#term-fstd) downlink decoding with 64-QAM soft LLRs, uplink PRACH/PUSCH/HARQ, RRC [UPER](reference/glossary.md#term-uper) and [NAS](reference/glossary.md#term-nas) EMM/ESM codecs, the zero-heap `LteModem` engine (`modem.rs`), static PLMN directory (`stack/plmn.rs`), [SoftSIM](reference/glossary.md#term-softsim) [Milenage](reference/glossary.md#term-milenage)/[EEA2](reference/glossary.md#term-eea2)/[EIA2](reference/glossary.md#term-eia2) loopback, raw L3 `lte0` netif, and `lte scan`/`attach`/`detach` CLI subcommands.
+
+Six standalone `no_std` crates add [ELRS](reference/glossary.md#term-elrs), proprietary RC, Nordic [ESB](reference/glossary.md#term-esb) and ANT+, [DECT](reference/glossary.md#term-dect), Rel-17 [NTN](reference/glossary.md#term-ntn), and [DVB-T](reference/glossary.md#term-dvb-t). All non-Wi-Fi/BLE DAC transmit paths (`openmac-sdr/src/tx_lab.rs`, `sdr tx` CLI, and protocol modulators) stay gated behind `tx-lab` and runtime `TxPermit` checks.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-dark.svg"><img alt="" src="https://raw.githubusercontent.com/belikh/design/latest/packages/github/graphics/rule/end-light.svg" width="50%"></picture></p>
 
@@ -22,39 +24,76 @@ The SDR stack captures dual-bank ping-pong I/Q samples into 8 MB Octal [PSRAM](r
 
 ### Start
 
-- [Build and flash](start/install.md): install ESP-IDF v5.5.2 and the `+esp` Rust toolchain, review `partitions.csv`, build, flash, and verify zero blobs.
+- [Build and flash](start/install.md): install ESP-IDF v5.5.2 and the `+esp` Rust toolchain, review `partitions.csv`, build, flash, and audit ELF symbols.
 
-### Guides
+### Wi-Fi 802.11
 
-- [Operating modes and OpenWrt mesh](guides/modes.md): configure STA, SoftAP, AP+STA, and encrypted 802.11s mesh with an OpenWrt peer.
-- [ESPHome integration](guides/esphome.md): compile `openmac_wifi` through `belikh/esphome-components` with `framework.version: 5.5.2`.
-- [OTA updates and BLE coexistence](guides/ota-and-coex.md): push SHA-256 verified A/B firmware updates with `tools/ota_flash.py` and configure Wi-Fi/BLE [PTI](reference/glossary.md#term-pti) arbitration.
-- [CSI sensing and Aquila streaming](guides/csi-sensing.md): stream gain-locked [AQCI](reference/glossary.md#term-aqci) v1.1 datagrams over UDP port `9100` and run 80 MHz stepped-band sweeps.
-- [BLE 5.0 peripheral and GATT](guides/ble.md): run the pure-Rust [BLE](reference/glossary.md#term-ble) controller and handle shared [RFPLL](reference/glossary.md#term-rfpll) caveats.
-- [SDR capture and LTE](guides/sdr-and-lte.md): lock cells with [CTDO](reference/glossary.md#term-ctdo), decode [MIB](reference/glossary.md#term-mib) and [SIB1](reference/glossary.md#term-sib1), inspect `lte0`, and run crypto loopback.
-- [Multi-protocol radio](guides/multi-protocol-radio.md): scan [ELRS](reference/glossary.md#term-elrs), RC, [ESB](reference/glossary.md#term-esb), ANT+, [DECT](reference/glossary.md#term-dect), [NTN](reference/glossary.md#term-ntn), and [DVB-T](reference/glossary.md#term-dvb-t) within ESP32-S3 tuning limits.
+- [Wi-Fi 802.11 overview](wifi/overview.md): 802.11 MAC, HAL, coexistence, CSI, and ESP-IDF shim crate boundaries.
+- [MAC architecture and FFI](wifi/mac-architecture-and-ffi.md): 12-frame smart pool, `MacRuntime` PSRAM placement, and C-ABI hooks.
+- [HAL DMA and TX hardening](wifi/hal-dma-and-tx-hardening.md): zero-loss TX IRQs, slot `0` reservation, retry/BA, and channel-switch quiesce.
+- [A-MPDU and rate control](wifi/ampdu-and-rate-control.md): non-dropping flush retry, Compressed BAR recovery, and MCS0 to MCS7 probing.
+- [STA, SoftAP, and RSNA](wifi/sta-ap-and-rsna.md): Open, WPA2-PSK, WPA3-SAE handshakes, and retransmission state preservation.
+- [IEEE 802.11s mesh](wifi/mesh-80211s.md): SAE Group 19, AMPE AES-SIV, HWMP RANN/PERR, and four-address forwarding.
+- [Coex PTI and crypto](wifi/coex-pti-and-crypto.md): hardware PTI slot packing, software/hardware CCMP-128, and BIP-CMAC-128.
+- [CSI and Aquila](wifi/csi-and-aquila.md): inline DMA extraction, AGC gain lock, hardware CFO, and AQCI v1.1 sweeps.
+- [esp_wifi shim and netif](wifi/esp-wifi-shim-and-netif.md): C-ABI wrappers, `esp_wifi_80211_tx` FCS padding, and netif delivery.
 
-### Concepts
+### PHY & Mask ROM
 
-- [Architecture](concepts/architecture.md): workspace layout, zero-C structure, ESP32-S3 memory map, and task/ISR model.
-- [Zero-blob PHY and compatibility](concepts/zero-blob-phy.md): mask ROM bindings and pure-Rust replacements for proprietary archives.
-- [LTE and SDR design](concepts/lte-and-sdr-design.md): ping-pong DMA pipeline, spectral inversion fix, `lte0` raw L3 netstack, and `tx-lab` boundary.
+- [PHY and mask ROM overview](phy-hal/overview.md): pure-Rust baseband, `phy_track_pll_pause` refcounting, and target split.
+- [ESP32-S3 PHY and ROM](phy-hal/esp32s3-phy-and-rom.md): 165-slot `PhyRomFuncs`, 30 RAM overrides, and V0/V1 power ladders.
+- [ESP32 PHY and ROM](phy-hal/esp32-phy-and-rom.md): 107-slot `PhyEsp32RomFuncs`, ROM entry points, and host MMIO verification.
+- [RFPLL calibration and BTBB](phy-hal/rfpll-calibration-and-btbb.md): frequency memory, bounded calibration waits, and BT baseband init.
+- [idf-sys and MMIO](phy-hal/idf-sys-and-mmio.md): bindgen ABI layout, volatile MMIO helpers, and FreeRTOS `Spinlock` wrappers.
 
-### Reference
+### BLE 5.0
 
-- [Configuration reference](reference/configuration.md): every Kconfig option, `sdkconfig.defaults` layer, partition layout, and environment variable.
-- [CLI command reference](reference/cli-commands.md): syntax, arguments, and sample output for every serial and remote command.
-- [Workspace crates reference](reference/crates.md): all 18 crates in `rust/`, their Cargo features, `no_std` status, and modules.
-- [Glossary](reference/glossary.md): definitions of radio, Wi-Fi, LTE, SDR, and hardware terms used across the project.
+- [BLE 5.0 overview](ble/overview.md): zero-blob RW-BLE 5.0 controller, atomic init state, and Core 0 scheduling.
+- [RW-BLE registers and Exchange Memory](ble/rwble-registers-and-em.md): `0x6003_1000` MMIO map, 56-slot EMI MMU, and DMA fences.
+- [Advertising and scanning](ble/advertising-and-scanning.md): cross-core staged config, `advDelay` PRNG, and passive scan snapshot.
+- [Connections and LLCP](ble/connections-and-llcp.md): `rxlinklbl` `CONNECT_IND` filtering, LLCP-reserved `TxQueue`, and FSM recovery.
+- [GATT server and C API](ble/gatt-server-and-c-api.md): fixed `ATT_MTU = 23` table, CCCD checks, and `openmac_ble_gatt_notify` codes.
 
-### Develop
+### SDR Engine
 
-- [Build, test, and CI](develop/build-and-test.md): run host workspace tests, target builds, ELF symbol audits, and CI checks.
-- [Troubleshooting](develop/troubleshooting.md): exact error messages, causes, and fixes for common build and radio failures.
+- [SDR overview](sdr/overview.md): `openmac-sdr` architecture, `RadioSessionGuard`, and PSRAM capture model.
+- [SDR registers and bank reservation](sdr/regs-and-bank-reservation.md): dump/DAC registers, `SramBounds` checks, and 1/2/3-bank features.
+- [LO FastLock and CTDO](sdr/lo-fastlock-and-ctdo.md): `5/6` divider (`1842..=2210` MHz), `FastLockCache`, and CTDO crystal disciplining.
+- [Ping-pong RX and DSP](sdr/pingpong-rx-and-dsp.md): `.iram1` SWAR `Boxcar8`, sentinel guards, `24:25` Catmull-Rom, and Q-inversion.
+- [TX lab and DAC engine](sdr/tx-lab-and-dac.md): 1/2/3-bank `DAC_TRIG_REG`, `TxFrontendGuard`, `ccount` seam, and `TxPermit`.
+
+### LTE Stack
+
+- [LTE stack overview](lte/overview.md): zero-heap Rel-8/9 PHY, codecs, `LteModem`, SoftSIM, and ESP32-S3 hardware scope.
+- [Downlink PHY and PBCH](lte/downlink-phy-and-pbch.md): CRS, FFT, 1/2/4-port SFBC-FSTD PBCH/MIB, Viterbi, and Turbo decoding.
+- [PDCCH, PDSCH, and TDD](lte/pdcch-pdsch-and-tdd.md): `1..=110 PRB` TBS table, 64-QAM soft LLRs, `DCI 0/1A/1C`, and DwPTS.
+- [Uplink PHY and HARQ](lte/uplink-phy-and-harq.md): PRACH formats `0..=4`, PUSCH/PUCCH, SC-FDMA, and `UlHarqScheduler`.
+- [RRC UPER codecs](lte/rrc-uper-codecs.md): ITU-T X.691 bit writer/reader, SIB1/SIB2, and RRC connection/security messages.
+- [NAS EMM, ESM, and PLMN](lte/nas-emm-esm-and-plmn.md): Attach/TAU/Auth/Bearer codecs, `EEA2`/`EIA2` wrapping, and `OPERATOR_TABLE`.
+- [Modem engine](lte/modem-engine.md): `LteModem` state machine, 3GPP timers, BSR mapping, and half-duplex FDD retunes.
+- [SoftSIM and crypto](lte/softsim-and-crypto.md): Milenage `f1..f5`/`AUTS`, AES-CTR/CMAC, and NVS TLV profile storage.
+- [lte0 netif and CLI](lte/lte0-netif-and-cli.md): raw L3 IPv4 `StaticLteNetstackConfig`, PSRAM rings, and `lte` CLI flows.
+
+### Multi-Protocol Radio
+
+- [Multi-protocol radio overview](multi-protocol/overview.md): RFPLL tuning bounds, `tx-lab` DSP gates, and Core 1 `radio_cli` tasks.
+- [ELRS](multi-protocol/elrs.md): 2.4 GHz and sub-GHz profiles, LoRa CSS `SF5..=SF10`, FLRC, FHSS, and DAC10 modulators.
+- [RC protocols](multi-protocol/rc-protocols.md): AFHDS-2A, FrSky D16, FASST, and DSMX decoders and WDT-safe Core 1 scanning.
+- [ISM 2.4 GHz ESB and ANT+](multi-protocol/ism24-esb-and-ant.md): GFSK modem, `EsbTx` retry FSM, 0-byte ACKs, and `AntRx` framing.
+- [DECT](multi-protocol/dect.md): EU/US/NR+ bands, 24-slot TDMA, 56-bit silent guard window, and host-I/Q codecs.
+- [NTN and MSS satellite](multi-protocol/ntn-satellite.md): `n256` S-band DL, RRC-shaped burst modem, `±40 kHz` Doppler, and orbits.
+- [DVB-T COFDM](multi-protocol/dvbt-cofdm.md): `2K`/`8K` OFDM, `RS(204,188)`, Forney interleaver, punctured Viterbi, and crest limiting.
+
+### Guides, Reference, Concepts, & Develop
+
+- [Operating modes and OpenWrt mesh](guides/modes.md), [ESPHome integration](guides/esphome.md), [OTA updates and BLE coexistence](guides/ota-and-coex.md), [CSI sensing and Aquila streaming](guides/csi-sensing.md), [BLE 5.0 peripheral and GATT](guides/ble.md), [SDR capture and LTE](guides/sdr-and-lte.md), and [Multi-protocol radio](guides/multi-protocol-radio.md).
+- [Configuration reference](reference/configuration.md), [CLI command reference](reference/cli-commands.md), [Workspace crates reference](reference/crates.md), [Registers and error lookup](reference/registers-and-errors.md), and [Glossary](reference/glossary.md).
+- [Architecture](concepts/architecture.md), [Zero-blob PHY and compatibility](concepts/zero-blob-phy.md), and [LTE and SDR design](concepts/lte-and-sdr-design.md).
+- [Build and test](develop/build-and-test.md), [TX lab gating and CI](develop/tx-lab-and-ci.md), and [Troubleshooting](develop/troubleshooting.md).
 
 **See also**
 
 - [Build and flash](start/install.md)
-- [Operating modes and OpenWrt mesh](guides/modes.md)
-- [Architecture](concepts/architecture.md)
-- [Workspace crates reference](reference/crates.md)
+- [Workspace crates](reference/crates.md)
+- [Registers and error lookup](reference/registers-and-errors.md)
+- [TX lab gating and CI](develop/tx-lab-and-ci.md)

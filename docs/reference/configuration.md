@@ -12,7 +12,7 @@ Set startup firmware options through `idf.py menuconfig`, `sdkconfig.defaults*`,
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `CONFIG_OPENMAC_DEFAULT_MODE` | choice | `OPENMAC_MODE_MESH` | Boot mode: `OPENMAC_MODE_MESH`, `OPENMAC_MODE_STA`, `OPENMAC_MODE_AP`, or `OPENMAC_MODE_APSTA`. |
+| `OPENMAC_DEFAULT_MODE` (choice) | choice | `CONFIG_OPENMAC_MODE_MESH=y` | Kconfig choice emitting `CONFIG_OPENMAC_MODE_MESH`, `CONFIG_OPENMAC_MODE_STA`, `CONFIG_OPENMAC_MODE_AP`, or `CONFIG_OPENMAC_MODE_APSTA`. |
 | `CONFIG_OPENMAC_MESH_CHANNEL` | int (1 to 13) | `1` | Initial 2.4 GHz primary channel at startup. |
 | `CONFIG_OPENMAC_HT_ENABLE` | bool | `y` | Enables 802.11n HT capabilities, MCS0 to MCS7 rate control, and HT IEs. |
 | `CONFIG_OPENMAC_HT40_ENABLE` | bool | `n` | Enables 40 MHz HT40 bandwidth when `OPENMAC_HT_ENABLE` is set. |
@@ -32,7 +32,7 @@ Set startup firmware options through `idf.py menuconfig`, `sdkconfig.defaults*`,
 | `CONFIG_OPENMAC_MESH_BEACON_INTERVAL_TU` | int (20 to 1000) | `100` | Mesh beacon interval in TU (`1 TU = 1024 us`). |
 | `CONFIG_OPENMAC_MESH_ROOT_MODE` | bool | `n` | Advertises proactive [HWMP](glossary.md#term-hwmp) Root Announcements ([RANN](glossary.md#term-rann)). |
 | `CONFIG_OPENMAC_MESH_RANN_INTERVAL_MS` | int (500 to 60000) | `5000` | Interval between proactive RANN frames in milliseconds. Depends on `OPENMAC_MESH_ROOT_MODE`. |
-| `CONFIG_OPENMAC_MESH_IP_MODE` | choice | `OPENMAC_MESH_STATIC_IP` | Selects `OPENMAC_MESH_STATIC_IP` or `OPENMAC_MESH_DHCP`. `sdkconfig.defaults` overrides this to `y` for DHCP. |
+| `OPENMAC_MESH_IP_MODE` (choice) | choice | `CONFIG_OPENMAC_MESH_STATIC_IP=y` | Kconfig choice emitting `CONFIG_OPENMAC_MESH_STATIC_IP` or `CONFIG_OPENMAC_MESH_DHCP`. `sdkconfig.defaults` sets `CONFIG_OPENMAC_MESH_DHCP=y`. |
 | `CONFIG_OPENMAC_MESH_IP` | string | `"192.168.10.2"` | Static IPv4 address for the mesh netif. Depends on `OPENMAC_MESH_STATIC_IP`. |
 | `CONFIG_OPENMAC_MESH_NETMASK` | string | `"255.255.255.0"` | Static IPv4 netmask for the mesh netif. Depends on `OPENMAC_MESH_STATIC_IP`. |
 | `CONFIG_OPENMAC_MESH_GATEWAY` | string | `"192.168.10.1"` | Static IPv4 gateway for the mesh netif. Depends on `OPENMAC_MESH_STATIC_IP`. |
@@ -46,11 +46,11 @@ Set startup firmware options through `idf.py menuconfig`, `sdkconfig.defaults*`,
 | --- | --- | --- | --- |
 | `CONFIG_OPENMAC_STA_SSID` | string | `"openmac-sta"` | Default station SSID. |
 | `CONFIG_OPENMAC_STA_PASSPHRASE` | string | `""` | Default station passphrase. Empty selects open authentication. |
-| `CONFIG_OPENMAC_STA_AUTH` | choice | `OPENMAC_STA_AUTH_AUTO` | Selects `OPENMAC_STA_AUTH_AUTO`, `OPENMAC_STA_AUTH_OPEN`, `OPENMAC_STA_AUTH_WPA2`, or `OPENMAC_STA_AUTH_WPA3`. |
+| `OPENMAC_STA_AUTH` (choice) | choice | `CONFIG_OPENMAC_STA_AUTH_AUTO=y` | Kconfig choice emitting `CONFIG_OPENMAC_STA_AUTH_AUTO`, `OPENMAC_STA_AUTH_OPEN`, `OPENMAC_STA_AUTH_WPA2`, or `OPENMAC_STA_AUTH_WPA3`. |
 | `CONFIG_OPENMAC_STA_AUTO_CONNECT` | bool | `n` | Connects STA automatically at boot in STA or AP+STA mode. |
 | `CONFIG_OPENMAC_AP_SSID` | string | `"esp32-open-mac"` | Default SoftAP SSID. |
 | `CONFIG_OPENMAC_AP_PASSPHRASE` | string | `""` | Default SoftAP passphrase. Empty selects open authentication. |
-| `CONFIG_OPENMAC_AP_AUTH` | choice | `OPENMAC_AP_AUTH_OPEN` | Selects `OPENMAC_AP_AUTH_OPEN` or `OPENMAC_AP_AUTH_WPA2`. |
+| `OPENMAC_AP_AUTH` (choice) | choice | `CONFIG_OPENMAC_AP_AUTH_OPEN=y` | Kconfig choice emitting `CONFIG_OPENMAC_AP_AUTH_OPEN` or `CONFIG_OPENMAC_AP_AUTH_WPA2`. |
 
 ### Coexistence, BLE, and PTI
 
@@ -58,7 +58,7 @@ Set startup firmware options through `idf.py menuconfig`, `sdkconfig.defaults*`,
 | --- | --- | --- | --- |
 | `CONFIG_OPENMAC_BLE_ENABLE` | bool | `y` on S3, `n` otherwise | Enables the pure-Rust RW-BLE 5.0 controller. Stays idle at boot until started via CLI or API. |
 | `CONFIG_OPENMAC_COEX_PTI_ENABLE` | bool | `y` on S3, `n` otherwise | Programs ESP32-S3 hardware [PTI](glossary.md#term-pti) registers for RX, auto-ACK, idle, and per-frame TX arbitration. |
-| `CONFIG_OPENMAC_COEX_PREFER` | choice | `OPENMAC_COEX_PREFER_BALANCE` | Software coexistence preference (`BALANCE`, `WIFI`, or `BT`). Depends on `ESP_COEX_SW_COEXIST_ENABLE`. |
+| `OPENMAC_COEX_PREFER` (choice) | choice | `CONFIG_OPENMAC_COEX_PREFER_BALANCE=y` | Kconfig choice emitting `CONFIG_OPENMAC_COEX_PREFER_BALANCE`, `WIFI`, or `BT`. Depends on `ESP_COEX_SW_COEXIST_ENABLE`. |
 | `CONFIG_OPENMAC_COEX_BLE_SELF_TEST` | bool | `n` | Starts a VHCI BLE advertiser and scanner self-test. Depends on `IDF_TARGET_ESP32S3 && BT_ENABLED && BT_CONTROLLER_ONLY`. |
 
 ### OTA and remote control
@@ -95,7 +95,7 @@ All symbols below apply when `CONFIG_ESP_PHY_ENABLED` is `y` (default `y` if `SO
 | `CONFIG_ESP_PHY_MAC_BB_PD` | bool | `n` | Powers down MAC and baseband when PHY is disabled. Depends on `SOC_PM_SUPPORT_MAC_BB_PD && FREERTOS_USE_TICKLESS_IDLE`. |
 | `CONFIG_ESP_PHY_REDUCE_TX_POWER` | bool | `n` | Reduces TX power on brownout reset. Depends on `ESP_BROWNOUT_DET`. |
 | `CONFIG_ESP_PHY_ENABLE_USB` | bool | `y` on C3/S3/USB console | Keeps the USB PHY active when Wi-Fi initialises. |
-| `CONFIG_ESP_PHY_CALIBRATION_MODE` | choice / int | `PARTIAL` (`0`) | Selects `ESP_PHY_RF_CAL_PARTIAL` (`0`), `NONE` (`1`), or `FULL` (`2`). |
+| `ESP_PHY_CALIBRATION_MODE` (choice) / `CONFIG_ESP_PHY_CALIBRATION_MODE` | choice / int | `PARTIAL` (`0`) | Kconfig choice emitting `CONFIG_ESP_PHY_RF_CAL_PARTIAL` (`0`), `NONE` (`1`), or `FULL` (`2`), mirrored by integer `CONFIG_ESP_PHY_CALIBRATION_MODE`. |
 | `CONFIG_ESP_PHY_IMPROVE_RX_11B` | bool | `n` | Trades OFDM RX sensitivity for stronger 802.11b reception. |
 | `CONFIG_ESP_PHY_PLL_TRACK_PERIOD_MS` | int | `1000` | PLL tracking period in milliseconds. |
 | `CONFIG_ESP_PHY_PLL_TRACK_DEBUG` | bool | `n` | Logs PLL tracking events. |
@@ -112,11 +112,11 @@ Hidden symbols `CONFIG_ESP_WIFI_ENABLED` and `CONFIG_ESP32_WIFI_ENABLED` default
 | --- | --- | --- | --- |
 | `CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM` | int (2 to 25) | `10` (or `16` with PSRAM) | Maximum static RX buffers. |
 | `CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM` | int (0 to 128 or 1024) | `32` | Maximum dynamic RX buffers (upper limit 1024 when `LWIP_WND_SCALE` is set). |
-| `CONFIG_ESP_WIFI_TX_BUFFER` | choice | `DYNAMIC` | Selects `STATIC` (`TX_BUFFER_TYPE=0`) or `DYNAMIC` (`1`). |
+| `ESP_WIFI_TX_BUFFER` (choice) / `CONFIG_ESP_WIFI_TX_BUFFER_TYPE` | choice / int | `DYNAMIC` (`1`) | Kconfig choice emitting `CONFIG_ESP_WIFI_STATIC_TX_BUFFER` (`0`) or `CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER` (`1`), mirrored by `CONFIG_ESP_WIFI_TX_BUFFER_TYPE`. |
 | `CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM` | int (1 to 64) | `16` | Static TX buffer count. Depends on `ESP_WIFI_STATIC_TX_BUFFER`. |
 | `CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM` | int (0 to 128) | `32` | Cache TX buffer count when PSRAM Wi-Fi allocation is forced. |
 | `CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM` | int (1 to 128) | `32` | Dynamic TX buffer count. Depends on `ESP_WIFI_DYNAMIC_TX_BUFFER`. |
-| `CONFIG_ESP_WIFI_MGMT_RX_BUFFER` | choice | `STATIC` | Selects `STATIC` (`DYNAMIC_RX_MGMT_BUF=0`) or `DYNAMIC` (`1`). |
+| `ESP_WIFI_MGMT_RX_BUFFER` (choice) / `CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUF` | choice / int | `STATIC` (`0`) | Kconfig choice emitting `CONFIG_ESP_WIFI_STATIC_RX_MGMT_BUFFER` (`0`) or `CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUFFER` (`1`), mirrored by `CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUF`. |
 | `CONFIG_ESP_WIFI_RX_MGMT_BUF_NUM_DEF` | int (1 to 10) | `5` | Maximum RX management buffers. |
 | `CONFIG_ESP_WIFI_CSI_ENABLED` | bool | `n` | Exposes Kconfig flag for [CSI](glossary.md#term-csi). The `openmac-csi` crate handles live ESP32-S3 capture. |
 | `CONFIG_ESP_WIFI_AMPDU_TX_ENABLED` | bool | `y` | Enables Wi-Fi A-MPDU TX. |
@@ -125,7 +125,7 @@ Hidden symbols `CONFIG_ESP_WIFI_ENABLED` and `CONFIG_ESP32_WIFI_ENABLED` default
 | `CONFIG_ESP_WIFI_RX_BA_WIN` | int (2 to 32) | `6` (or `16` with PSRAM) | RX Block Ack window size. |
 | `CONFIG_ESP_WIFI_AMSDU_TX_ENABLED` | bool | `n` | Enables A-MSDU TX when `CACHE_TX_BUFFER_NUM >= 2`. |
 | `CONFIG_ESP_WIFI_NVS_ENABLED` | bool | `y` | Stores Wi-Fi configuration in NVS. |
-| `CONFIG_ESP_WIFI_TASK_CORE_ID` | choice | `CORE_0` | Pins Wi-Fi task to Core 0 or Core 1 on dual-core chips. |
+| `ESP_WIFI_TASK_CORE_ID` (choice) | choice | `CORE_0` | Kconfig choice emitting `CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0` or `CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_1` on dual-core chips. |
 | `CONFIG_ESP_WIFI_SOFTAP_BEACON_MAX_LEN` | int (752 to 1256) | `752` | Maximum SoftAP beacon length in bytes. |
 | `CONFIG_ESP_WIFI_MGMT_SBUF_NUM` | int (6 to 32) | `32` | Management short buffer count. |
 | `CONFIG_ESP_WIFI_IRAM_OPT` | bool | `y` | Places Wi-Fi hot paths in IRAM (`n` on ESP32 with BT and PSRAM). |
@@ -220,6 +220,32 @@ Both targets share one dual-slot A/B OTA layout fitting in 4 MB or larger flash:
 | `ota_0` | `app` | `ota_0` | `0x20000` | `0x1f0000` (1,984 KiB) | Primary application image slot. |
 | `ota_1` | `app` | `ota_1` | `0x210000` | `0x1f0000` (1,984 KiB) | Secondary application image slot. |
 
+## NVS namespaces and keys
+
+Firmware components store calibration data and optional SoftSIM profiles inside the `nvs` partition (`0x9000`, 24 KiB):
+
+| Namespace | Key | Type / max size | Owner | Purpose |
+| --- | --- | --- | --- | --- |
+| `phy` | `cal_version` | `u32` | `openmac-phy/src/init.rs` | Stores `phy_get_rf_cal_version() & !(1 << 16)` to validate RF calibration data. |
+| `phy` | `cal_mac` | `blob` (`6` bytes) | `openmac-phy/src/init.rs` | Stores eFuse default STA MAC bound to stored calibration data. |
+| `phy` | `cal_data` | `blob` | `openmac-phy/src/init.rs` | Stores `EspPhyCalibrationData` when `CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE=y`. |
+| `openmac_sim` | `profile` | `blob` (`<= 192` bytes TLV) | `openmac-app/src/lte_cli.rs` | Persists the operator-loaded SoftSIM profile (`lte sim save`, erased by `lte sim clear`). |
+
+`app_main()` in `rust/openmac-app/src/main_app.rs` erases and reinitialises the `nvs` partition automatically if `nvs_flash_init()` returns `ESP_ERR_NVS_NO_FREE_PAGES` or `ESP_ERR_NVS_NEW_VERSION_FOUND`. See [SoftSIM and crypto](../lte/softsim-and-crypto.md) for the TLV tag format.
+
+## Cargo features and CMake selection
+
+`components/80211_mac_rust/CMakeLists.txt` drives Cargo through `ExternalProject_Add` using `-Zbuild-std=core` and `--release`:
+
+| Target or CMake toggle | Cargo flags passed to `openmac-firmware` | Resulting SRAM reservation |
+| --- | --- | --- |
+| `IDF_TARGET=esp32s3`, `OPENMAC_ENABLE_APP=ON` | `--features app,reserve-two-banks` | `0x3fcc_0000..0x3fce_0000` (128 KiB Banks 1 and 2) |
+| `IDF_TARGET=esp32`, `OPENMAC_ENABLE_APP=ON` | `--features app` | None (legacy ESP32 has no SDR dump engine) |
+| Standalone `openmac-sdr` with `reserve-all-banks` | `--features reserve-all-banks` | `0x3fcb_0000..0x3fce_0000` (192 KiB Banks 0, 1, and 2) |
+| Host or lab build with `tx-lab` | `--features tx-lab` | Enables `DAC_TRIG_REG` MMIO and baseband modulators |
+
+Check [TX lab gating and CI](../develop/tx-lab-and-ci.md) for how `openmac-app`'s default `tx-lab` feature interacts with `openmac-firmware`, and run the ELF symbol gate before releasing binaries.
+
 ## Environment variables
 
 CMake (`components/80211_mac_rust/CMakeLists.txt`) and Cargo build scripts read these variables:
@@ -273,10 +299,37 @@ The external component in [belikh/esphome-components](https://github.com/belikh/
 | `mesh_passphrase` | string | `""` | Mesh SAE passphrase passed to `set_mesh_config()`. |
 | `mesh_root` | bool | `false` | Enables HWMP root role in `set_mesh_config()`. |
 
-The component forces `CONFIG_APP_NO_BLOBS=y`, `CONFIG_BT_ENABLED=n`, `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=n`, `CONFIG_OPENMAC_BENCH_CLI=n`, and the four MbedTLS options required by SAE/CCMP/BIP.
+The component forces `CONFIG_APP_NO_BLOBS=y`, `CONFIG_BT_ENABLED=n`, `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=n`, `CONFIG_OPENMAC_BENCH_CLI=n`, and the MbedTLS options required by SAE/CCMP/BIP.
+
+## Kconfig to `rs_openmac_cfg_t` runtime mapping
+
+At boot, `openmac-wifi/src/wifi_init.rs` and `openmac-app/src/main_app.rs` translate build-time `sdkconfig` constants into `rs_openmac_cfg_t` before starting `rust_mac_task()`:
+
+| `sdkconfig` symbol | `rs_openmac_cfg_t` field | Runtime effect |
+| --- | --- | --- |
+| `OPENMAC_DEFAULT_MODE` (choice) | `mode` (`RS_MODE_MESH\|STA\|AP\|APSTA`) | Selects initial virtual interface set from `CONFIG_OPENMAC_MODE_MESH\|STA\|AP\|APSTA`. |
+| `CONFIG_OPENMAC_MESH_CHANNEL` | `channel` (`1..=13`) | Tunes primary 2.4 GHz channel before `esp_wifi_start()`. |
+| `CONFIG_OPENMAC_HT_ENABLE` / `HT40_ENABLE` | `ht_enabled`, `bandwidth` (`RS_BW_20\|40`) | Enables MCS0..7 rate control and HT40 above/below offset. |
+| `CONFIG_OPENMAC_AMPDU_ENABLE` | `ampdu_enabled` | Enables TX A-MPDU collector and RX Block Ack sessions. |
+| `CONFIG_OPENMAC_HW_CRYPTO_ENABLE` | `hw_crypto_enabled` | Enables 16-slot hardware CCMP-128 key table for STA/AP unicast. |
+| `CONFIG_OPENMAC_MESH_*` | `mesh_id`, `mesh_passphrase`, `mesh_sae_enable`, `mesh_h2e_enable`, `mesh_pmf_enable`, `mesh_is_root` | Configures SAE Group 19, AMPE AES-SIV, BIP-CMAC-128, and HWMP RANN. |
+| `CONFIG_OPENMAC_STA_*` / `AP_*` | `sta_*`, `ap_*` | Seeds default STA/SoftAP SSIDs, passphrases, and auth modes. |
+
+## Disabled ESP-IDF options required by OpenMAC
+
+| `sdkconfig` symbol | Required value | Why it must stay off or unset |
+| --- | --- | --- |
+| `CONFIG_APP_NO_BLOBS` | `y` | Prevents ESP-IDF CMake from linking closed binary wireless archives. |
+| `CONFIG_BT_ENABLED` | `n` | Excludes Espressif `libbtdm_app.a` so `openmac-ble` drives RW-BLE directly. |
+| `CONFIG_ESP_COEX_SW_COEXIST_ENABLE` | `n` | Excludes `libcoexist.a` so `openmac-coex` owns hardware PTI registers. |
+| `CONFIG_LWIP_PPP_SUPPORT` | unset | Unset in target defaults; `lte0` registers custom raw L3 IPv4 instead of PPP. |
+| `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` | `n` | Keeps FreeRTOS task stacks in internal DRAM for SPI flash/PSRAM cache safety. |
 
 **See also**
 
 - [ESPHome integration](../guides/esphome.md)
 - [CLI commands](cli-commands.md)
+- [Registers and error lookup](registers-and-errors.md)
+- [SDR registers and bank reservation](../sdr/regs-and-bank-reservation.md)
 - [Build and test](../develop/build-and-test.md)
+- [TX lab gating and CI](../develop/tx-lab-and-ci.md)

@@ -146,6 +146,23 @@ VHF Band III (`174..=230 MHz`), UHF (`470..=862 MHz`), and Australian UHF (`520.
 
 `openmac-dvbt` implements ETSI EN 300 744 `2K`/`8K` COFDM, TPS `BCH(67,53)`, punctured Viterbi (`1/2, 2/3, 3/4, 5/6, 7/8`), Forney (`I=12, M=17`), `RS(204,188)`, and MPEG-TS sync verified on host I/Q.
 
+## Host-I/Q testing for out-of-band and TX DSP
+
+Protocols outside the ESP32-S3 RFPLL window (`elrs` sub-GHz, `dect`, `ntn` L-band, and `dvbt` VHF/UHF) and all `tx-lab` modulators are tested on Linux hosts with synthetic or recorded I/Q slices:
+
+**Run host-I/Q and tx-lab loopback tests per crate**
+
+```sh
+cargo test -p openmac-elrs --features tx-lab
+cargo test -p openmac-rc --features tx-lab
+cargo test -p openmac-ism24 --features tx-lab
+cargo test -p openmac-dect --features tx-lab
+cargo test -p openmac-ntn --features tx-lab
+cargo test -p openmac-dvbt --features tx-lab
+```
+
+Enabling `tx-lab` in host tests exercises DAC10 scaling (`LoraModulator::modulate_scaled`, `FlrcModulator::modulate_scaled`, `openmac_ism24::gfsk::modulate_bits_scaled`, `openmac_dect::gfsk::modulate_bits_scaled`, `modulate_ira_burst`, `scale_to_iq16_dac10`), `invert_q` pre-compensation, and roundtrip CRC/FEC verification without touching hardware registers.
+
 ## Common errors
 
 - `another radio scan is running`: one scan job holds `S_RADIO_RUNNING`. Wait for the previous scan to print its summary or hit the `30 s` timeout.
@@ -156,8 +173,13 @@ VHF Band III (`174..=230 MHz`), UHF (`470..=862 MHz`), and Australian UHF (`520.
 
 **See also**
 
+- [Multi-protocol radio overview](../multi-protocol/overview.md)
+- [ELRS](../multi-protocol/elrs.md)
+- [RC protocols](../multi-protocol/rc-protocols.md)
+- [ISM 2.4 GHz ESB and ANT+](../multi-protocol/ism24-esb-and-ant.md)
+- [DECT](../multi-protocol/dect.md)
+- [NTN and MSS satellite](../multi-protocol/ntn-satellite.md)
+- [DVB-T COFDM](../multi-protocol/dvbt-cofdm.md)
 - [SDR capture and LTE receiver](sdr-and-lte.md)
-- [BLE controller and GATT server](ble.md)
 - [CLI commands](../reference/cli-commands.md)
-- [Rust workspace crates](../reference/crates.md)
-- [Troubleshooting](../develop/troubleshooting.md)
+- [TX lab gating and CI](../develop/tx-lab-and-ci.md)
