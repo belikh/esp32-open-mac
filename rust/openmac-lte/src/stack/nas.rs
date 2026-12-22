@@ -29,6 +29,7 @@ pub const MSG_TAU_ACCEPT: u8 = 0x49;
 pub const MSG_TAU_COMPLETE: u8 = 0x4A;
 pub const MSG_AUTHENTICATION_REQUEST: u8 = 0x52;
 pub const MSG_AUTHENTICATION_RESPONSE: u8 = 0x53;
+pub const MSG_AUTHENTICATION_REJECT: u8 = 0x54;
 pub const MSG_IDENTITY_REQUEST: u8 = 0x55;
 pub const MSG_IDENTITY_RESPONSE: u8 = 0x56;
 pub const MSG_AUTHENTICATION_FAILURE: u8 = 0x5C;
@@ -43,6 +44,10 @@ pub const MSG_ACTIVATE_DEFAULT_BEARER_ACCEPT: u8 = 0xC2;
 pub const MSG_PDN_CONNECTIVITY_REQUEST: u8 = 0xD0;
 
 /// EMM Cause values (TS 24.301 §9.9.3.9).
+pub const EMM_CAUSE_IMSI_UNKNOWN_IN_HSS: u8 = 2;
+pub const EMM_CAUSE_ILLEGAL_UE: u8 = 3;
+pub const EMM_CAUSE_EPS_SERVICES_NOT_ALLOWED: u8 = 7;
+pub const EMM_CAUSE_UE_ID_CANNOT_BE_DERIVED: u8 = 9;
 pub const EMM_CAUSE_MAC_FAILURE: u8 = 20;
 pub const EMM_CAUSE_SYNCH_FAILURE: u8 = 21;
 
@@ -1044,13 +1049,27 @@ impl EmmInformation {
     }
 }
 
+/// EMM `Attach Request` carrying a `GUTI` instead of `IMSI` (TS 24.301 §8.2.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttachRequestGuti {
+    pub ksi: u8,
+    /// `1` = EPS attach, `2` = combined EPS/IMSI attach.
+    pub attach_type: u8,
+    pub guti: Guti,
+    pub ue_net_cap: [u8; 4],
+    pub ue_net_cap_len: u8,
+    pub esm_pdn_req: PdnConnectivityRequest,
+}
+
 /// Top-level plaintext NAS EMM message enum (TS 24.301).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NasMessage {
     AttachRequest(AttachRequest),
+    AttachRequestGuti(AttachRequestGuti),
     AuthenticationRequest(AuthenticationRequest),
     AuthenticationResponse(AuthenticationResponse),
     AuthenticationFailure(AuthenticationFailure),
+    AuthenticationReject,
     SecurityModeCommand(NasSecurityModeCommand),
     SecurityModeComplete,
     AttachAccept(AttachAccept),
@@ -1118,6 +1137,42 @@ impl NasMessage {
                 out[p..p + 2].copy_from_slice(&(esm_len as u16).to_be_bytes());
                 out[p + 2..p + 2 + esm_len].copy_from_slice(&esm[..esm_len]);
                 Ok(p + 2 + esm_len)
+            }
+            Self::AttachRequestGuti(m) => {
+                out[1] = MSG_ATTACH_REQUEST;
+                let mut p = 2usize;
+                if out.len() < 16 {
+                    return Err(LteError::BufferTooSmall);
+                }
+                out[p] = ((m.ksi & 0x07) << 4) | (m.attach_type & 0x07);
+                p += 1;
+                let mut gbuf = [0u8; 11];
+                m.guti.encode_eps_id(&mut gbuf)?;
+                out[p] = 11;
+                p += 1;
+                out[p..p + 11].copy_from_slice(&gbuf);
+                p += 11;
+                let cap_len = m.ue_net_cap_len as usize;
+                if cap_len > 4 || p + 1 + cap_len + 2 > out.len() {
+                    return Err(LteError::BufferTooSmall);
+                }
+                out[p] = cap_len as u8;
+                p += 1;
+                out[p..p + cap_len].copy_from_slice(&m.ue_net_cap[..cap_len]);
+                p += cap_len;
+                let mut esm = [0u8; MAX_ESM_LEN];
+                let esm_len = m.esm_pdn_req.encode(&mut esm)?;
+                if p + 2 + esm_len > out.len() {
+                    return Err(LteError::BufferTooSmall);
+                }
+                out[p..p + 2].copy_from_slice(&(esm_len as u16).to_be_bytes());
+                p += 2;
+                out[p..p + esm_len].copy_from_slice(&esm[..esm_len]);
+                Ok(p + esm_len)
+            }
+            Self::AuthenticationReject => {
+                out[1] = MSG_AUTHENTICATION_REJECT;
+                Ok(2)
             }
             Self::AuthenticationRequest(m) => {
                 if out.len() < 36 {
@@ -1387,12 +1442,22 @@ impl NasMessage {
                 let mut p = 3usize;
                 let id_len = bytes[p] as usize;
                 p += 1;
-                if p + id_len >= bytes.len() {
+                if id_len == 0 || p + id_len >= bytes.len() {
                     return Err(LteError::ParseError);
                 }
-                let mut imsi = [0u8; 15];
-                let imsi_len = decode_imsi_eps_id(&bytes[p..p + id_len], &mut imsi)? as u8;
+                let id_bytes = &bytes[p..p + id_len];
+                let id_type = id_bytes[0] & 0x07;
                 p += id_len;
+                let (imsi_opt, guti_opt) = if id_type == 6 {
+                    if id_len != 11 {
+                        return Err(LteError::ParseError);
+                    }
+                    (None, Some(Guti::decode_eps_id(id_bytes)?))
+                } else {
+                    let mut imsi = [0u8; 15];
+                    let imsi_len = decode_imsi_eps_id(id_bytes, &mut imsi)? as u8;
+                    (Some((imsi, imsi_len)), None)
+                };
                 let cap_len = bytes[p] as usize;
                 p += 1;
                 if cap_len > 4 || p + cap_len + 2 > bytes.len() {
@@ -1407,16 +1472,29 @@ impl NasMessage {
                     return Err(LteError::ParseError);
                 }
                 let esm_pdn_req = PdnConnectivityRequest::decode(&bytes[p..p + esm_len])?;
-                Ok(Self::AttachRequest(AttachRequest {
-                    ksi,
-                    attach_type,
-                    imsi,
-                    imsi_len,
-                    ue_net_cap,
-                    ue_net_cap_len: cap_len as u8,
-                    esm_pdn_req,
-                }))
+                if let Some(guti) = guti_opt {
+                    Ok(Self::AttachRequestGuti(AttachRequestGuti {
+                        ksi,
+                        attach_type,
+                        guti,
+                        ue_net_cap,
+                        ue_net_cap_len: cap_len as u8,
+                        esm_pdn_req,
+                    }))
+                } else {
+                    let (imsi, imsi_len) = imsi_opt.ok_or(LteError::ParseError)?;
+                    Ok(Self::AttachRequest(AttachRequest {
+                        ksi,
+                        attach_type,
+                        imsi,
+                        imsi_len,
+                        ue_net_cap,
+                        ue_net_cap_len: cap_len as u8,
+                        esm_pdn_req,
+                    }))
+                }
             }
+            MSG_AUTHENTICATION_REJECT => Ok(Self::AuthenticationReject),
             MSG_AUTHENTICATION_REQUEST => {
                 if bytes.len() < 36 || bytes[19] != 16 {
                     return Err(LteError::ParseError);

@@ -14,8 +14,8 @@
 
 use crate::phy::pdcch_pdsch::Dci0Grant;
 use crate::stack::l2::{
-    mac_demux_pdu, mac_mux_pdu, MacDirection, MacRar, MacSduSlice, MacShortBsr, LCID_DL_TA_CMD,
-    LCID_UL_SHORT_BSR, MAX_MAC_SDUS,
+    mac_demux_pdu, mac_mux_pdu, MacDirection, MacRar, MacSduSlice, MacShortBsr, RarUlGrant20,
+    LCID_DL_TA_CMD, LCID_UL_SHORT_BSR, MAX_MAC_SDUS,
 };
 use crate::stack::nas::{EmmInformation, MAX_NETWORK_NAME_LEN};
 use crate::stack::plmn::lookup_operator;
@@ -1548,4 +1548,255 @@ fn build_harq_scheduler(cell: &CellInfo, sib1: &Sib1, sib2: &Sib2) -> Option<UlH
     };
 
     UlHarqScheduler::new(spec, tdd_cfg, dl_freq_mhz, ul_freq_mhz, retune_lead_us).ok()
+}
+
+// ---------------------------------------------------------------------------
+// TDD UE Frame Driver (3GPP Release 8/9 TDD Config 1, SSP 0, 6 PRB)
+// ---------------------------------------------------------------------------
+
+/// Samples per 10 ms LTE radio frame at 1.92 MS/s.
+pub const FRAME_SAMPLES_1P92M: usize = 19_200;
+/// Samples from SF 0/5 start to TDD PSS FFT start (`1920 + 284 = 2204`, SF 1/6 DwPTS symbol 2).
+pub const TDD_PSS_FFT_OFFSET_FROM_HALF_FRAME: isize = 2_204;
+
+/// Computes the exact sample offset of `SF 0` within a `19,200`-sample circular frame buffer
+/// given the detected TDD PSS FFT-start sample index and whether the accompanying SSS was in `SF 5`.
+///
+/// Matches architecture spec `#6`:
+/// `(pss_idx - 2204 - if is_sf5 { 9600 } else { 0 }).rem_euclid(19_200)`.
+#[inline]
+pub fn tdd_sf0_offset_from_pss(pss_idx: isize, is_sf5: bool) -> usize {
+    let half_frame_bias = if is_sf5 { 9_600 } else { 0 };
+    (pss_idx - TDD_PSS_FFT_OFFSET_FROM_HALF_FRAME - half_frame_bias)
+        .rem_euclid(FRAME_SAMPLES_1P92M as isize) as usize
+}
+
+/// Returns `true` when `sf` is a cell-specific SRS subframe under TDD Config 1 with
+/// `srs-SubframeConfig = 2` (`sc2`: `Delta_SFC = {1, 3}` => `SF 3` and `SF 8`).
+#[inline]
+pub const fn tdd_cfg1_is_srs_shortened_ul(sf: u8) -> bool {
+    sf == 3 || sf == 8
+}
+
+/// Number of SC-FDMA symbols carried by PUSCH/PUCCH in a TDD Config 1 UL subframe under `sc2`.
+#[inline]
+pub const fn tdd_cfg1_ul_symbols(sf: u8) -> u8 {
+    if tdd_cfg1_is_srs_shortened_ul(sf) {
+        13
+    } else {
+        14
+    }
+}
+
+/// High-level phase of the TDD Config 1 UE frame driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TddUePhase {
+    Idle,
+    SendPrachMsg1,
+    WaitRarMsg2,
+    SendMsg3,
+    WaitMsg4,
+    Connected,
+    Attached,
+}
+
+/// Action emitted by [`TddUeFrameDriver`] for a given `(sfn, sf)` subframe tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TddUeTxAction {
+    None,
+    /// Transmit PRACH Format 0 preamble (`Msg1`) in `(even SFN, SF 3)`.
+    PrachMsg1 { rapid: u8 },
+    /// Transmit `Msg3` (`RRCConnectionRequest`) in `(odd SFN, SF 7)` (or granted UL SF).
+    PuschMsg3 { mcs: u8, prb_start: u8, prb_len: u8, shortened_srs: bool },
+    /// Transmit scheduled PUSCH UL PDU.
+    PuschData { mcs: u8, prb_start: u8, prb_len: u8, shortened_srs: bool },
+    /// Transmit PUCCH Format 1a SR / bundled HARQ-ACK.
+    Pucch { sr: bool, harq_ack: Option<bool>, shortened_srs: bool },
+}
+
+/// Lightweight `#![no_std]` TDD Config 1 frame-timing driver wrapping [`LteModem`].
+///
+/// Drives the exact 3GPP Release 8/9 TDD Config 1 / SSP 0 / `prach-ConfigIndex = 0` /
+/// `srs-SubframeConfig = 2` attach sequence:
+/// `Msg1 (PRACH even SF 3) -> Msg2 (RAR even SF 9) -> Msg3 (PUSCH odd SF 7) ->
+///  Msg4 (LCID 0x1C + RRCSetup) -> NAS AKA/SMC -> RRC SMC/Reconfig -> DRB1 IPv4`.
+pub struct TddUeFrameDriver {
+    pub phase: TddUePhase,
+    pub sf0_offset: usize,
+    pub chosen_rapid: u8,
+    pub msg3_target_abs_sf: Option<u32>,
+    pub msg3_grant: Option<RarUlGrant20>,
+    pub tc_rnti: Option<u16>,
+    pub sr_pending: bool,
+    pub dl_ack_pending_for_sf: Option<(u32, bool)>,
+    pub msg4_contention_resolved: bool,
+    pub expected_ue_id_48: [u8; 6],
+    pub srs_sc2_enabled: bool,
+    pub last_ul_shortened: bool,
+    pub prach_tx_count: u32,
+    pub msg3_tx_count: u32,
+}
+
+impl Default for TddUeFrameDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TddUeFrameDriver {
+    pub const fn new() -> Self {
+        Self {
+            phase: TddUePhase::Idle,
+            sf0_offset: 0,
+            chosen_rapid: 7,
+            msg3_target_abs_sf: None,
+            msg3_grant: None,
+            tc_rnti: None,
+            sr_pending: false,
+            dl_ack_pending_for_sf: None,
+            msg4_contention_resolved: false,
+            expected_ue_id_48: [0u8; 6],
+            srs_sc2_enabled: true,
+            last_ul_shortened: false,
+            prach_tx_count: 0,
+            msg3_tx_count: 0,
+        }
+    }
+
+    /// Locks TDD radio frame timing from a detected PSS index and `SF 5` flag.
+    pub fn lock_from_pss(&mut self, pss_idx: isize, is_sf5: bool) -> usize {
+        self.sf0_offset = tdd_sf0_offset_from_pss(pss_idx, is_sf5);
+        self.sf0_offset
+    }
+
+    /// Arms a random access attempt using `rapid` and the 48-bit contention identity (from Msg3).
+    pub fn start_attach(&mut self, rapid: u8, ue_id_48: [u8; 6]) {
+        self.chosen_rapid = rapid & 0x3F;
+        self.expected_ue_id_48 = ue_id_48;
+        self.msg3_target_abs_sf = None;
+        self.msg3_grant = None;
+        self.tc_rnti = None;
+        self.msg4_contention_resolved = false;
+        self.phase = TddUePhase::SendPrachMsg1;
+    }
+
+    /// Records a decoded `RAR` (`Msg2`) received at `(sfn, sf)` (typically even `SF 9`).
+    /// Per TS 36.213 §6.1.1, `Msg3` is scheduled at the first UL subframe `>= n + 6`
+    /// (`even SF 9` => `odd SF 7`, `k_1 = 8`).
+    pub fn on_rar_received(&mut self, sfn: u16, sf: u8, rar: &MacRar) -> LteResult<u32> {
+        if self.phase != TddUePhase::WaitRarMsg2 {
+            return Err(LteError::InvalidState);
+        }
+        if rar.rapid != self.chosen_rapid {
+            return Err(LteError::NotFound);
+        }
+        let grant = RarUlGrant20::from_bits(rar.ul_grant)?;
+        let rx_abs = (sfn as u32) * 10 + (sf as u32);
+        let mut target = rx_abs + 6 + u32::from(grant.ul_delay);
+        // Advance to the first UL subframe in TDD Config 1: SF in {2, 3, 7, 8},
+        // avoiding PRACH exclusive `(even SFN, SF 3)`.
+        loop {
+            let t_sfn = (target / 10) & 0x03FF;
+            let t_sf = (target % 10) as u8;
+            let is_ul = matches!(t_sf, 2 | 3 | 7 | 8);
+            let is_prach = t_sfn % 2 == 0 && t_sf == 3;
+            if is_ul && !is_prach {
+                break;
+            }
+            target += 1;
+        }
+        self.tc_rnti = Some(rar.tc_rnti);
+        self.msg3_grant = Some(grant);
+        self.msg3_target_abs_sf = Some(target);
+        self.phase = TddUePhase::SendMsg3;
+        Ok(target)
+    }
+
+    /// Checks a `Msg4` contention resolution CE (`LCID 0x1C`) against `expected_ue_id_48`.
+    pub fn on_contention_resolution(&mut self, ce_48: &[u8; 6]) -> bool {
+        if ce_48 == &self.expected_ue_id_48 {
+            self.msg4_contention_resolved = true;
+            if self.phase == TddUePhase::WaitMsg4 {
+                self.phase = TddUePhase::Connected;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances the driver into [`TddUePhase::Attached`] once `LteModem` completes bearer activation.
+    pub fn mark_attached(&mut self) {
+        self.phase = TddUePhase::Attached;
+    }
+
+    /// Returns whether UL subframe `sf` is SRS-shortened (13 symbols) under `sc2`.
+    #[inline]
+    pub const fn is_ul_shortened(&self, sf: u8) -> bool {
+        self.srs_sc2_enabled && tdd_cfg1_is_srs_shortened_ul(sf)
+    }
+
+    /// Steps the UE frame driver for one `(sfn, sf)` subframe tick and returns the TX action.
+    pub fn step_subframe(&mut self, sfn: u16, sf: u8) -> TddUeTxAction {
+        let abs_sf = (sfn as u32) * 10 + (sf as u32);
+        let shortened = self.is_ul_shortened(sf);
+        match self.phase {
+            TddUePhase::SendPrachMsg1 => {
+                // prach-ConfigIndex = 0: even SFN, SF 3.
+                if sfn % 2 == 0 && sf == 3 {
+                    self.prach_tx_count = self.prach_tx_count.saturating_add(1);
+                    self.phase = TddUePhase::WaitRarMsg2;
+                    return TddUeTxAction::PrachMsg1 {
+                        rapid: self.chosen_rapid,
+                    };
+                }
+            }
+            TddUePhase::SendMsg3 => {
+                if self.msg3_target_abs_sf == Some(abs_sf) {
+                    let (prb_start, prb_len) = self
+                        .msg3_grant
+                        .and_then(|g| g.decode_alloc(6).ok())
+                        .unwrap_or((1, 2));
+                    let mcs = self.msg3_grant.map(|g| g.mcs).unwrap_or(2);
+                    self.last_ul_shortened = shortened;
+                    self.msg3_tx_count = self.msg3_tx_count.saturating_add(1);
+                    self.phase = TddUePhase::WaitMsg4;
+                    return TddUeTxAction::PuschMsg3 {
+                        mcs,
+                        prb_start,
+                        prb_len,
+                        shortened_srs: shortened,
+                    };
+                }
+            }
+            TddUePhase::Connected | TddUePhase::Attached => {
+                if let Some((ack_sf, ack)) = self.dl_ack_pending_for_sf {
+                    if ack_sf == abs_sf {
+                        self.dl_ack_pending_for_sf = None;
+                        self.last_ul_shortened = shortened;
+                        let sr = self.sr_pending && sfn % 2 == 0 && sf == 2;
+                        if sr {
+                            self.sr_pending = false;
+                        }
+                        return TddUeTxAction::Pucch {
+                            sr,
+                            harq_ack: Some(ack),
+                            shortened_srs: shortened,
+                        };
+                    }
+                }
+                if self.sr_pending && sfn % 2 == 0 && sf == 2 {
+                    self.sr_pending = false;
+                    self.last_ul_shortened = shortened;
+                    return TddUeTxAction::Pucch {
+                        sr: true,
+                        harq_ack: None,
+                        shortened_srs: shortened,
+                    };
+                }
+            }
+            _ => {}
+        }
+        TddUeTxAction::None
+    }
 }
