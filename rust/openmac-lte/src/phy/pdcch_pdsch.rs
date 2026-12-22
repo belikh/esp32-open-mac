@@ -2692,8 +2692,7 @@ fn demap_sfbc_pair(
 
 /// Extracts and soft-demaps PDSCH LLRs (descrambled with `c_init` for `rnti`), returning
 /// the number of LLRs written into `out_llrs` (`1`-port MRC and `2`-port SFBC) across
-/// `num_ctrl_syms..n_sym_dl` (supporting both `14`-symbol normal DL subframes and TDD DwPTS
-/// special subframes).
+/// `num_ctrl_syms..n_sym_dl` (FDD-default wrapper for [`demap_pdsch_llrs_with_syms_duplex`]).
 #[allow(clippy::too_many_arguments)]
 pub fn demap_pdsch_llrs_with_syms(
     rx_grid: &[Complex32],
@@ -2711,6 +2710,49 @@ pub fn demap_pdsch_llrs_with_syms(
     modulation: Modulation,
     cp: CyclicPrefix,
     skip_sync_pbch: bool,
+    out_llrs: &mut [f32],
+) -> LteResult<usize> {
+    demap_pdsch_llrs_with_syms_duplex(
+        rx_grid,
+        h0_grid,
+        h1_grid,
+        noise_var,
+        pci,
+        subframe_idx,
+        rnti,
+        n_rb_dl,
+        num_ctrl_syms,
+        n_sym_dl,
+        prb_start,
+        prb_len,
+        modulation,
+        cp,
+        skip_sync_pbch,
+        false,
+        out_llrs,
+    )
+}
+
+/// Duplex-aware variant of [`demap_pdsch_llrs_with_syms`], honouring TDD PSS/SSS RE positions
+/// (`is_tdd = true`: SSS on SF 0/5 sym 13, PSS on SF 1/6 DwPTS sym 2).
+#[allow(clippy::too_many_arguments)]
+pub fn demap_pdsch_llrs_with_syms_duplex(
+    rx_grid: &[Complex32],
+    h0_grid: &[Complex32],
+    h1_grid: Option<&[Complex32]>,
+    noise_var: f32,
+    pci: u16,
+    subframe_idx: u8,
+    rnti: u16,
+    n_rb_dl: usize,
+    num_ctrl_syms: usize,
+    n_sym_dl: usize,
+    prb_start: usize,
+    prb_len: usize,
+    modulation: Modulation,
+    cp: CyclicPrefix,
+    skip_sync_pbch: bool,
+    is_tdd: bool,
     out_llrs: &mut [f32],
 ) -> LteResult<usize> {
     let n_sym_slot = cp.symbols_per_slot();
@@ -2735,7 +2777,7 @@ pub fn demap_pdsch_llrs_with_syms(
         let mut have_prev = false;
 
         for k in k_start..k_end {
-            if is_pdsch_excluded_re(
+            if is_pdsch_excluded_re_duplex(
                 pci,
                 slot_idx,
                 sym_in_slot,
@@ -2744,6 +2786,7 @@ pub fn demap_pdsch_llrs_with_syms(
                 num_ports,
                 cp,
                 skip_sync_pbch,
+                is_tdd,
             ) {
                 continue;
             }
@@ -2833,7 +2876,7 @@ pub fn demap_pdsch_llrs(
 }
 
 /// Extracts and soft-demaps 4-port SFBC-FSTD PDSCH LLRs across `num_ctrl_syms..n_sym_dl`
-/// (supporting both full DL subframes and TDD DwPTS special subframes with `n_sym_dl >= 9`).
+/// (FDD-default wrapper for [`demap_pdsch_llrs_4port_with_syms_duplex`]).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn demap_pdsch_llrs_4port_with_syms(
@@ -2852,6 +2895,49 @@ pub fn demap_pdsch_llrs_4port_with_syms(
     modulation: Modulation,
     cp: CyclicPrefix,
     skip_sync_pbch: bool,
+    out_llrs: &mut [f32],
+) -> LteResult<usize> {
+    demap_pdsch_llrs_4port_with_syms_duplex(
+        rx_grid,
+        h0_grid,
+        h1_grid,
+        noise_var,
+        pci,
+        subframe_idx,
+        rnti,
+        n_rb_dl,
+        num_ctrl_syms,
+        n_sym_dl,
+        prb_start,
+        prb_len,
+        modulation,
+        cp,
+        skip_sync_pbch,
+        false,
+        out_llrs,
+    )
+}
+
+/// Duplex-aware variant of [`demap_pdsch_llrs_4port_with_syms`].
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn demap_pdsch_llrs_4port_with_syms_duplex(
+    rx_grid: &[Complex32],
+    h0_grid: &[Complex32],
+    h1_grid: &[Complex32],
+    noise_var: f32,
+    pci: u16,
+    subframe_idx: u8,
+    rnti: u16,
+    n_rb_dl: usize,
+    num_ctrl_syms: usize,
+    n_sym_dl: usize,
+    prb_start: usize,
+    prb_len: usize,
+    modulation: Modulation,
+    cp: CyclicPrefix,
+    skip_sync_pbch: bool,
+    is_tdd: bool,
     out_llrs: &mut [f32],
 ) -> LteResult<usize> {
     let n_sym_slot = cp.symbols_per_slot();
@@ -2940,7 +3026,7 @@ pub fn demap_pdsch_llrs_4port_with_syms(
         let mut pair_idx = 0usize;
 
         for k in k_start..k_end {
-            if is_pdsch_excluded_re(
+            if is_pdsch_excluded_re_duplex(
                 pci,
                 slot_idx,
                 sym_in_slot,
@@ -2949,6 +3035,7 @@ pub fn demap_pdsch_llrs_4port_with_syms(
                 4,
                 cp,
                 skip_sync_pbch,
+                is_tdd,
             ) {
                 continue;
             }
@@ -3596,7 +3683,7 @@ pub fn decode_dl_data_subframe(
     // 5. Demap PDSCH soft LLRs over `num_ctrl_syms..n_sym_dl`.
     let n_llrs = if num_ports == 4 {
         let h1_ref = h1_opt.ok_or(LteError::InvalidArg)?;
-        demap_pdsch_llrs_4port_with_syms(
+        demap_pdsch_llrs_4port_with_syms_duplex(
             &rx_grid[..n_sym_dl * n_sc],
             &h0_grid[..n_sym_dl * n_sc],
             h1_ref,
@@ -3612,10 +3699,11 @@ pub fn decode_dl_data_subframe(
             modulation,
             cp,
             skip_sync_pbch,
+            is_tdd,
             llrs_buf,
         )?
     } else {
-        demap_pdsch_llrs_with_syms(
+        demap_pdsch_llrs_with_syms_duplex(
             &rx_grid[..n_sym_dl * n_sc],
             &h0_grid[..n_sym_dl * n_sc],
             h1_opt,
@@ -3631,6 +3719,7 @@ pub fn decode_dl_data_subframe(
             modulation,
             cp,
             skip_sync_pbch,
+            is_tdd,
             llrs_buf,
         )?
     };
@@ -3947,7 +4036,7 @@ fn fill_dl_subframe_grids_ex(
         let sym_in_slot = sym % n_sym_slot;
         let mut sym_res = 0usize;
         for k in k_start..k_end {
-            if !is_pdsch_excluded_re(
+            if !is_pdsch_excluded_re_duplex(
                 pci,
                 slot_idx,
                 sym_in_slot,
@@ -3956,6 +4045,7 @@ fn fill_dl_subframe_grids_ex(
                 num_ports,
                 cp,
                 skip_sync_pbch,
+                is_tdd,
             ) {
                 sym_res += 1;
             }
@@ -4054,7 +4144,7 @@ fn fill_dl_subframe_grids_ex(
         let mut have_prev = false;
         let mut pair_idx = 0usize;
         for k in k_start..k_end {
-            if is_pdsch_excluded_re(
+            if is_pdsch_excluded_re_duplex(
                 pci,
                 slot_idx,
                 sym_in_slot,
@@ -4063,6 +4153,7 @@ fn fill_dl_subframe_grids_ex(
                 num_ports,
                 cp,
                 skip_sync_pbch,
+                is_tdd,
             ) {
                 continue;
             }

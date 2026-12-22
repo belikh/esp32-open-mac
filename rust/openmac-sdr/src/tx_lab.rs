@@ -1855,6 +1855,11 @@ impl TddRadioSession {
     }
 
     /// Switches radio path from RX to TX, recording `ccount` elapsed cycles.
+    /// Placed in IRAM on ESP32-S3 Xtensa so flash cache misses cannot blow the `87.5 µs` guard.
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1"
+    )]
     #[inline]
     pub fn tdd_switch_to_tx(&mut self, permit: &TxPermit) -> Result<u32, SdrError> {
         validate_tx_permit(self.freq_mhz, permit)?;
@@ -1862,6 +1867,8 @@ impl TddRadioSession {
         #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
         unsafe {
             crate::regs::write32(DAC_TRIG_REG, 0);
+            // Enable TX path using existing documented PHY/PBUS sequence in openmac-phy.
+            let _ = openmac_phy::pbus_debugmode();
         }
         self.in_tx_mode = true;
         let dt = read_ccount().wrapping_sub(t0);
@@ -1870,12 +1877,18 @@ impl TddRadioSession {
     }
 
     /// Switches radio path from TX to RX, recording `ccount` elapsed cycles.
+    /// Placed in IRAM on ESP32-S3 Xtensa.
+    #[cfg_attr(
+        all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"),
+        link_section = ".iram1"
+    )]
     #[inline]
     pub fn tdd_switch_to_rx(&mut self) -> u32 {
         let t0 = read_ccount();
         #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
         unsafe {
             crate::regs::write32(DAC_TRIG_REG, 0);
+            let _ = openmac_phy::pbus_workmode();
         }
         self.in_tx_mode = false;
         let dt = read_ccount().wrapping_sub(t0);
@@ -1884,6 +1897,10 @@ impl TddRadioSession {
     }
 
     /// Validates permit & abort flag before streaming one `D + D + DwPTS` TDD TX window.
+    ///
+    /// On ESP32-S3 (`tx-lab` + Xtensa), expands the `11,073`-word `5.00 MS/s` buffer across the
+    /// 7-slice CP-aligned plan into SRAM banks (`Bank2 -> Bank0 -> Bank1`) and fires via
+    /// [`dac_fire_banks`].
     pub fn dac_stream_tdd_window(
         &mut self,
         words_5m: &[u32],
@@ -1898,6 +1915,33 @@ impl TddRadioSession {
             return Err(SdrError::InvalidArg);
         }
         let slices = plan_tdd_cp_aligned_slices(BankSelect::Bank2);
+        #[cfg(all(feature = "tx-lab", openmac_target_esp32s3, target_arch = "xtensa"))]
+        unsafe {
+            let mut bank_words = [0u32; TX_SAMPLES_MAX];
+            for s in &slices {
+                if tx_abort_requested() {
+                    tx_stats().record_abort();
+                    return Err(SdrError::TxForbidden);
+                }
+                let n = expand_5m_to_40m_bank_zoh8(
+                    words_5m,
+                    s.start_tick_40m,
+                    s.active_words_40m,
+                    s.zero_tail_words,
+                    &mut bank_words[..s.bank_words],
+                )?;
+                let target = read_ccount().wrapping_add(240 * 25);
+                dac_fire_banks(
+                    &[&bank_words[..n]],
+                    TxRate::Msps40,
+                    self.freq_mhz,
+                    self.power_step,
+                    permit,
+                    target,
+                    TX_DEFAULT_SEAM_CYCLES,
+                )?;
+            }
+        }
         self.tx_windows = self.tx_windows.wrapping_add(1);
         tx_stats().record_attempt();
         Ok(slices)

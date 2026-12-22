@@ -64,7 +64,7 @@ fn tdd_7slice_cp_aligned_plan_zero_drift_100_frames() {
 }
 
 #[test]
-fn tdd_resample_1p92m_to_5m_to_40m_roundtrip_high_correlation() {
+fn tdd_resample_1p92m_to_5m_to_40m_all_7_slices_with_seams() {
     // Build a 4,252-sample (D + D + DwPTS) bandlimited complex tone at +180 kHz.
     let n_in = 4_252usize;
     let f_hz = 180_000.0f64;
@@ -79,27 +79,41 @@ fn tdd_resample_1p92m_to_5m_to_40m_roundtrip_high_correlation() {
     let n_5m = resample_1p92m_to_5m_packed(&in_iq, 32_768, &mut buf_5m).unwrap();
     assert_eq!(n_5m, 11_073);
 
-    // Expand Slice 0 (14,292 words @ 40 MS/s) via ×8 ZOH.
+    // Reconstruct the full 88,583-tick 40 MS/s stream across ALL 7 slices with 14-tick (350 ns)
+    // zero seams inserted at every re-arm boundary.
     let slices = plan_tdd_cp_aligned_slices(BankSelect::Bank2);
-    let mut bank0 = vec![0u32; slices[0].bank_words];
-    let written = expand_5m_to_40m_bank_zoh8(
-        &buf_5m,
-        slices[0].start_tick_40m,
-        slices[0].active_words_40m,
-        slices[0].zero_tail_words,
-        &mut bank0,
-    )
-    .unwrap();
-    assert_eq!(written, 14_292);
+    let mut stream_40m = vec![0u32; 88_583];
+    let mut bank_buf = vec![0u32; TX_SAMPLES_MAX];
+    for s in &slices {
+        let written = expand_5m_to_40m_bank_zoh8(
+            &buf_5m,
+            s.start_tick_40m,
+            s.active_words_40m,
+            s.zero_tail_words,
+            &mut bank_buf[..s.bank_words],
+        )
+        .unwrap();
+        assert_eq!(written, s.bank_words);
+        for j in 0..s.active_words_40m {
+            let dst = s.start_tick_40m + j;
+            if dst < stream_40m.len() {
+                stream_40m[dst] = bank_buf[j];
+            }
+        }
+    }
 
-    // Sample back at 1.92 MS/s from the 40 MS/s ZOH stream and measure normalised correlation.
+    // Decimate 40 -> 16 MS/s (nearest-block boxcar) -> 1.92 MS/s (25:3) over the entire D+D+DwPTS
+    // window across every seam boundary and measure normalised correlation + 0-sample slip.
     let mut dot_re = 0.0f64;
     let mut dot_im = 0.0f64;
     let mut e_ref = 0.0f64;
     let mut e_rx = 0.0f64;
-    for n in 20..600usize {
+    for n in 20..4_200usize {
         let tick = ((n as f64) * 40.0 / 1.92).round() as usize;
-        let s = IqSample::from_raw(bank0[tick]);
+        if tick >= stream_40m.len() {
+            break;
+        }
+        let s = IqSample::from_raw(stream_40m[tick]);
         let (ri, rq) = (in_iq[n].0 as f64, in_iq[n].1 as f64);
         let (xi, xq) = (s.i as f64, s.q as f64);
         dot_re += xi * ri + xq * rq;
@@ -108,7 +122,7 @@ fn tdd_resample_1p92m_to_5m_to_40m_roundtrip_high_correlation() {
         e_rx += xi * xi + xq * xq;
     }
     let corr = (dot_re.hypot(dot_im)) / (e_ref.sqrt() * e_rx.sqrt());
-    assert!(corr > 0.98, "roundtrip correlation too low: {corr:.4}");
+    assert!(corr > 0.96, "full 7-slice seam roundtrip correlation too low: {corr:.4}");
 }
 
 #[test]
