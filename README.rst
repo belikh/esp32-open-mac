@@ -16,7 +16,7 @@ Pure-Rust radio firmware for ESP32-S3 and ESP32 with zero proprietary binary blo
 
 The Wi-Fi stack implements STA (Open, WPA2-PSK, WPA3-SAE), SoftAP (Open, WPA2-PSK), AP+STA concurrency, and encrypted IEEE 802.11s mesh (SAE Group 19, AMPE AES-SIV, PMF BIP-CMAC-128, HWMP with RANN, PERR recovery, proxy updates, and channel switching). On ESP32-S3 it adds 802.11n HT20/HT40, dynamic MCS0 to MCS7 rate control, and A-MPDU / Block Ack. Hardware CCMP-128 offload handles STA and SoftAP data frames (mesh uses software CCMP). Raw CSI streaming feeds Aquila, and a BLE 5.0 GATT peripheral runs alongside Wi-Fi.
 
-The SDR stack adds dual-bank ping-pong I/Q capture into 8 MB Octal PSRAM and passive LTE cell locking with crystal-disciplined timing (CTDO). It includes live LTE ``PBCH/MIB`` decoding and a clean-room SoftSIM and UE stack. Six extra ``no_std`` crates cover ELRS, proprietary RC, Nordic ESB and ANT+, DECT, MSS/3GPP NTN, and COFDM/DVB-T. All transmit paths stay gated behind ``tx-lab`` (off by default, ``TX_LAB_HW_SYMS=0``). ESP32-S3 is verified on hardware; legacy ESP32 is verified by blob-free compilation, linker-map checks, and host tests because no ESP32 board sits on the bench.
+The SDR stack adds dual-bank ping-pong I/Q capture into 8 MB Octal PSRAM, passive LTE cell locking with crystal-disciplined timing (CTDO), ``rtl_tcp`` IQ streaming, ``SPW1`` spectrum streaming, and blind LoRa/FSK parameter estimation. It includes live LTE ``PBCH/MIB`` decoding and a clean-room SoftSIM and UE stack. Twenty-five extra ``no_std`` crates span three protocol groups. The first group covers ELRS, proprietary RC, Nordic ESB, ANT+, DECT, MSS/3GPP NTN, COFDM/DVB-T, analogue voice with RDS, and Morse/CW. The second group covers CSI sensing, OpenDroneID, people counting, external SPI radios, MeshCore-compatible LoRa mesh, LoRaWAN Class A, and sub-GHz sensor decoders. The third group covers APRS/AX.25/KISS, POCSAG/FLEX paging, DMX512/sACN/Art-Net, IR, weak-signal beacons, LF time signals, SBS-1 ADS-B, wMBus/DSMR metering, building RF, and external component drivers. All transmit paths stay gated behind ``tx-lab`` (off by default, ``TX_LAB_HW_SYMS=0``). ESP32-S3 is verified on hardware for Wi-Fi, BLE, CSI, SDR, and LTE MIB. The newer protocol crates pass host tests, ``no_std`` checks, and ``clippy``. Legacy ESP32 is verified by blob-free compilation, linker-map checks, and host tests because no ESP32 board sits on the bench.
 
 `Build and flash`_ · `Radio protocols`_ · `SDR, LTE and BLE`_ · `CSI sensing`_ · `ESPHome`_ · `Configuration`_ · `Test`_ · `Layout`_ · `Licence`_
 
@@ -147,7 +147,7 @@ The ESP32-S3 RFPLL tunes across roughly 2.0 to 2.8 GHz (via the normal and 5/6 d
    * - |bolt-l| |bolt-d| ``openmac-ble``
      - 2.4 GHz ISM
      - Supported (TX+RX)
-     - RW-BLE 5.0 controller, connectable peripheral, GATT server, Coex PTI.
+     - RW-BLE 5.0 controller, connectable peripheral, GATT server, Coex PTI, and promiscuous LL PDU sniffer (``sniff.rs``, PCAPNG DLT 256 export).
    * - |signal-l| |signal-d| ``openmac-lte``
      - B1/B7/B40/B41 (B3 host)
      - B40/B41/B7 DL+UL; B1 DL
@@ -176,6 +176,86 @@ The ESP32-S3 RFPLL tunes across roughly 2.0 to 2.8 GHz (via the normal and 5/6 d
      - 174 to 862 MHz
      - Host I/Q (or downconverter)
      - ETSI EN 300 744 2K/8K COFDM, TPS ``BCH(67,53)``, punctured Viterbi (1/2 to 7/8), Forney, ``RS(204,188)``, MPEG-TS sync. Baseband rates (6.857, 8.000, 9.143 MS/s) fit the 16 MS/s dump engine.
+   * - |signal-l| |signal-d| ``openmac-sdr`` (streaming and analysis)
+     - 2.0 to 2.8 GHz
+     - Supported (RX)
+     - ``rtl_tcp`` IQ stream server (``stream.rs``), ``SPW1`` binary/JSON spectrum frames and airtime tracker (``spectrum.rs``), blind LoRa/FSK STFT estimator (``estimator.rs``), and browser waterfall viewer (``tools/waterfall/index.html``).
+   * - |pulse-l| |pulse-d| ``openmac-audio``
+     - Baseband I/Q
+     - Host I/Q (or downconverter)
+     - WBFM with de-emphasis, NBFM, IEC 62106 RDS 57 kHz BPSK (0A/0B/2A/2B), AM envelope and sync, USB/LSB Hilbert SSB, and CW BFO demodulators.
+   * - |sliders-l| |sliders-d| ``openmac-cw``
+     - Audio / GPIO
+     - Supported (RX; TX gated)
+     - ITU-R M.1677 Morse table, iambic A/B keyer, adaptive-EMA tone decoder, 40-char Koch trainer, beacon scheduler, and ``tx-lab`` waveform generator.
+   * - |wifi-l| |wifi-d| ``openmac-sensing``
+     - 2.4 GHz CSI
+     - Supported (RX)
+     - ``AQCI`` v1.1 zero-copy parser, subcarrier cleaning, Doppler/variance features, presence, 0.1 to 0.5 Hz breathing rate, gesture features, and ``mqtt_room`` JSON output.
+   * - |signal-l| |signal-d| ``openmac-droneid``
+     - 2.4 GHz BLE/Wi-Fi
+     - Supported (RX)
+     - ASTM F3411-22a OpenDroneID decoder (``0x0`` to ``0xF``, BLE AD ``0xFFFA``/``0xFFFC``, Wi-Fi Vendor IE and NaN SDF) with optional ECDSA-P256 verification.
+   * - |topology-l| |topology-d| ``openmac-counting``
+     - 2.4 GHz BLE/Wi-Fi
+     - Supported (RX)
+     - Multicast-filtering MAC classifier, epoch-salted SipHash-2-4 pseudonymiser, 256-slot burst-coalescing tracker, dwell buckets, and privacy-safe JSON output.
+   * - |cpu-l| |cpu-d| ``openmac-radio``
+     - Sub-GHz / 2.4 GHz
+     - External SPI radio
+     - Generic ``SpiBus`` and ``RadioHal`` drivers for SX1276/77/78/79, SX1262/68, SX1280 (LoRa/FLRC), and CC1101, raw OOK sampler, 64-slot duty-cycle limiter, and ``tx-lab`` gate.
+   * - |topology-l| |topology-d| ``openmac-loramesh``
+     - Sub-GHz / 2.4 GHz
+     - External SPI radio
+     - MeshCore-compatible multi-hop LoRa mesh framing, flood and route cache, duplicate table, 75/25 duty budget, optional CCM crypto, and companion frame codec.
+   * - |signal-l| |signal-d| ``openmac-lorawan``
+     - EU868 / AU915 / US915
+     - External SPI radio
+     - LoRaWAN 1.0.4 Class A MAC, OTAA/ABP join, AES-CMAC MIC and session keys, ``FCnt`` replay guard, RX1/RX2 windows, and sub-band duty-cycle limits.
+   * - |sliders-l| |sliders-d| ``openmac-sensors``
+     - 433 / 868 / 915 MHz
+     - External SPI / OOK
+     - Clean-room decoder registry, JSON and Home Assistant discovery formatters, Fine Offset WH65B, TFA KlimaLogg Pro, Oregon OSV3, and Neptune R900.
+   * - |pulse-l| |pulse-d| ``openmac-aprs``
+     - VHF / LoRa / TCP
+     - Packet / TNC
+     - AX.25 v2.0 UI and HDLC, KISS framing, ``WIDEn-N`` digipeater (RF TX gated), APRS position/weather/object codec, and APRS-IS parser/passcode helper.
+   * - |phone-l| |phone-d| ``openmac-pager``
+     - VHF / UHF / 821 MHz
+     - External FSK (TX gated)
+     - POCSAG 512/1200/2400 RX with BCH(31,21)+parity repair, multi-RIC filter, Skyper ``RIC 2504`` time, LBJ 821.2375 MHz, and ``tx-lab`` FLEX TX encoder.
+   * - |sliders-l| |sliders-d| ``openmac-dmx``
+     - RS-485 / Ethernet / Wi-Fi
+     - Host / UART / UDP
+     - DMX512-A framing, sACN/E1.31 multicast codec with priority and HTP arbitration, and Art-Net ``:6454`` ``ArtDmx``/``ArtPoll`` codec.
+   * - |pulse-l| |pulse-d| ``openmac-ir``
+     - 940 nm IR
+     - RMT / GPIO
+     - Pulse-train codec, NEC/NEC-ext, RC5/RC5X, RC6 Mode 0, SIRC (12/15/20), Samsung32, Sharp decoders and encoders, and CRC-16 NVS record format.
+   * - |globe-l| |globe-d| ``openmac-beacon``
+     - HF / VHF
+     - Host / synth (TX gated)
+     - WSPR Type-1, FT8 (CRC-14, Costas, tone map), QRSS/DFCW schedulers, and Si5351/APLL integer tuning plans gated by ``tx-lab``.
+   * - |signal-l| |signal-d| ``openmac-timesig``
+     - 40 / 60 / 77.5 kHz
+     - External LF front-end
+     - WWVB (AM and BPSK Hamming(31,26)), DCF77, MSF, and JJY frame decoders with BCD validation and an integer 1PPS holdover flywheel.
+   * - |globe-l| |globe-d| ``openmac-adsb-client``
+     - TCP feed
+     - Network client
+     - SBS-1/BaseStation CSV parser (``MSG,1`` to ``MSG,8``), 64-slot aircraft table with staleness eviction, and escaped JSON formatter.
+   * - |sliders-l| |sliders-d| ``openmac-metering``
+     - 868 MHz / UART
+     - External radio / optical
+     - EN 13757-4 wMBus (T1/C1/C2 3-out-of-6, CRC-16 ``0x3D65``) and Dutch P1/DSMR v4/v5 streaming ASCII parser with OBIS extraction.
+   * - |cpu-l| |cpu-d| ``openmac-building-rf``
+     - 433 / 868 MHz
+     - External radio (TX gated)
+     - Somfy RTS, CAME 12/24-bit, Dooya 40-bit (encoders gated by ``tx-lab``), EnOcean ERP1/ESP3, and KNX-RF 1.1 / eNet frame decoders.
+   * - |cpu-l| |cpu-d| ``openmac-components``
+     - I2C / SPI / PWM
+     - External hardware
+     - Integer Si5351 PLL/MultiSynth planner, AD9833 28-bit DDS tuning/control words, and clamped 500 to 2500 us servo PWM calculator.
 
 |
 
@@ -398,14 +478,14 @@ Set startup defaults with ``idf.py menuconfig`` under *OpenMAC Network & Mesh Co
 Test
 ----
 
-Run the workspace host suite across default features (279 tests) and ``--all-features`` (305 tests, including ``tx-lab`` synthetic I/Q loopbacks):
+Run the workspace host suite across ``--all-features`` (766 tests across 109 suites, including ``tx-lab`` synthetic I/Q loopbacks and crypto parity checks):
 
 .. code-block:: sh
 
    IDF_PATH=/path/to/esp-idf cargo test --workspace
    IDF_PATH=/path/to/esp-idf cargo test --workspace --all-features
 
-All 18 Rust workspace crates compile without ``std`` on Xtensa (``xtensa-esp32s3-none-elf``).
+All 38 Rust workspace crates compile without ``std`` (with the new standalone crates checked under both ``--no-default-features`` and ``--features alloc``).
 
 .. raw:: html
 
@@ -490,17 +570,23 @@ Layout
    * - |wifi-l| |wifi-d| ``rust/openmac-wifi/``, ``openmac-coex/``, ``openmac-csi/``
      - Clean-room ``esp_wifi`` shims, hardware Coex PTI, inline CSI extraction, and ``AQCI`` v1.1 streamer.
    * - |bolt-l| |bolt-d| ``rust/openmac-ble/``
-     - Pure-Rust RW-BLE 5.0 controller, ``btbb`` init, and connectable GATT server.
+     - Pure-Rust RW-BLE 5.0 controller, ``btbb`` init, connectable GATT server, and promiscuous LL PDU sniffer (``sniff.rs``).
    * - |cpu-l| |cpu-d| ``rust/openmac-sdr/``, ``openmac-lte/``
-     - Dual-bank ping-pong SDR HAL, CTDO, ``tx-lab`` gate, LTE DL/UL PHY, SoftSIM Milenage/EEA2/EIA2, and UE L2/L3 stack.
+     - Dual-bank ping-pong SDR HAL, CTDO, ``rtl_tcp``/``SPW1`` streaming, blind LoRa/FSK estimator, ``tx-lab`` gate, LTE DL/UL PHY, SoftSIM Milenage/EEA2/EIA2, and UE L2/L3 stack.
    * - |globe-l| |globe-d| ``rust/openmac-{elrs,rc,ism24,dect,ntn,dvbt}/``
      - Six zero-dependency ``no_std`` multi-protocol PHY/MAC crates.
+   * - |signal-l| |signal-d| ``rust/openmac-{audio,cw,sensing,droneid,counting}/``
+     - Analogue voice and RDS, Morse/CW, CSI analytics, OpenDroneID F3411, and privacy-safe people counting crates.
+   * - |topology-l| |topology-d| ``rust/openmac-{radio,loramesh,lorawan,sensors,aprs,pager,dmx,ir}/``
+     - Generic SPI radio HAL, MeshCore-compatible LoRa mesh, LoRaWAN Class A, sub-GHz sensor decoders, APRS/AX.25/KISS, POCSAG/FLEX, DMX/sACN/Art-Net, and IR crates.
+   * - |sliders-l| |sliders-d| ``rust/openmac-{beacon,timesig,adsb-client,metering,building-rf,components}/``
+     - WSPR/FT8/QRSS beacons, LF time signals, SBS-1 ADS-B client, wMBus/DSMR metering, building RF, and external component drivers.
    * - |router-l| |router-d| ``rust/openmac-app/``, ``openmac-firmware/``
      - Serial CLI (``lte_cli.rs``, ``radio_cli.rs``), ``lte0`` netif bridge, A/B HTTP OTA server, and firmware crate root.
    * - |file-l| |file-d| ``main/``, ``components/esp_phy/``, ``components/esp_wifi/``
      - Public headers, Kconfig, and CMake shims only (zero ``.c`` source files).
-   * - |sliders-l| |sliders-d| ``tools/ota_flash.py``
-     - Host CLI for SHA-256 verified A/B OTA updates, status queries, and remote commands.
+   * - |sliders-l| |sliders-d| ``tools/ota_flash.py``, ``tools/waterfall/``
+     - Host CLI for SHA-256 verified A/B OTA updates and remote commands, plus the single-file ``SPW1`` browser spectrum and waterfall client.
    * - |esp-l| |esp-d| ``esphome/``
      - ESPHome ``esp-idf`` configs referencing ``openmac_wifi`` in ``belikh/esphome-components``.
    * - |topology-l| |topology-d| ``docs-src/``, ``docs/``
