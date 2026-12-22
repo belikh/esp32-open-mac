@@ -2003,7 +2003,7 @@ pub mod device {
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     const MIB_TASK_STACK: u32 = 18_432;
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
-    const SIB_TASK_STACK: u32 = 20_480;
+    const SIB_TASK_STACK: u32 = 18_432;
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
     const SCAN_TASK_STACK: u32 = 18_432;
     #[cfg(all(target_arch = "xtensa", openmac_target_esp32s3))]
@@ -2900,7 +2900,7 @@ pub mod device {
         use openmac_lte::phy::{decode_mib_from_stream, fft_len_for_prb, SUBFRAME_SAMPLES_1P92M};
         use openmac_lte::Iq16;
         use openmac_sdr::lte_scan::{
-            scan_lte_1p92m_detailed, LteDuplex, LteScanConfig,
+            scan_lte_1p92m_detailed, scan_lte_1p92m_tdd_13bin, LteDuplex, LteScanConfig,
             PssPeakSummary,
         };
         use openmac_sdr::runtime::{openmac_sdr_pingpong_capture_1p92m, openmac_sdr_set_freq};
@@ -2967,7 +2967,12 @@ pub mod device {
                 let p = raw[w_start + j];
                 *dst = IqSample { i: p[0], q: p[1], gain: 0 };
             }
-            if let Ok((obs, pk)) = scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg) {
+            let scan_res = if is_tdd_band {
+                scan_lte_1p92m_tdd_13bin(win, mhz, 0, &scan_cfg)
+            } else {
+                scan_lte_1p92m_detailed(win, mhz, 0, &scan_cfg)
+            };
+            if let Ok((obs, pk)) = scan_res {
                 if pk.score_x10k > best_peak.score_x10k {
                     best_peak = pk;
                 }
@@ -3001,31 +3006,28 @@ pub mod device {
 
         let is_tdd = obs.duplex == LteDuplex::Tdd;
         let mut decoded = None;
-        if !is_tdd {
-            let pss_global = obs_base + obs.pss_sample_idx;
-            let base_mod = ((pss_global as isize) - 832).rem_euclid(9_600) as usize;
-            let mut sf_base = base_mod;
-            'search: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
-                for delta in [0isize, -1, 1, -2, 2, -3, 3] {
-                    let cand = (sf_base as isize) + delta;
-                    if cand < 0 { continue; }
-                    let off = cand as usize;
-                    if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
-                    bindings::vTaskDelay(1);
-                    if let Ok(mut res) = decode_mib_from_stream(
-                        &lte[off..off + SUBFRAME_SAMPLES_1P92M],
-                        obs.pci,
-                        obs.cfo_hz as f32,
-                    ) {
-                        res.subframe0_offset = off;
-                        decoded = Some(res);
-                        break 'search;
-                    }
+        let pss_global = obs_base + obs.pss_sample_idx;
+        let anchor_off = if is_tdd { 2_204isize } else { 832isize };
+        let base_mod = ((pss_global as isize) - anchor_off).rem_euclid(9_600) as usize;
+        let mut sf_base = base_mod;
+        'search: while sf_base + SUBFRAME_SAMPLES_1P92M <= n {
+            for delta in [0isize, -1, 1, -2, 2, -3, 3] {
+                let cand = (sf_base as isize) + delta;
+                if cand < 0 { continue; }
+                let off = cand as usize;
+                if off + SUBFRAME_SAMPLES_1P92M > n { continue; }
+                bindings::vTaskDelay(1);
+                if let Ok(mut res) = decode_mib_from_stream(
+                    &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                    obs.pci,
+                    obs.cfo_hz as f32,
+                ) {
+                    res.subframe0_offset = off;
+                    decoded = Some(res);
+                    break 'search;
                 }
-                sf_base += 9_600;
             }
-        } else if let Ok(res) = decode_mib_from_stream(&lte[..n], obs.pci, obs.cfo_hz as f32) {
-            decoded = Some(res);
+            sf_base += 9_600;
         }
 
         let Some(mib_res) = decoded else {
@@ -3080,23 +3082,25 @@ pub mod device {
             let mut tried = 0u32;
             let mut off = mib_res.subframe0_offset;
             let mut sf = 0u8;
-            while off + SUBFRAME_SAMPLES_1P92M <= n && tried < 12 {
-                bindings::vTaskDelay(1);
-                tried += 1;
-                match try_decode_sib_subframe(
-                    &lte[off..off + SUBFRAME_SAMPLES_1P92M],
-                    obs.pci,
-                    sf,
-                    obs.cfo_hz as f32,
-                    6,
-                    128,
-                    &mib,
-                    is_tdd,
-                    true,
-                    None,
-                ) {
-                    Ok(_) => any_ok = true,
-                    Err(e) => last_err = e,
+            while off + SUBFRAME_SAMPLES_1P92M <= n && tried < 40 {
+                if sf == 4 || sf == 5 {
+                    bindings::vTaskDelay(1);
+                    tried += 1;
+                    match try_decode_sib_subframe(
+                        &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                        obs.pci,
+                        sf,
+                        obs.cfo_hz as f32,
+                        6,
+                        128,
+                        &mib,
+                        is_tdd,
+                        true,
+                        None,
+                    ) {
+                        Ok(_) => any_ok = true,
+                        Err(e) => last_err = e,
+                    }
                 }
                 off += SUBFRAME_SAMPLES_1P92M;
                 sf = (sf + 1) % 10;
@@ -3369,31 +3373,33 @@ pub mod device {
                             let mut off = mr.subframe0_offset;
                             let mut sf = 0u8;
                             let mut tries = 0u32;
-                            while off + SUBFRAME_SAMPLES_1P92M <= n && tries < 8 {
-                                bindings::vTaskDelay(1);
-                                tries += 1;
-                                if let Ok(DecodedSib::Sib1(s1)) = try_decode_sib_subframe(
-                                    &lte[off..off + SUBFRAME_SAMPLES_1P92M],
-                                    obs.pci,
-                                    sf,
-                                    obs.cfo_hz as f32,
-                                    6,
-                                    128,
-                                    &mib,
-                                    is_tdd,
-                                    false,
-                                    None,
-                                ) {
-                                    entry.has_sib1 = true;
-                                    if s1.plmn_count > 0 {
-                                        entry.plmn = s1.plmn_list[0].plmn;
+                            while off + SUBFRAME_SAMPLES_1P92M <= n && tries < 20 {
+                                if sf == 5 {
+                                    bindings::vTaskDelay(1);
+                                    tries += 1;
+                                    if let Ok(DecodedSib::Sib1(s1)) = try_decode_sib_subframe(
+                                        &lte[off..off + SUBFRAME_SAMPLES_1P92M],
+                                        obs.pci,
+                                        sf,
+                                        obs.cfo_hz as f32,
+                                        6,
+                                        128,
+                                        &mib,
+                                        is_tdd,
+                                        false,
+                                        None,
+                                    ) {
+                                        entry.has_sib1 = true;
+                                        if s1.plmn_count > 0 {
+                                            entry.plmn = s1.plmn_list[0].plmn;
+                                        }
+                                        entry.tac = s1.tac;
+                                        entry.cell_id = s1.cell_id;
+                                        if s1.freq_band_indicator > 0 {
+                                            entry.band = s1.freq_band_indicator;
+                                        }
+                                        break;
                                     }
-                                    entry.tac = s1.tac;
-                                    entry.cell_id = s1.cell_id;
-                                    if s1.freq_band_indicator > 0 {
-                                        entry.band = s1.freq_band_indicator;
-                                    }
-                                    break;
                                 }
                                 off += SUBFRAME_SAMPLES_1P92M;
                                 sf = (sf + 1) % 10;
