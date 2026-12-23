@@ -123,6 +123,7 @@ pub(crate) mod util {
     }
 }
 
+pub mod esphome_ffi;
 pub mod lte_cli;
 pub mod lte_netif;
 pub mod mac;
@@ -130,6 +131,8 @@ pub mod main_app;
 pub mod ota_server;
 pub mod radio_cli;
 
+#[cfg(openmac_has_app_bindings)]
+pub use esphome_ffi::device::*;
 #[cfg(openmac_has_app_bindings)]
 pub use mac::device::*;
 #[cfg(openmac_has_app_bindings)]
