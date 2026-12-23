@@ -6,6 +6,7 @@
 use core::ffi::c_int;
 #[cfg(openmac_has_app_bindings)]
 use core::slice;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use openmac_counting::{Observation, PaxTracker, RadioKind, TrackerConfig};
 use openmac_droneid::{
@@ -59,7 +60,38 @@ pub struct OpenmacSensingStatus {
     pub distance_cm: u32,
 }
 
-struct SpinGuard;
+struct SpinLock {
+    locked: AtomicBool,
+}
+
+impl SpinLock {
+    const fn new() -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let out = f();
+        self.locked.store(false, Ordering::Release);
+        out
+    }
+}
+
+#[cfg(openmac_has_app_bindings)]
+static COUNTING_LOCK: SpinLock = SpinLock::new();
+#[cfg(openmac_has_app_bindings)]
+static DRONEID_LOCK: SpinLock = SpinLock::new();
+#[cfg(openmac_has_app_bindings)]
+static SENSING_LOCK: SpinLock = SpinLock::new();
 
 #[cfg(openmac_has_app_bindings)]
 static mut COUNTING_TRACKER: Option<PaxTracker> = None;
@@ -204,8 +236,17 @@ pub fn snapshot_counting(tracker: &mut PaxTracker, ts_ms: u64) -> OpenmacCountin
     }
 }
 
-#[allow(dead_code)]
-fn _keep_spin_guard(_: SpinGuard) {}
+#[cfg(test)]
+mod spinlock_tests {
+    use super::SpinLock;
+
+    #[test]
+    fn spinlock_runs_closure_and_releases() {
+        let lock = SpinLock::new();
+        assert_eq!(lock.with(|| 42), 42);
+        assert_eq!(lock.with(|| 99), 99);
+    }
+}
 
 #[cfg(openmac_has_app_bindings)]
 pub mod device {
@@ -330,7 +371,9 @@ pub mod device {
         }
         let mut m = [0u8; 6];
         ptr::copy_nonoverlapping(mac, m.as_mut_ptr(), 6);
-        observe_counting(counting_mut(), RadioKind::Wifi, m, false, rssi_dbm, channel, ts_ms);
+        COUNTING_LOCK.with(|| {
+            observe_counting(counting_mut(), RadioKind::Wifi, m, false, rssi_dbm, channel, ts_ms);
+        });
     }
 
     /// Record a BLE advertisement observation into the privacy-safe people counter.
@@ -350,15 +393,17 @@ pub mod device {
         }
         let mut m = [0u8; 6];
         ptr::copy_nonoverlapping(mac, m.as_mut_ptr(), 6);
-        observe_counting(
-            counting_mut(),
-            RadioKind::Ble,
-            m,
-            ble_addr_random,
-            rssi_dbm,
-            channel,
-            ts_ms,
-        );
+        COUNTING_LOCK.with(|| {
+            observe_counting(
+                counting_mut(),
+                RadioKind::Ble,
+                m,
+                ble_addr_random,
+                rssi_dbm,
+                channel,
+                ts_ms,
+            );
+        });
     }
 
     /// Read a privacy-safe people-counting snapshot into `out`.
@@ -373,7 +418,7 @@ pub mod device {
         if out.is_null() {
             return;
         }
-        *out = snapshot_counting(counting_mut(), ts_ms);
+        *out = COUNTING_LOCK.with(|| snapshot_counting(counting_mut(), ts_ms));
     }
 
     /// Feed raw BLE AD bytes into the OpenDroneID decoder.
@@ -386,7 +431,7 @@ pub mod device {
             return 0;
         }
         let bytes = slice::from_raw_parts(data, len);
-        i32::from(decode_droneid_ble_into(&mut DRONEID_LAST, bytes))
+        DRONEID_LOCK.with(|| i32::from(decode_droneid_ble_into(&mut DRONEID_LAST, bytes)))
     }
 
     /// Feed raw Wi-Fi IE bytes into the OpenDroneID decoder.
@@ -399,7 +444,7 @@ pub mod device {
             return 0;
         }
         let bytes = slice::from_raw_parts(data, len);
-        i32::from(decode_droneid_wifi_into(&mut DRONEID_LAST, bytes))
+        DRONEID_LOCK.with(|| i32::from(decode_droneid_wifi_into(&mut DRONEID_LAST, bytes)))
     }
 
     /// Copy the latest decoded OpenDroneID status into `out`.
@@ -409,7 +454,7 @@ pub mod device {
     #[no_mangle]
     pub unsafe extern "C" fn openmac_droneid_get_status(out: *mut OpenmacDroneIdStatus) {
         if !out.is_null() {
-            *out = DRONEID_LAST;
+            *out = DRONEID_LOCK.with(|| DRONEID_LAST);
         }
     }
 
@@ -422,19 +467,21 @@ pub mod device {
         if data.is_null() || len == 0 {
             return 0;
         }
-        if SENSING_FEATURES.is_none() {
-            SENSING_FEATURES = Some(FeatureExtractor::<SENSING_WIN, SENSING_SC>::new());
-        }
-        if SENSING_PRESENCE.is_none() {
-            SENSING_PRESENCE = Some(PresenceDetector::new(PresenceConfig::default()));
-        }
         let bytes = slice::from_raw_parts(data, len);
-        i32::from(feed_aqci_into(
-            SENSING_FEATURES.as_mut().unwrap(),
-            SENSING_PRESENCE.as_mut().unwrap(),
-            &mut SENSING_STATUS,
-            bytes,
-        ))
+        SENSING_LOCK.with(|| {
+            if SENSING_FEATURES.is_none() {
+                SENSING_FEATURES = Some(FeatureExtractor::<SENSING_WIN, SENSING_SC>::new());
+            }
+            if SENSING_PRESENCE.is_none() {
+                SENSING_PRESENCE = Some(PresenceDetector::new(PresenceConfig::default()));
+            }
+            i32::from(feed_aqci_into(
+                SENSING_FEATURES.as_mut().unwrap(),
+                SENSING_PRESENCE.as_mut().unwrap(),
+                &mut SENSING_STATUS,
+                bytes,
+            ))
+        })
     }
 
     /// Copy the latest CSI analytics status into `out`.
@@ -444,7 +491,7 @@ pub mod device {
     #[no_mangle]
     pub unsafe extern "C" fn openmac_sensing_get_status(out: *mut OpenmacSensingStatus) {
         if !out.is_null() {
-            *out = SENSING_STATUS;
+            *out = SENSING_LOCK.with(|| SENSING_STATUS);
         }
     }
 }
