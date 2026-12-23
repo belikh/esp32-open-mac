@@ -17,7 +17,9 @@ openmac-csi = { path = "../openmac-csi" }
 openmac-hal = { path = "../openmac-hal" }
 openmac-phy = { path = "../openmac-phy" }
 openmac-ble = { path = "../openmac-ble" }
+openmac-counting = { path = "../openmac-counting" }
 openmac-dect = { path = "../openmac-dect" }
+openmac-droneid = { path = "../openmac-droneid" }
 openmac-dvbt = { path = "../openmac-dvbt" }
 openmac-elrs = { path = "../openmac-elrs" }
 openmac-ism24 = { path = "../openmac-ism24" }
@@ -25,6 +27,7 @@ openmac-lte = { path = "../openmac-lte" }
 openmac-ntn = { path = "../openmac-ntn" }
 openmac-rc = { path = "../openmac-rc" }
 openmac-sdr = { path = "../openmac-sdr" }
+openmac-sensing = { path = "../openmac-sensing" }
 openmac-wifi = { path = "../openmac-wifi" }
 rust_crate = { path = "../../components/80211_mac_rust/rust_crate" }
 

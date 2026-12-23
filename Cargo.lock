@@ -197,8 +197,10 @@ dependencies = [
  "bindgen",
  "openmac-ble",
  "openmac-coex",
+ "openmac-counting",
  "openmac-csi",
  "openmac-dect",
+ "openmac-droneid",
  "openmac-dvbt",
  "openmac-elrs",
  "openmac-hal",
@@ -209,6 +211,7 @@ dependencies = [
  "openmac-phy",
  "openmac-rc",
  "openmac-sdr",
+ "openmac-sensing",
  "openmac-wifi",
  "rust_crate",
 ]
