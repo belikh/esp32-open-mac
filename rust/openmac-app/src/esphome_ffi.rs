@@ -494,6 +494,35 @@ pub mod device {
             *out = SENSING_LOCK.with(|| SENSING_STATUS);
         }
     }
+
+    unsafe extern "C" fn ble_adv_rx_trampoline(
+        addr: *const u8,
+        addr_random: bool,
+        rssi_dbm: i8,
+        channel: u8,
+        ad_ptr: *const u8,
+        ad_len: usize,
+    ) {
+        let ts_ms = (crate::bindings::esp_timer_get_time() / 1000) as u64;
+        openmac_counting_observe_ble(addr, addr_random, rssi_dbm, channel, ts_ms);
+        if ad_len > 0 && !ad_ptr.is_null() {
+            let _ = openmac_droneid_feed_ble_ad(ad_ptr, ad_len);
+        }
+    }
+
+    unsafe extern "C" fn csi_aqci_trampoline(data: *const u8, len: usize) {
+        let _ = openmac_sensing_feed_aqci(data, len);
+    }
+
+    /// Attach on-device BLE and CSI RX fast-path hooks into counting, droneid, and sensing.
+    ///
+    /// # Safety
+    /// Call after BLE/CSI subsystems are initialised; safe to call multiple times (idempotent).
+    #[no_mangle]
+    pub unsafe extern "C" fn openmac_esphome_hooks_init() {
+        openmac_ble::scan::openmac_ble_register_adv_rx_hook(Some(ble_adv_rx_trampoline));
+        openmac_csi::stream::aquila_stream_register_aqci_hook(Some(csi_aqci_trampoline));
+    }
 }
 
 #[cfg(test)]

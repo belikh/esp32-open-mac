@@ -292,6 +292,25 @@ pub unsafe extern "C" fn aquila_rl_allow(
     true
 }
 
+/// Optional C callback invoked with each encoded AQCI v1.1 CSI datagram.
+pub type AquilaAqciHook = unsafe extern "C" fn(data: *const u8, len: usize);
+
+static S_AQCI_HOOK: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Register or clear the AQCI v1.1 datagram hook used by ESPHome CSI analytics.
+///
+/// # Safety
+/// If `hook` is `Some`, it must remain valid for the lifetime of the firmware.
+#[no_mangle]
+pub unsafe extern "C" fn aquila_stream_register_aqci_hook(hook: Option<AquilaAqciHook>) {
+    let ptr = match hook {
+        Some(f) => f as *mut (),
+        None => core::ptr::null_mut(),
+    };
+    S_AQCI_HOOK.store(ptr, core::sync::atomic::Ordering::Release);
+}
+
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]
 pub mod device {
     use super::*;
@@ -633,6 +652,12 @@ pub mod device {
                     } else {
                         RATE_DROPS.fetch_add(1, Ordering::Relaxed);
                     }
+                }
+
+                let hook_ptr = S_AQCI_HOOK.load(Ordering::Acquire);
+                if !hook_ptr.is_null() {
+                    let hook: AquilaAqciHook = core::mem::transmute(hook_ptr);
+                    hook(wire_buf.as_ptr(), wire_len);
                 }
 
                 let rem = DUMP_REMAINING.load(Ordering::Relaxed);

@@ -2,7 +2,7 @@
 //! and the Exchange Memory `RXDESC` DMA ring.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
 use openmac_idf_sys::rtos::Spinlock;
 
@@ -193,6 +193,32 @@ unsafe fn configure_scan_cs(win_hs: u16) {
     cs.set_maxrxtime(win_hs);
 }
 
+/// Optional C callback fired for every decoded legacy BLE advertisement RX.
+pub type BleAdvRxHook = unsafe extern "C" fn(
+    addr: *const u8,
+    addr_random: bool,
+    rssi_dbm: i8,
+    channel: u8,
+    ad_ptr: *const u8,
+    ad_len: usize,
+);
+
+static S_ADV_RX_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Register or clear the BLE advertisement RX hook used by ESPHome analytics.
+///
+/// # Safety
+/// If `hook` is `Some`, it must remain valid for the lifetime of the firmware and be safe to call
+/// from the Core 0 BLE scheduler task.
+#[no_mangle]
+pub unsafe extern "C" fn openmac_ble_register_adv_rx_hook(hook: Option<BleAdvRxHook>) {
+    let ptr = match hook {
+        Some(f) => f as *mut (),
+        None => core::ptr::null_mut(),
+    };
+    S_ADV_RX_HOOK.store(ptr, Ordering::Release);
+}
+
 #[cfg(all(any(target_arch = "xtensa", target_os = "none"), openmac_target_esp32s3))]
 pub(crate) fn ingest_scan_rx(rxphadv: u16, rxchass: u16, raw: &[u8]) {
     let mut entry = BleScanEntry::default();
@@ -201,6 +227,21 @@ pub(crate) fn ingest_scan_rx(rxphadv: u16, rxchass: u16, raw: &[u8]) {
         unsafe { (*S_SCAN_TABLE.0.get()).upsert(&entry) };
         S_SCAN_LOCK.exit();
         S_SCAN_PKTS.fetch_add(1, Ordering::Relaxed);
+        let hook_ptr = S_ADV_RX_HOOK.load(Ordering::Acquire);
+        if !hook_ptr.is_null() {
+            let ad = if raw.len() > 8 { &raw[8..] } else { &[] };
+            let hook: BleAdvRxHook = unsafe { core::mem::transmute(hook_ptr) };
+            unsafe {
+                hook(
+                    entry.addr.as_ptr(),
+                    entry.addr_random,
+                    entry.rssi,
+                    entry.channel,
+                    ad.as_ptr(),
+                    ad.len(),
+                );
+            }
+        }
     }
 }
 
