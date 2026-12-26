@@ -19,6 +19,7 @@ members = [
     "rust/openmac-dvbt",
     "rust/openmac-sensing",
     "rust/openmac-droneid",
+    "rust/openmac-awdl",
     "rust/openmac-counting",
     "rust/openmac-wifi",
     "rust/openmac-app",
