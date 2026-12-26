@@ -28,6 +28,7 @@ members = [
     "rust/openmac-psp",
     "rust/openmac-ocb",
     "rust/openmac-tdma",
+    "rust/openmac-wapi",
     "rust/openmac-wifi",
     "rust/openmac-async",
     "rust/openmac-p2p",
