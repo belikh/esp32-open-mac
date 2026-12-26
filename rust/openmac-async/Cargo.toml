@@ -1,0 +1,16 @@
+[package]
+name = "openmac-async"
+version = "0.1.0"
+edition = "2021"
+description = "ESP-IDF- and FreeRTOS-independent no_std async interface traits and state-machine facades for openmac."
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+# Enable std-only conveniences when needed in host tests or tooling.
+std = []
+
+[dependencies]

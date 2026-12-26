@@ -22,6 +22,7 @@ members = [
     "rust/openmac-awdl",
     "rust/openmac-counting",
     "rust/openmac-wifi",
+    "rust/openmac-async",
     "rust/openmac-app",
     "rust/openmac-firmware",
 ]
