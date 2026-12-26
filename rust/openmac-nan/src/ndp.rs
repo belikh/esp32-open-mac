@@ -47,6 +47,7 @@ pub enum NdpEvent {
 pub struct NdpTable<const MAX_SESSIONS: usize> {
     sessions: [Option<NdpSession>; MAX_SESSIONS],
     default_ttl_ms: u64,
+    local_ndi: Option<[u8; 6]>,
 }
 
 impl<const MAX_SESSIONS: usize> NdpTable<MAX_SESSIONS> {
@@ -57,7 +58,27 @@ impl<const MAX_SESSIONS: usize> NdpTable<MAX_SESSIONS> {
         Self {
             sessions: [None; MAX_SESSIONS],
             default_ttl_ms: Self::DEFAULT_TTL_MS,
+            local_ndi: None,
         }
+    }
+
+    /// Construct a table that requires incoming NDP Requests to target `local_ndi`.
+    pub const fn with_local_ndi(local_ndi: [u8; 6]) -> Self {
+        Self {
+            sessions: [None; MAX_SESSIONS],
+            default_ttl_ms: Self::DEFAULT_TTL_MS,
+            local_ndi: Some(local_ndi),
+        }
+    }
+
+    /// Configure the local NDI address expected on incoming NDP Requests.
+    pub fn set_local_ndi(&mut self, local_ndi: [u8; 6]) {
+        self.local_ndi = Some(local_ndi);
+    }
+
+    /// Return the configured local NDI, if set.
+    pub const fn local_ndi(&self) -> Option<[u8; 6]> {
+        self.local_ndi
     }
 
     pub fn set_default_ttl_ms(&mut self, ttl_ms: u64) {
@@ -134,6 +155,11 @@ impl<const MAX_SESSIONS: usize> NdpTable<MAX_SESSIONS> {
     ) -> Result<NdpEvent, NanError> {
         match attr.ndp_type {
             NdpType::Request => {
+                if let Some(expected_ndi) = self.local_ndi {
+                    if attr.responder_ndi != Some(expected_ndi) {
+                        return Err(NanError::InvalidFieldValue);
+                    }
+                }
                 if self.get(attr.initiator_ndi, attr.ndp_id).is_some() {
                     return Err(NanError::DuplicateEntry);
                 }

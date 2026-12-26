@@ -170,13 +170,16 @@ impl EspTouchDecoder {
             }
         }
 
-        let offset_word = decode_relative_length(raw_len, base, ESPTOUCH_MAX_WORD)?;
-        let word = offset_word
-            .checked_sub(ESPTOUCH_DATA_OFFSET)
-            .ok_or(SmartConfigError::LengthOutOfRange)?;
+        let offset_word = match decode_relative_length(raw_len, base, ESPTOUCH_MAX_WORD) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let Some(word) = offset_word.checked_sub(ESPTOUCH_DATA_OFFSET) else {
+            return Ok(None);
+        };
 
         if word > 0x01FF {
-            return Err(SmartConfigError::LengthOutOfRange);
+            return Ok(None);
         }
 
         // Sequence word: bit 8 set (0x0100 | index).
@@ -448,5 +451,36 @@ mod tests {
         assert_eq!(dec.feed(555, 0), Ok(None));
         assert_eq!(dec.feed(554, 120), Err(SmartConfigError::Timeout));
         assert_eq!(dec.state(), EspTouchState::TimedOut);
+    }
+
+    #[test]
+    fn esptouch_ignores_off_protocol_noise_during_receiving() {
+        let bssid = [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33];
+        let phone_ip = [192, 168, 4, 2];
+        let base = 56u16;
+        let mut frames = [0u16; 512];
+        let count = encode_esptouch_v1(b"NoiseAP", b"secret", &bssid, phone_ip, base, &mut frames)
+            .unwrap();
+
+        let mut dec = EspTouchDecoder::new(5000);
+        let mut decoded = None;
+        for (t, &len) in frames[..count].iter().enumerate() {
+            let now = (t as u64) * 4;
+            if t == 6 {
+                // Inject frames both below `base + ESPTOUCH_DATA_OFFSET` and above
+                // `base + ESPTOUCH_MAX_WORD`; neither should abort pairing.
+                assert_eq!(dec.feed(10, now), Ok(None));
+                assert_eq!(dec.feed(base + 5, now), Ok(None));
+                assert_eq!(dec.feed(base + ESPTOUCH_MAX_WORD + 50, now), Ok(None));
+                assert_eq!(dec.state(), EspTouchState::Receiving);
+            }
+            if let Some(creds) = dec.feed(len, now).unwrap() {
+                decoded = Some(creds);
+            }
+        }
+
+        let creds = decoded.expect("noise must not abort pairing");
+        assert_eq!(creds.ssid(), b"NoiseAP");
+        assert_eq!(creds.password(), b"secret");
     }
 }

@@ -738,12 +738,12 @@ fn write_tlv_header(out: &mut [u8], id: u8, payload_len: usize) -> Result<usize,
     let total = 3usize
         .checked_add(payload_len)
         .ok_or(P2pError::BufferTooSmall)?;
-    let hdr = out.get_mut(..3).ok_or(P2pError::BufferTooSmall)?;
-    hdr[0] = id;
-    hdr[1..3].copy_from_slice(&len_u16.to_le_bytes());
     if out.len() < total {
         return Err(P2pError::BufferTooSmall);
     }
+    let hdr = out.get_mut(..3).ok_or(P2pError::BufferTooSmall)?;
+    hdr[0] = id;
+    hdr[1..3].copy_from_slice(&len_u16.to_le_bytes());
     Ok(total)
 }
 

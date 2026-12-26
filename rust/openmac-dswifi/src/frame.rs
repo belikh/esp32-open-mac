@@ -142,6 +142,9 @@ pub fn parse_host_mp_frame(buf: &[u8]) -> Result<HostMpFrame<'_>, DsWifiError> {
     let payload_end = HOST_MP_HEADER_LEN
         .checked_add(cmd_len)
         .ok_or(DsWifiError::InvalidPayloadLength)?;
+    if payload_end != body.len() {
+        return Err(DsWifiError::InvalidPayloadLength);
+    }
     let payload = body
         .get(HOST_MP_HEADER_LEN..payload_end)
         .ok_or(DsWifiError::InvalidPayloadLength)?;
@@ -220,6 +223,9 @@ pub fn parse_client_reply_frame(buf: &[u8]) -> Result<ClientReplyFrame<'_>, DsWi
     let payload_end = CLIENT_REPLY_HEADER_LEN
         .checked_add(payload_len)
         .ok_or(DsWifiError::InvalidPayloadLength)?;
+    if payload_end != body.len() {
+        return Err(DsWifiError::InvalidPayloadLength);
+    }
     let payload = body
         .get(CLIENT_REPLY_HEADER_LEN..payload_end)
         .ok_or(DsWifiError::InvalidPayloadLength)?;

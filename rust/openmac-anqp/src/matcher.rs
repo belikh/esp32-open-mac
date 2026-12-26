@@ -148,7 +148,7 @@ pub fn match_profile<'a>(
     for elem_res in decode_anqp_payload(anqp_payload) {
         let elem = match elem_res {
             Ok(e) => e,
-            Err(_) => break,
+            Err(_) => continue,
         };
         let parsed = match parse_anqp_element(elem) {
             Ok(p) => p,
@@ -383,5 +383,26 @@ mod tests {
             mnc_digits: 3,
         };
         assert!(!p2.matches(&p3));
+    }
+
+    #[test]
+    fn skips_malformed_element_and_continues_matching() {
+        let home_oi: &[u8] = &[0x5A, 0x03, 0xBA];
+        let profile = PasspointProfile {
+            home_ois: &[home_oi],
+            ..PasspointProfile::default()
+        };
+
+        // Prepend a valid element followed by a truncated trailing element to ensure
+        // `match_profile` does not abort on `Err(_)`.
+        let mut buf = [0u8; 64];
+        let len = encode_roaming_consortium(&[home_oi], &mut buf).unwrap();
+        // Append a malformed truncated element header (2 bytes instead of 4).
+        buf[len] = 0x01;
+        buf[len + 1] = 0x02;
+
+        let res = match_profile(&profile, &buf[..len + 2], None).unwrap();
+        assert_eq!(res.priority, MatchPriority::HomeOi);
+        assert_eq!(res.matched_oi, Some(home_oi));
     }
 }

@@ -122,6 +122,12 @@ fn host_and_client_frame_round_trip() {
     for cut in 0..n {
         assert!(parse_host_mp_frame(&buf[..cut]).is_err());
     }
+    // Unexpected trailing byte must be rejected.
+    buf[n] = 0xEE;
+    assert_eq!(
+        parse_host_mp_frame(&buf[..n + 1]),
+        Err(DsWifiError::InvalidPayloadLength)
+    );
 
     let client_hdr = WifiFrameHeader {
         frame_control: WifiFrameHeader::make_frame_control(FC_TYPE_DATA, FC_SUBTYPE_DATA, 0x00),
@@ -144,6 +150,12 @@ fn host_and_client_frame_round_trip() {
     for cut in 0..n {
         assert!(parse_client_reply_frame(&buf[..cut]).is_err());
     }
+    // Unexpected trailing byte must be rejected.
+    buf[n] = 0xEE;
+    assert_eq!(
+        parse_client_reply_frame(&buf[..n + 1]),
+        Err(DsWifiError::InvalidPayloadLength)
+    );
 
     // Invalid AID 0 must be rejected.
     let mut bad = buf;

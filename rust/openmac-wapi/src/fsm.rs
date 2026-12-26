@@ -162,6 +162,7 @@ pub struct WaiFsm {
     key_announcement_id: [u8; WAI_KAID_LEN],
     expected_mic: [u8; WAI_MIC_LEN],
     mic_armed: bool,
+    last_unicast_req_seq: Option<u16>,
 }
 
 impl WaiFsm {
@@ -182,6 +183,7 @@ impl WaiFsm {
             key_announcement_id: [0u8; WAI_KAID_LEN],
             expected_mic: [0u8; WAI_MIC_LEN],
             mic_armed: false,
+            last_unicast_req_seq: None,
         }
     }
 
@@ -274,6 +276,7 @@ impl WaiFsm {
         self.key_announcement_id = [0u8; WAI_KAID_LEN];
         self.expected_mic = [0u8; WAI_MIC_LEN];
         self.mic_armed = false;
+        self.last_unicast_req_seq = None;
     }
 
     /// Derive the Base Key (BK) and `BKID` from a PSK using `crypto` and advance
@@ -497,6 +500,15 @@ impl WaiFsm {
                 if p.addid != self.config.addid || p.bkid != self.bkid {
                     return Err(WapiError::IdentityMismatch);
                 }
+                if self.state == WaiState::Authenticated {
+                    if let Some(last) = self.last_unicast_req_seq {
+                        let delta = packet.header.packet_seq.wrapping_sub(last);
+                        if delta == 0 || delta >= 0x8000 {
+                            return Err(WapiError::ReplayDetected);
+                        }
+                    }
+                }
+                self.last_unicast_req_seq = Some(packet.header.packet_seq);
                 self.uskid = p.uskid;
                 self.ae_nonce = p.ae_challenge;
                 crypto.fill_random(&mut self.asue_nonce)?;

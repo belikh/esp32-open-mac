@@ -348,11 +348,24 @@ fn sms4_header_and_replay_window() {
     // Invalid key index (> 1) rejected
     buf[0] = 2;
     assert_eq!(parse_sms4_header(&buf), Err(WapiError::InvalidFieldValue));
+    // Non-zero reserved byte rejected
+    buf[0] = 1;
+    buf[1] = 0x01;
+    assert_eq!(parse_sms4_header(&buf), Err(WapiError::InvalidFieldValue));
+    buf[1] = 0x00;
     // Truncated frame rejected
     assert_eq!(
         split_sms4_frame(&buf[..SMS4_HEADER_LEN + SMS4_MIC_LEN - 1]),
         Err(WapiError::Truncated)
     );
+
+    // `with_initial_pn` treats the initial PN as already consumed.
+    let seeded = ReplayWindow::with_initial_pn(PacketNumber::from_u128(5), Some(true));
+    assert_eq!(
+        seeded.check(PacketNumber::from_u128(5)),
+        Err(WapiError::ReplayDetected)
+    );
+    assert_eq!(seeded.check(PacketNumber::from_u128(7)), Ok(()));
 
     // Replay window with odd-only unicast parity
     let mut win = ReplayWindow::new(Some(true));
@@ -523,6 +536,38 @@ fn fsm_psk_handshake_and_rekeying() {
         ae.step(WaiEvent::RxPacket(bad_mresp), &mut crypto),
         Err(WapiError::MicMismatch)
     );
+
+    // 6. Replayed unicast rekey request in Authenticated state is rejected
+    let replay_ureq = WaiPacket {
+        header: WaiHeader::new(WaiSubtype::UnicastKeyRequest, 1, 0),
+        payload: WaiPayload::UnicastKeyRequest(UnicastKeyRequest {
+            flag: 0,
+            bkid: *asue.bkid(),
+            uskid: 1,
+            addid,
+            ae_challenge: [0x33; WAI_NONCE_LEN],
+        }),
+    };
+    assert_eq!(
+        asue.step(WaiEvent::RxPacket(replay_ureq), &mut crypto),
+        Err(WapiError::ReplayDetected)
+    );
+    // Fresh rekey request with strictly newer packet_seq is accepted
+    let fresh_ureq = WaiPacket {
+        header: WaiHeader::new(WaiSubtype::UnicastKeyRequest, 2, 0),
+        payload: WaiPayload::UnicastKeyRequest(UnicastKeyRequest {
+            flag: 0,
+            bkid: *asue.bkid(),
+            uskid: 1,
+            addid,
+            ae_challenge: [0x44; WAI_NONCE_LEN],
+        }),
+    };
+    assert_eq!(
+        asue.step(WaiEvent::RxPacket(fresh_ureq), &mut crypto).unwrap(),
+        WaiAction::SendUnicastKeyResponse
+    );
+    assert_eq!(asue.state(), WaiState::RekeyingUnicast);
 }
 
 #[test]

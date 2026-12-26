@@ -152,7 +152,14 @@ impl<const N: usize> InitiatorFsm<N> {
                     self.state = InitiatorState::Failed(err);
                     return Err(err);
                 }
-                FtmStatus::Reserved => {}
+                FtmStatus::Reserved => {
+                    if self.state == InitiatorState::AwaitingInitialFtm {
+                        let err = FtmError::Rejected(params.status);
+                        self.state = InitiatorState::Failed(err);
+                        return Err(err);
+                    }
+                    return Ok(None);
+                }
             }
         } else if self.state == InitiatorState::AwaitingInitialFtm {
             self.state = InitiatorState::BurstActive;

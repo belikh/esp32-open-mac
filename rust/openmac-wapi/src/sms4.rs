@@ -121,6 +121,10 @@ impl ReplayWindow {
     }
 
     /// Create a replay window pre-seeded with the initial PN from key negotiation.
+    ///
+    /// `initial` is treated as already consumed: frames with `pn <= initial`
+    /// are rejected with [`WapiError::ReplayDetected`], so the first accepted
+    /// frame must have a strictly greater Packet Number.
     pub const fn with_initial_pn(initial: PacketNumber, expected_odd: Option<bool>) -> Self {
         Self {
             last_rx: Some(initial),
@@ -185,7 +189,8 @@ impl Sms4Header {
 
 /// Parse an 18-byte SMS4 security header from the start of `buf`.
 ///
-/// Rejects truncated buffers and reserved/out-of-range key indices (`> 1`).
+/// Rejects truncated buffers, reserved/out-of-range key indices (`> 1`), and
+/// non-zero `reserved` bytes.
 pub fn parse_sms4_header(buf: &[u8]) -> Result<Sms4Header, WapiError> {
     let slice = buf.get(..SMS4_HEADER_LEN).ok_or(WapiError::Truncated)?;
     let key_index = slice[0];
@@ -193,6 +198,9 @@ pub fn parse_sms4_header(buf: &[u8]) -> Result<Sms4Header, WapiError> {
         return Err(WapiError::InvalidFieldValue);
     }
     let reserved = slice[1];
+    if reserved != 0 {
+        return Err(WapiError::InvalidFieldValue);
+    }
     let pn_arr: [u8; SMS4_PN_LEN] = slice[2..SMS4_HEADER_LEN]
         .try_into()
         .map_err(|_| WapiError::Truncated)?;

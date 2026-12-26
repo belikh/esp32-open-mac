@@ -466,6 +466,32 @@ fn initiator_responder_burst_fsm_end_to_end() {
         InitiatorState::Failed(FtmError::Rejected(FtmStatus::RequestIncapable))
     );
 
+    // Reserved status on the first response fails cleanly instead of emitting samples.
+    init.start_session(&mut req_buf).unwrap();
+    let reserved = FtmActionFrame {
+        dialog_token: 1,
+        follow_up_dialog_token: 1,
+        tod_t1: 100,
+        toa_t4: 600,
+        tod_error: TimestampError::default(),
+        toa_error: TimestampError::default(),
+        lci_report: None,
+        civic_report: None,
+        params: Some(FtmParameters {
+            status: FtmStatus::Reserved,
+            ..FtmParameters::default()
+        }),
+        az_params: None,
+    };
+    assert_eq!(
+        init.on_rx_ftm(&reserved, &init_ts),
+        Err(FtmError::Rejected(FtmStatus::Reserved))
+    );
+    assert_eq!(
+        init.state(),
+        InitiatorState::Failed(FtmError::Rejected(FtmStatus::Reserved))
+    );
+
     // Stop request resets responder cleanly.
     let stop_len = init.build_stop_request(&mut req_buf).unwrap();
     let stop_req = FtmRequestFrame::decode(&req_buf[..stop_len]).unwrap();

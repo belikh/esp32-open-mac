@@ -119,17 +119,12 @@ impl<const N: usize> ClientTable<N> {
             existing.authorized = authorized;
             return Ok(*existing);
         }
+        let aid = self.allocate_aid().ok_or(Error::PeerTableFull)?;
         let slot = self
             .slots
             .iter_mut()
             .find(|s| s.is_none())
             .ok_or(Error::PeerTableFull)?;
-        let aid = self.next_aid;
-        self.next_aid = if self.next_aid >= 2007 {
-            1
-        } else {
-            self.next_aid + 1
-        };
         let info = ClientInfo {
             mac,
             aid,
@@ -138,6 +133,28 @@ impl<const N: usize> ClientTable<N> {
         };
         *slot = Some(info);
         Ok(info)
+    }
+
+    fn allocate_aid(&mut self) -> Option<u16> {
+        let mut candidate = if (1..=2007).contains(&self.next_aid) {
+            self.next_aid
+        } else {
+            1
+        };
+        for _ in 0..2007 {
+            let in_use = self
+                .slots
+                .iter()
+                .flatten()
+                .any(|c| c.aid == candidate);
+            let next = if candidate >= 2007 { 1 } else { candidate + 1 };
+            if !in_use {
+                self.next_aid = next;
+                return Some(candidate);
+            }
+            candidate = next;
+        }
+        None
     }
 
     /// Looks up a client by MAC address.
@@ -342,4 +359,33 @@ pub trait ApInterface {
 
     /// Awaits the next asynchronous SoftAP event.
     fn next_event(&mut self) -> impl Future<Output = ApEvent>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_table_skips_in_use_aid_on_wraparound() {
+        let mut table: ClientTable<4> = ClientTable::new();
+        let c1 = table.insert([0, 0, 0, 0, 0, 1], -50, true).unwrap();
+        assert_eq!(c1.aid, 1);
+
+        // Simulate `next_aid` reaching the upper bound before wrapping 2007 -> 1.
+        table.next_aid = 2007;
+        let c2 = table.insert([0, 0, 0, 0, 0, 2], -52, true).unwrap();
+        assert_eq!(c2.aid, 2007);
+
+        // Wrapping from 2007 must skip AID 1 (still occupied by `c1`) and pick AID 2.
+        let c3 = table.insert([0, 0, 0, 0, 0, 3], -54, true).unwrap();
+        assert_eq!(c3.aid, 2);
+
+        // Fill remaining slot and verify table-full returns `Error::PeerTableFull`.
+        let c4 = table.insert([0, 0, 0, 0, 0, 4], -56, true).unwrap();
+        assert_eq!(c4.aid, 3);
+        assert_eq!(
+            table.insert([0, 0, 0, 0, 0, 5], -58, true),
+            Err(Error::PeerTableFull)
+        );
+    }
 }

@@ -197,6 +197,14 @@ fn attribute_parser_rejects_malformed_inputs() {
         GroupId::new(TEST_MAC_A, &[b'a'; 33]),
         Err(P2pError::InvalidSsidLength(33))
     );
+
+    // BufferTooSmall must leave caller buffer completely untouched.
+    let mut short_buf = [0xAAu8; 5]; // >= 3-byte TLV header, < 9-byte DeviceId attr
+    assert_eq!(
+        encode_attr(&P2pAttr::DeviceId(TEST_MAC_A), &mut short_buf),
+        Err(P2pError::BufferTooSmall)
+    );
+    assert_eq!(short_buf, [0xAAu8; 5]);
 }
 
 #[test]

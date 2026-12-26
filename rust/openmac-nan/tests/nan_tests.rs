@@ -422,11 +422,12 @@ fn cluster_election_merge_and_timeout_wraparound() {
 
 #[test]
 fn ndp_table_lifecycle_and_expiry() {
-    let mut table: NdpTable<2> = NdpTable::new();
+    let mut table: NdpTable<2> = NdpTable::with_local_ndi(TEST_NDI_B);
     table.set_default_ttl_ms(1_000);
+    assert_eq!(table.local_ndi(), Some(TEST_NDI_B));
 
-    // Inbound request.
-    let req = NdpAttr {
+    // Inbound request missing or mismatching local responder_ndi is rejected.
+    let missing_ndi = NdpAttr {
         dialog_token: 1,
         ndp_type: NdpType::Request,
         status: NdpStatus::Continued,
@@ -437,6 +438,24 @@ fn ndp_table_lifecycle_and_expiry() {
         publish_id: Some(5),
         responder_ndi: None,
         ndp_specific_info: None,
+    };
+    assert_eq!(
+        table.on_rx_ndp(TEST_MAC_A, TEST_SID_1, &missing_ndi, 90),
+        Err(NanError::InvalidFieldValue)
+    );
+    let wrong_ndi = NdpAttr {
+        responder_ndi: Some(TEST_NDI_A),
+        ..missing_ndi
+    };
+    assert_eq!(
+        table.on_rx_ndp(TEST_MAC_A, TEST_SID_1, &wrong_ndi, 95),
+        Err(NanError::InvalidFieldValue)
+    );
+
+    // Inbound request matching local responder_ndi is accepted.
+    let req = NdpAttr {
+        responder_ndi: Some(TEST_NDI_B),
+        ..missing_ndi
     };
     assert_eq!(
         table.on_rx_ndp(TEST_MAC_A, TEST_SID_1, &req, 100),

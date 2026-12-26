@@ -197,6 +197,10 @@ impl<T, const N: usize> RingInner<T, N> {
 /// Both [`EventQueue::send`] and [`EventQueue::recv`] are cancellation-safe:
 /// dropping either future before completion leaves the queued items intact
 /// and clears its registered waker.
+///
+/// **Single-waiter SPSC limit:** only one sender future and one receiver future
+/// may be polled concurrently on a given queue; registering a second waiter
+/// overwrites the previous waker slot.
 pub struct EventQueue<T, const N: usize> {
     inner: RefCell<RingInner<T, N>>,
     rx_waker: WakerSlot,
@@ -286,18 +290,19 @@ impl<T, const N: usize> Default for EventQueue<T, N> {
 }
 
 /// Cancellation-safe future returned by [`EventQueue::send`].
+///
+/// **Single-waiter SPSC limit:** only one `QueueSend` may wait on a queue at a time.
 pub struct QueueSend<'a, T, const N: usize> {
     queue: &'a EventQueue<T, N>,
     item: Option<T>,
     completed: bool,
 }
 
-impl<T, const N: usize> Future for QueueSend<'_, T, N> {
+impl<T: Unpin, const N: usize> Future for QueueSend<'_, T, N> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `QueueSend` is structurally unpinned; we only mutate `item` and `completed`.
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
         if this.completed {
             return Poll::Ready(());
         }
