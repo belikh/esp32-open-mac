@@ -336,8 +336,10 @@ esp_err_t esp_wifi_set_csi_config(const wifi_csi_config_t *config);
 esp_err_t esp_wifi_set_csi_rx_cb(wifi_csi_cb_t cb, void *ctx);
 esp_err_t esp_wifi_set_csi(bool en);
 
-/* OpenMAC helper to switch into 802.11s Mesh mode and configure runtime parameters. */
+/* OpenMAC helpers to switch into 802.11s Mesh mode and track peer link state. */
 esp_err_t openmac_wifi_set_mesh_mode(const char *mesh_id, const char *passphrase, bool is_root);
+void openmac_wifi_notify_mesh_link(bool connected);
+bool openmac_wifi_is_mesh_connected(void);
 
 #ifdef __cplusplus
 }

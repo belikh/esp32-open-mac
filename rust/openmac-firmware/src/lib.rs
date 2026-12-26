@@ -25,10 +25,22 @@ pub mod netif_fallback {
     use openmac_wifi::bindings::rs_mac_interface_type_t;
 
     #[no_mangle]
-    pub extern "C" fn openmac_netif_up(_interface: rs_mac_interface_type_t) {}
+    pub extern "C" fn openmac_netif_up(interface: rs_mac_interface_type_t) {
+        if interface == openmac_wifi::bindings::rs_mac_interface_type_t_MESH_1_MAC_INTERFACE_TYPE {
+            unsafe {
+                openmac_wifi::wifi_api::openmac_wifi_notify_mesh_link(true);
+            }
+        }
+    }
 
     #[no_mangle]
-    pub extern "C" fn openmac_netif_down(_interface: rs_mac_interface_type_t) {}
+    pub extern "C" fn openmac_netif_down(interface: rs_mac_interface_type_t) {
+        if interface == openmac_wifi::bindings::rs_mac_interface_type_t_MESH_1_MAC_INTERFACE_TYPE {
+            unsafe {
+                openmac_wifi::wifi_api::openmac_wifi_notify_mesh_link(false);
+            }
+        }
+    }
 
     #[no_mangle]
     pub unsafe extern "C" fn openmac_netif_receive(

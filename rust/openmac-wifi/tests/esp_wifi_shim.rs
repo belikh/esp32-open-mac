@@ -344,11 +344,23 @@ fn test_start_stop_connect_scan_channel_and_events() {
             openmac_wifi_set_mesh_mode(c"test-mesh".as_ptr(), c"mesh-secret-123".as_ptr(), true),
             OPENMAC_ESP_OK
         );
+        // ESPHome WiFiComponent calling esp_wifi_set_mode(STA) must not clobber RS_MODE_MESH!
+        assert_eq!(esp_wifi_set_mode(wifi_mode_t_WIFI_MODE_STA), OPENMAC_ESP_OK);
         let mut rcfg: rs_openmac_cfg_t = core::mem::zeroed();
         assert!(openmac_wifi_get_runtime_cfg(&mut rcfg));
         assert_eq!(rcfg.mode, rs_operating_mode_t_RS_MODE_MESH);
         assert!(rcfg.mesh_is_root);
         assert!(rcfg.mesh_sae_enable);
+
+        assert!(!openmac_wifi::wifi_api::openmac_wifi_is_mesh_connected());
+        openmac_wifi::wifi_api::openmac_wifi_notify_mesh_link(true);
+        assert!(openmac_wifi::wifi_api::openmac_wifi_is_mesh_connected());
+        assert_eq!(esp_wifi_sta_get_aid(&mut sta_aid), OPENMAC_ESP_OK);
+        assert_eq!(sta_aid, 1);
+        openmac_wifi::wifi_api::openmac_wifi_notify_mesh_link(false);
+        assert!(!openmac_wifi::wifi_api::openmac_wifi_is_mesh_connected());
+        assert_eq!(esp_wifi_sta_get_aid(&mut sta_aid), OPENMAC_ESP_OK);
+        assert_eq!(sta_aid, 0);
 
         assert_eq!(esp_wifi_stop(), OPENMAC_ESP_OK);
         assert_eq!(esp_wifi_deinit(), OPENMAC_ESP_OK);
