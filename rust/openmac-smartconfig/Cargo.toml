@@ -1,0 +1,15 @@
+[package]
+name = "openmac-smartconfig"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room no_std length-encoded 802.11 pairing decoders (ESPTouch v1, AirKiss, generic EZ-Connect)"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+
+[dependencies]

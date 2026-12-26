@@ -28,6 +28,7 @@ members = [
     "rust/openmac-async",
     "rust/openmac-p2p",
     "rust/openmac-anqp",
+    "rust/openmac-smartconfig",
     "rust/openmac-app",
     "rust/openmac-firmware",
 ]
