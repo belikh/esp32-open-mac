@@ -129,6 +129,7 @@ pub mod lte_netif;
 pub mod mac;
 pub mod main_app;
 pub mod ota_server;
+pub mod protocols;
 pub mod radio_cli;
 
 #[cfg(openmac_has_app_bindings)]

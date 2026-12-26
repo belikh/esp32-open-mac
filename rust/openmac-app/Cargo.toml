@@ -9,6 +9,36 @@ crate-type = ["rlib"]
 [features]
 default = ["tx-lab"]
 tx-lab = ["openmac-sdr/tx-lab", "openmac-lte/tx-lab"]
+proto-anqp = ["dep:openmac-anqp"]
+proto-async = ["dep:openmac-async"]
+proto-awdl = ["dep:openmac-awdl"]
+proto-dpp = ["dep:openmac-dpp"]
+proto-dswifi = ["dep:openmac-dswifi"]
+proto-espnow = ["dep:openmac-espnow"]
+proto-ftm = ["dep:openmac-ftm"]
+proto-nan = ["dep:openmac-nan"]
+proto-ocb = ["dep:openmac-ocb"]
+proto-p2p = ["dep:openmac-p2p"]
+proto-psp = ["dep:openmac-psp"]
+proto-smartconfig = ["dep:openmac-smartconfig"]
+proto-tdma = ["dep:openmac-tdma"]
+proto-wapi = ["dep:openmac-wapi"]
+protocols-all = [
+    "proto-anqp",
+    "proto-async",
+    "proto-awdl",
+    "proto-dpp",
+    "proto-dswifi",
+    "proto-espnow",
+    "proto-ftm",
+    "proto-nan",
+    "proto-ocb",
+    "proto-p2p",
+    "proto-psp",
+    "proto-smartconfig",
+    "proto-tdma",
+    "proto-wapi",
+]
 
 [dependencies]
 openmac-idf-sys = { path = "../openmac-idf-sys" }
@@ -30,6 +60,22 @@ openmac-sdr = { path = "../openmac-sdr" }
 openmac-sensing = { path = "../openmac-sensing" }
 openmac-wifi = { path = "../openmac-wifi" }
 rust_crate = { path = "../../components/80211_mac_rust/rust_crate" }
+
+# Optional, default-OFF protocol crates (gated by `proto-*` / `protocols-all`).
+openmac-anqp = { path = "../openmac-anqp", optional = true }
+openmac-async = { path = "../openmac-async", optional = true }
+openmac-awdl = { path = "../openmac-awdl", optional = true }
+openmac-dpp = { path = "../openmac-dpp", optional = true }
+openmac-dswifi = { path = "../openmac-dswifi", optional = true }
+openmac-espnow = { path = "../openmac-espnow", optional = true }
+openmac-ftm = { path = "../openmac-ftm", optional = true }
+openmac-nan = { path = "../openmac-nan", optional = true }
+openmac-ocb = { path = "../openmac-ocb", optional = true }
+openmac-p2p = { path = "../openmac-p2p", optional = true }
+openmac-psp = { path = "../openmac-psp", optional = true }
+openmac-smartconfig = { path = "../openmac-smartconfig", optional = true }
+openmac-tdma = { path = "../openmac-tdma", optional = true }
+openmac-wapi = { path = "../openmac-wapi", optional = true }
 
 [build-dependencies]
 bindgen = "0.69"
