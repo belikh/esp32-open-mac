@@ -288,7 +288,9 @@ pub unsafe extern "C" fn rs_mac_get_scan_records(
     }
     read_snapshot_with(|s| {
         let cnt = core::ptr::read_volatile(core::ptr::addr_of!((*s).scan_count));
-        let n = (cnt as usize).min(max_count as usize);
+        let n = (cnt as usize)
+            .min(max_count as usize)
+            .min((*s).scan_records.len());
         for i in 0..n {
             let rec = core::ptr::read_volatile(core::ptr::addr_of!((*s).scan_records[i]));
             core::ptr::write(out_records.add(i), rec);
@@ -371,7 +373,8 @@ pub unsafe extern "C" fn rs_mac_ap_get_sta_mac(
         return false;
     }
     let (cnt, mac, rssi) = read_snapshot_with(|s| {
-        let cnt = core::ptr::read_volatile(core::ptr::addr_of!((*s).ap_sta_count));
+        let cnt = core::ptr::read_volatile(core::ptr::addr_of!((*s).ap_sta_count))
+            .min((*s).ap_sta_macs.len().min((*s).ap_sta_rssis.len()) as u8);
         if idx >= cnt {
             (cnt, ZERO_MAC, 0i8)
         } else {

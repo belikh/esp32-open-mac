@@ -623,6 +623,9 @@ pub struct StaRsna {
     anonce: [u8; 32],
     snonce: [u8; 32],
     ptk: Ptk,
+    pending_anonce: [u8; 32],
+    pending_ptk: Ptk,
+    pending_m1_replay: Option<u64>,
     last_rx_replay: Option<u64>,
 }
 
@@ -630,6 +633,7 @@ impl Drop for StaRsna {
     fn drop(&mut self) {
         zeroize(&mut self.anonce);
         zeroize(&mut self.snonce);
+        zeroize(&mut self.pending_anonce);
     }
 }
 
@@ -661,6 +665,9 @@ impl StaRsna {
             anonce: [0u8; 32],
             snonce: [0u8; 32],
             ptk: Ptk::zeroed(),
+            pending_anonce: [0u8; 32],
+            pending_ptk: Ptk::zeroed(),
+            pending_m1_replay: None,
             last_rx_replay: None,
         })
     }
@@ -738,17 +745,26 @@ impl StaRsna {
         }
 
         if !frame.is_mic() && !frame.is_install() {
-            // Message 1
+            // Message 1: reject when already Established; stage derived keys
+            // and keep last_rx_replay unchanged until M3 MIC verifies.
+            if self.state == StaRsnaState::Established {
+                return Err(RsnaError::InvalidKeyInfo);
+            }
+            if let Some(last_m1) = self.pending_m1_replay {
+                if frame.replay_counter <= last_m1 {
+                    return Err(RsnaError::ReplayDetected);
+                }
+            }
             if self.state == StaRsnaState::Idle {
                 rng(&mut self.snonce)?;
             }
-            self.anonce = frame.key_nonce;
-            self.ptk = derive_ptk(
+            let pending_anonce = frame.key_nonce;
+            let pending_ptk = derive_ptk(
                 &self.pmk,
                 self.akm,
                 &self.bssid,
                 &self.own_mac,
-                &self.anonce,
+                &pending_anonce,
                 &self.snonce,
             )?;
 
@@ -774,9 +790,11 @@ impl StaRsna {
                     key_rsc: [0u8; 8],
                     key_data: &kd_buf[..kd_len],
                 },
-                Some((&self.ptk.kck, self.akm)),
+                Some((&pending_ptk.kck, self.akm)),
             )?;
-            self.last_rx_replay = Some(frame.replay_counter);
+            self.pending_anonce = pending_anonce;
+            self.pending_ptk = pending_ptk;
+            self.pending_m1_replay = Some(frame.replay_counter);
             self.state = StaRsnaState::SentM2;
             return Ok(StaRsnaOutput::SendM2 { frame: m2 });
         }
@@ -790,14 +808,17 @@ impl StaRsna {
         {
             return Err(RsnaError::InvalidKeyInfo);
         }
-        if !ct_eq(&frame.key_nonce, &self.anonce) {
+        if !ct_eq(&frame.key_nonce, &self.pending_anonce) {
             return Err(RsnaError::InvalidKeyInfo);
         }
-        verify_eapol_mic(&self.ptk.kck, self.akm, &frame)?;
-        self.last_rx_replay = Some(frame.replay_counter);
+        verify_eapol_mic(&self.pending_ptk.kck, self.akm, &frame)?;
 
         let mut kd_plain = SecretBytes::<256>::zeroed();
-        let kd_len = aes_key_unwrap(self.ptk.kek.as_bytes(), frame.key_data, &mut kd_plain.0)?;
+        let kd_len = aes_key_unwrap(
+            self.pending_ptk.kek.as_bytes(),
+            frame.key_data,
+            &mut kd_plain.0,
+        )?;
 
         let mut gtk: Option<GtkKey> = None;
         let mut igtk: Option<IgtkKey> = None;
@@ -858,8 +879,14 @@ impl StaRsna {
                 key_rsc: [0u8; 8],
                 key_data: &[],
             },
-            Some((&self.ptk.kck, self.akm)),
+            Some((&self.pending_ptk.kck, self.akm)),
         )?;
+        self.last_rx_replay = Some(frame.replay_counter);
+        self.pending_m1_replay = None;
+        self.anonce = self.pending_anonce;
+        self.ptk = self.pending_ptk.clone();
+        zeroize(&mut self.pending_anonce);
+        self.pending_ptk = Ptk::zeroed();
         self.state = StaRsnaState::Established;
         Ok(StaRsnaOutput::SendM4AndInstall {
             frame: m4,
@@ -1687,5 +1714,116 @@ mod tests {
         };
         assert_eq!(sta_ptk, ap_ptk);
         assert_eq!(sta_gtk, gtk);
+    }
+
+    #[test]
+    fn sta_rejects_m1_when_established_and_stages_replay_until_m3_valid() {
+        let ap_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+        let pmk = derive_wpa2_pmk(b"sec-test-passphrase", b"sec-net").unwrap();
+        let (ap_rsn_raw, ap_rsn_len) = encode_rsn(&RsnIe::wpa2_psk(true, false));
+        let (sta_rsn_raw, sta_rsn_len) = encode_rsn(&RsnIe::wpa2_psk(true, false));
+        let gtk = GtkKey {
+            key_id: 1,
+            tx: false,
+            key: Key16::new([0x55; 16]),
+        };
+        let mut ap = ApRsna::new(
+            RsnaAkm::Wpa2Psk,
+            ap_mac,
+            sta_mac,
+            pmk.clone(),
+            &ap_rsn_raw[..ap_rsn_len],
+            gtk,
+            None,
+        )
+        .unwrap();
+        let mut sta = StaRsna::new(
+            RsnaAkm::Wpa2Psk,
+            sta_mac,
+            ap_mac,
+            pmk,
+            None,
+            &sta_rsn_raw[..sta_rsn_len],
+            false,
+        )
+        .unwrap();
+        let mut seed_ap = 0xAAAA_BBBB_CCCC_DDDDu64;
+        let mut seed_sta = 0x1234_5678_9ABC_DEF0u64;
+
+        // M1 must not commit last_rx_replay before M3 validates.
+        let m1 = ap.start_4way(&mut test_rng(&mut seed_ap)).unwrap();
+        let m2 = match sta
+            .on_rx_eapol(m1.as_slice(), &mut test_rng(&mut seed_sta))
+            .unwrap()
+        {
+            StaRsnaOutput::SendM2 { frame } => frame,
+            _ => panic!("expected M2"),
+        };
+        assert_eq!(sta.last_rx_replay, None);
+        assert_eq!(sta.state, StaRsnaState::SentM2);
+
+        // Complete handshake via valid M3 -> commits last_rx_replay.
+        let m3 = match ap.on_rx_eapol(m2.as_slice()).unwrap() {
+            ApRsnaOutput::SendM3 { frame } => frame,
+            _ => panic!("expected M3"),
+        };
+        let m3_parsed = EapolKeyFrame::parse(m3.as_slice()).unwrap();
+
+        // A bad M3 (valid MIC, corrupt wrapped key data) must not commit last_rx_replay.
+        let mut bad_m3_buf = [0u8; 256];
+        let kd_bad = [0xFFu8; 24];
+        let bad_m3 = build_eapol_key_frame(
+            &EapolKeyBuild {
+                protocol_version: m3_parsed.protocol_version,
+                key_info: m3_parsed.key_info,
+                key_length: m3_parsed.key_length,
+                replay_counter: m3_parsed.replay_counter + 5,
+                key_nonce: m3_parsed.key_nonce,
+                key_iv: m3_parsed.key_iv,
+                key_rsc: m3_parsed.key_rsc,
+                key_data: &kd_bad,
+            },
+            Some((&sta.pending_ptk.kck, sta.akm)),
+        )
+        .unwrap();
+        bad_m3_buf[..bad_m3.as_slice().len()].copy_from_slice(bad_m3.as_slice());
+        assert!(sta
+            .on_rx_eapol(&bad_m3_buf[..bad_m3.as_slice().len()], &mut test_rng(&mut seed_sta))
+            .is_err());
+        assert_eq!(sta.last_rx_replay, None);
+        assert_eq!(sta.state, StaRsnaState::SentM2);
+
+        // Valid M3 now succeeds and transitions to Established.
+        assert!(matches!(
+            sta.on_rx_eapol(m3.as_slice(), &mut test_rng(&mut seed_sta))
+                .unwrap(),
+            StaRsnaOutput::SendM4AndInstall { .. }
+        ));
+        assert_eq!(sta.state, StaRsnaState::Established);
+        assert_eq!(sta.last_rx_replay, Some(m3_parsed.replay_counter));
+
+        // Spoofed pairwise M1 with u64::MAX while Established must be rejected.
+        let spoof_m1 = build_eapol_key_frame(
+            &EapolKeyBuild {
+                protocol_version: 2,
+                key_info: sta.akm.expected_desc_version() | KEY_INFO_PAIRWISE | KEY_INFO_KEY_ACK,
+                key_length: 16,
+                replay_counter: u64::MAX,
+                key_nonce: [0xEE; 32],
+                key_iv: [0u8; 16],
+                key_rsc: [0u8; 8],
+                key_data: &[],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            sta.on_rx_eapol(spoof_m1.as_slice(), &mut test_rng(&mut seed_sta))
+                .unwrap_err(),
+            RsnaError::InvalidKeyInfo
+        );
+        assert_eq!(sta.state, StaRsnaState::Established);
+        assert_eq!(sta.last_rx_replay, Some(m3_parsed.replay_counter));
     }
 }

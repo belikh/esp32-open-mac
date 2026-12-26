@@ -639,7 +639,10 @@ impl MeshFwd {
                 let addr = pxu.proxied_addrs[i];
                 if is_del {
                     self.proxy_remove(&addr, &pxu.proxy_addr);
-                } else if pxu.proxy_addr != peering.cfg.own_mac {
+                } else if pxu.proxy_addr != peering.cfg.own_mac
+                    && addr != peering.cfg.own_mac
+                    && !peering.is_estab(&addr)
+                {
                     self.proxy_set(&addr, &pxu.proxy_addr, now_us);
                 }
             }
@@ -1263,9 +1266,13 @@ impl MeshFwd {
         rx_peer.last_seen_us = now_us;
 
         if ctrl.ae_mode == MESH_CTRL_AE_1ADDR {
-            self.proxy_set(&ctrl.addr5, &mesh_sa, now_us);
+            if ctrl.addr5 != peering.cfg.own_mac && !peering.is_estab(&ctrl.addr5) {
+                self.proxy_set(&ctrl.addr5, &mesh_sa, now_us);
+            }
         } else if ctrl.ae_mode == MESH_CTRL_AE_2ADDR {
-            self.proxy_set(&ctrl.addr6, &mesh_sa, now_us);
+            if ctrl.addr6 != peering.cfg.own_mac && !peering.is_estab(&ctrl.addr6) {
+                self.proxy_set(&ctrl.addr6, &mesh_sa, now_us);
+            }
         }
 
         let (eth_dst, eth_src) = match ctrl.ae_mode {
@@ -1530,6 +1537,31 @@ mod tests {
         fb.tick(10_000 + MESH_FWD_PROXY_TIMEOUT_US + 1);
         assert_eq!(fb.proxy_lookup(&ext_mac, 10_000 + MESH_FWD_PROXY_TIMEOUT_US + 1), None);
         assert_eq!(fb.stats.proxy_expired, 1);
+
+        // PXU claiming local MAC or established direct peer MAC must be ignored
+        let mut pxu_buf = [0u8; 128];
+        let mut w = BufWriter::new(&mut pxu_buf);
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let mut proxied_addrs = [ZERO_MAC; PXU_MAX_ADDRS];
+        proxied_addrs[0] = mac_b;
+        proxied_addrs[1] = mac_a;
+        let pxu = PxuIe {
+            flags: 0,
+            seqno: 99,
+            num_proxied: 2,
+            proxy_addr: mac_a,
+            proxied_addrs,
+        };
+        MacHeader::mgmt(FC_STYPE_ACTION, mac_b, mac_a, mac_a, 1)
+            .write(&mut w)
+            .unwrap();
+        w.write_u8(crate::frame::ACTION_CAT_MESH).unwrap();
+        w.write_u8(ACTION_MESH_PROXY_UPDATE).unwrap();
+        pxu.write(&mut w).unwrap();
+        let (h, hl) = MacHeader::parse(w.written()).unwrap();
+        fb.rx_action_body(&mut pb, &h, &w.written()[hl..], 11_000, &mut io_b);
+        assert_eq!(fb.proxy_lookup(&mac_b, 11_000), None);
+        assert_eq!(fb.proxy_lookup(&mac_a, 11_000), None);
     }
 
     fn setup_sae_peering_pair() -> (MeshPeering, MeshPeering, MockIo, MockIo) {

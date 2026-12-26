@@ -2080,10 +2080,7 @@ impl SaeContext {
         if !peer_commit.has_scalar_elem {
             return (STATUS_UNSPECIFIED_FAILURE, Err(CryptoError::InvalidArg));
         }
-        if self.state == SaeState::Accepted
-            && self.has_peer_scalar_accepted
-            && ct_eq(&peer_commit.scalar, &self.peer_scalar_accepted)
-        {
+        if self.state == SaeState::Accepted {
             return (STATUS_UNSPECIFIED_FAILURE, Err(CryptoError::SilentDiscard));
         }
         if self.has_commit
@@ -2224,7 +2221,7 @@ impl SaeContext {
 }
 
 impl<const N: usize> SecretBytes<N> {
-    const fn new_from_array(arr: [u8; N]) -> Self {
+    pub const fn new_from_array(arr: [u8; N]) -> Self {
         Self(arr)
     }
 }
@@ -2507,5 +2504,51 @@ mod tests {
         let mut out = [0u8; 48];
         prf_sha1(&[0xAA; 32], "Pairwise key expansion", &[0xBB; 76], &mut out).unwrap();
         assert_ne!(out, [0u8; 48]);
+    }
+
+    #[test]
+    fn sae_process_commit_rejected_when_accepted() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let pass = b"sae-regression-pass";
+        let ctx_id = b"mesh-net";
+        let mut seed_a = 0x1111_2222_3333_4444u64;
+        let mut seed_b = 0x5555_6666_7777_8888u64;
+        let mut seed_c = 0x9999_AAAA_BBBB_CCCCu64;
+
+        let mut a = SaeContext::new();
+        let mut b = SaeContext::new();
+        let cmt_a = a
+            .prepare_commit(&mac_a, &mac_b, pass, ctx_id, true, &mut test_rng(&mut seed_a))
+            .unwrap();
+        let cmt_b = b
+            .prepare_commit(&mac_b, &mac_a, pass, ctx_id, true, &mut test_rng(&mut seed_b))
+            .unwrap();
+        assert_eq!(a.process_commit(&cmt_b).0, STATUS_SUCCESS);
+        assert_eq!(b.process_commit(&cmt_a).0, STATUS_SUCCESS);
+        let cfm_b = b.build_confirm(false).unwrap();
+        a.verify_confirm(&cfm_b).unwrap();
+        assert_eq!(a.state, SaeState::Accepted);
+
+        let saved_peer_scalar = a.peer_scalar;
+        let saved_peer_elem = a.peer_element;
+        let saved_pmk = a.pmk.clone();
+        let saved_kck = a.kck.clone();
+        let saved_pmkid = a.pmkid;
+
+        // Fresh peer Commit with different scalar must be silently discarded when Accepted.
+        let mut attacker = SaeContext::new();
+        let attacker_cmt = attacker
+            .prepare_commit(&mac_b, &mac_a, pass, ctx_id, true, &mut test_rng(&mut seed_c))
+            .unwrap();
+        let (st, res) = a.process_commit(&attacker_cmt);
+        assert_eq!(st, STATUS_UNSPECIFIED_FAILURE);
+        assert_eq!(res, Err(CryptoError::SilentDiscard));
+        assert_eq!(a.state, SaeState::Accepted);
+        assert_eq!(a.peer_scalar, saved_peer_scalar);
+        assert_eq!(a.peer_element, saved_peer_elem);
+        assert_eq!(a.pmk, saved_pmk);
+        assert_eq!(a.kck, saved_kck);
+        assert_eq!(a.pmkid, saved_pmkid);
     }
 }

@@ -823,7 +823,16 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                             _ => {}
                         }
                     }
-                    ACTION_CAT_SELF_PROTECTED | ACTION_CAT_SPECTRUM_MGMT => {
+                    ACTION_CAT_SELF_PROTECTED => {
+                        self.peering
+                            .rx_mgmt_frame(&hdr, hdr_len, frame, body, rx_ctrl, now_us, io);
+                    }
+                    ACTION_CAT_SPECTRUM_MGMT => {
+                        if self.cfg.sae_enabled {
+                            self.hwmp.stats.pmf_errors =
+                                self.hwmp.stats.pmf_errors.saturating_add(1);
+                            return;
+                        }
                         self.peering
                             .rx_mgmt_frame(&hdr, hdr_len, frame, body, rx_ctrl, now_us, io);
                     }
@@ -1629,5 +1638,52 @@ mod tests {
         assert_eq!(io.bw, ChannelBandwidth::Bw40Below);
         assert_eq!(io.mesh_filter_slot, Some(0));
         assert_eq!(io.mesh_filter_mac, Some(mac));
+    }
+
+    #[test]
+    fn unprotected_spectrum_mgmt_csa_rejected_when_sae_enabled() {
+        let mac_local = [0x02, 0x00, 0x00, 0x00, 0x00, 0x10];
+        let mac_peer = [0x02, 0x00, 0x00, 0x00, 0x00, 0x20];
+        let mut node = MeshNode::empty();
+        let mut io = SimIo::new(mac_local, 77);
+        assert!(node.init(
+            make_mesh_cfg(true, MeshRootMode::NonRoot),
+            mac_local,
+            1_000,
+            &mut io
+        ));
+
+        let mut buf = [0u8; 128];
+        let mut w = BufWriter::new(&mut buf);
+        crate::frame::SpectrumCsaAction {
+            csa: crate::frame::CsaIe {
+                channel_switch_mode: 1,
+                new_channel: 11,
+                channel_switch_count: 2,
+            },
+            ext_csa: None,
+            mesh_csa_params: None,
+            mmie: None,
+        }
+        .build(&mut w, mac_local, mac_peer, mac_peer, 1)
+        .unwrap();
+
+        let meta = RxFrameMeta {
+            rssi: -50,
+            rate: 0x0B,
+            mcs: 0,
+            sig_mode: 0,
+            cwb: false,
+            sgi: false,
+            channel: 1,
+            secondary_channel: 0,
+            filter_match: 0,
+            timestamp_us: 2_000,
+            hw_crypto: RxCryptoStatus::None,
+        };
+        let pmf_before = node.hwmp.stats.pmf_errors;
+        node.on_rx_frame(w.written(), &meta, RxCryptoStatus::None, 2_000, &mut io);
+        assert_eq!(node.hwmp.stats.pmf_errors, pmf_before + 1);
+        assert!(!node.peering.csa.active);
     }
 }

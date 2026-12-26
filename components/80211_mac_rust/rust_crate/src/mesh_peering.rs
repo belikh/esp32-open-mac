@@ -1908,10 +1908,12 @@ impl MeshPeering {
                     .iter()
                     .position(|p| p.in_use && p.mac == hdr.addr2);
                 let need_token_check = self.cfg.anti_clogging_enabled
+                    || existing_idx.is_some_and(|i| self.peers[i].sae.state == SaeState::Accepted)
                     || (existing_idx.is_none()
                         && self.count_active_sae_committed() >= MESH_ANTI_CLOGGING_THRESHOLD);
-                let existing_has_commit =
-                    existing_idx.is_some_and(|i| self.peers[i].sae.state != SaeState::Nothing);
+                let existing_has_commit = existing_idx.is_some_and(|i| {
+                    !matches!(self.peers[i].sae.state, SaeState::Nothing | SaeState::Accepted)
+                });
 
                 if need_token_check && !existing_has_commit {
                     if let Some(expected) = self.compute_anti_clogging_token(&hdr.addr2) {
@@ -1944,7 +1946,9 @@ impl MeshPeering {
                 };
                 self.peers[idx].last_seen_us = now_us;
 
-                let pass = self.cfg.passphrase;
+                let pass = SecretBytes::<MESH_PASSPHRASE_MAX_LEN>::new_from_array(
+                    self.cfg.passphrase,
+                );
                 let pass_len = self.cfg.passphrase_len;
                 let mesh_id = self.cfg.mesh_id;
                 let mesh_id_len = self.cfg.mesh_id_len;
@@ -1959,6 +1963,9 @@ impl MeshPeering {
                         if ct_eq(&commit.scalar, &own_scalar) && ct_eq(&commit.element, &own_elem) {
                             return;
                         }
+                        if self.peers[idx].has_reauth_sae {
+                            return;
+                        }
 
                         self.peers[idx].reauth_sae.clear();
                         self.peers[idx].has_reauth_sae = false;
@@ -1971,7 +1978,7 @@ impl MeshPeering {
                             self.peers[idx].reauth_sae.prepare_commit(
                                 &own_mac,
                                 &peer_mac,
-                                &pass[..pass_len],
+                                &pass.0[..pass_len],
                                 &mesh_id[..mesh_id_len],
                                 use_h2e,
                                 &mut rng,
@@ -2003,7 +2010,7 @@ impl MeshPeering {
                             self.peers[idx].sae.prepare_commit(
                                 &own_mac,
                                 &peer_mac,
-                                &pass[..pass_len],
+                                &pass.0[..pass_len],
                                 &mesh_id[..mesh_id_len],
                                 use_h2e,
                                 &mut rng,
@@ -2052,7 +2059,7 @@ impl MeshPeering {
                                 self.peers[idx].sae.prepare_commit(
                                     &own_mac,
                                     &peer_mac,
-                                    &pass[..pass_len],
+                                    &pass.0[..pass_len],
                                     &mesh_id[..mesh_id_len],
                                     false,
                                     &mut rng,
