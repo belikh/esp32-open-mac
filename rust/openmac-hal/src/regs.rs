@@ -8,7 +8,22 @@ pub const TX_SLOT_CNT: usize = if IS_ESP32S3 { 4 } else { 5 };
 pub const TX_SLOT_MASK: u32 = if IS_ESP32S3 { 0x0f } else { 0x1f };
 
 pub const TX_SLOT_TIMEOUT_US: i64 = 500_000;
+/// Safe cap on hardware crypto key slots until ESP32/ESP32-S3 registers past slot 16
+/// are verified on bench hardware.
 pub const HW_CRYPTO_MAX_SLOTS: usize = 16;
+/// Upstream ESP32 key-table slot count (`25`).
+///
+/// Kept separate from [`HW_CRYPTO_MAX_SLOTS`] (`16`) pending silicon verification of
+/// register behaviour beyond slot 16 on ESP32 and ESP32-S3. Do not raise
+/// `HW_CRYPTO_MAX_SLOTS` without bench verification.
+pub const HW_CRYPTO_ESP32_UPSTREAM_SLOTS: usize = 25;
+/// Hardware key-table cipher mode ID (`bits [19:16]`) for CCMP-128 (active in
+/// `openmac_hw_crypto_set_key`).
+pub const HW_CRYPTO_CIPHER_CCMP_128: u32 = 3;
+/// Provisional hardware key-table cipher mode ID for GCMP-128 (unverified on silicon).
+pub const HW_CRYPTO_CIPHER_GCMP_128: u32 = 5;
+/// Provisional hardware key-table cipher mode ID for GCMP-256 (unverified on silicon).
+pub const HW_CRYPTO_CIPHER_GCMP_256: u32 = 6;
 pub const HW_BA_RX_MAX_SESSIONS: usize = 16;
 pub const HW_BA_RX_HW_SLOTS: usize = 8;
 pub const HW_DEFAULT_TX_RETRIES: u8 = 7;
@@ -91,4 +106,47 @@ pub const fn tx_slot_err_mask(s: u32) -> u32 {
 #[inline(always)]
 pub const fn mac_tx_pmd_status(pmd: u32) -> u32 {
     (pmd >> 12) & 0x0f
+}
+
+/// Cipher identifiers mapped by [`hw_cipher_mode_id`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwCipher {
+    Ccmp128,
+    Gcmp128,
+    Gcmp256,
+}
+
+/// Returns the hardware key-table cipher mode ID (`bits [19:16]`) for `cipher`.
+///
+/// Only [`HwCipher::Ccmp128`] (`3`) is currently enabled in `openmac_hw_crypto_set_key`.
+/// GCMP-128 and GCMP-256 mode IDs are provisional constants pending bench verification
+/// and must not be written to live MMIO registers yet.
+#[inline(always)]
+pub const fn hw_cipher_mode_id(cipher: HwCipher) -> u32 {
+    match cipher {
+        HwCipher::Ccmp128 => HW_CRYPTO_CIPHER_CCMP_128,
+        HwCipher::Gcmp128 => HW_CRYPTO_CIPHER_GCMP_128,
+        HwCipher::Gcmp256 => HW_CRYPTO_CIPHER_GCMP_256,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hw_crypto_slot_constants_keep_safe_cap() {
+        assert_eq!(HW_CRYPTO_MAX_SLOTS, 16);
+        assert_eq!(HW_CRYPTO_ESP32_UPSTREAM_SLOTS, 25);
+        const {
+            assert!(HW_CRYPTO_MAX_SLOTS < HW_CRYPTO_ESP32_UPSTREAM_SLOTS);
+        }
+    }
+
+    #[test]
+    fn hw_cipher_mode_id_maps_ccmp_and_gcmp() {
+        assert_eq!(hw_cipher_mode_id(HwCipher::Ccmp128), 3);
+        assert_eq!(hw_cipher_mode_id(HwCipher::Gcmp128), 5);
+        assert_eq!(hw_cipher_mode_id(HwCipher::Gcmp256), 6);
+    }
 }

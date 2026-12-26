@@ -326,6 +326,19 @@ impl MeshFwd {
         }
     }
 
+    /// Toggles hardware crypto offload for mesh data frames at runtime.
+    ///
+    /// When transitioning from `true` to `false`, all allocated hardware key
+    /// slots are cleared via [`Self::clear_all_hw_keys`] so no stale keys remain
+    /// programmed in hardware.
+    pub fn set_hw_crypto_for_mesh_data<IO: MacBackendIo>(&mut self, enabled: bool, io: &mut IO) {
+        let was_enabled = self.use_hw_crypto_for_mesh_data;
+        self.use_hw_crypto_for_mesh_data = enabled;
+        if was_enabled && !enabled {
+            self.clear_all_hw_keys(io);
+        }
+    }
+
     pub fn proxy_set(&mut self, ext_mac: &MacAddr, mesh_addr: &MacAddr, now_us: i64) -> bool {
         if *ext_mac == ZERO_MAC || is_mcast_mac(ext_mac) {
             return false;
@@ -1924,5 +1937,33 @@ mod tests {
         assert_eq!(rec.flags & (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
         assert_eq!(rec.crypto_key_slot, RS_CRYPTO_KEY_SLOT_NONE_U8);
         assert_eq!(fa.stats.tx_sw_fallback, 1);
+    }
+
+    #[test]
+    fn set_hw_crypto_for_mesh_data_clears_slots_on_disable() {
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let (pa, _pb, mut io_a, _io_b) = setup_sae_peering_pair();
+        let mut fa = MeshFwd::empty();
+        fa.init(true);
+
+        fa.on_peer_estab(&pa, &mac_b, true, &mut io_a);
+        assert!(fa.hw_slots_used() >= 2);
+        assert!(io_a.hw_keys.iter().any(|k| k.is_some()));
+
+        // Re-enabling while already enabled preserves allocated slots.
+        fa.set_hw_crypto_for_mesh_data(true, &mut io_a);
+        assert!(fa.use_hw_crypto_for_mesh_data);
+        assert!(fa.hw_slots_used() >= 2);
+
+        // Transitioning true -> false clears all HW key slots.
+        fa.set_hw_crypto_for_mesh_data(false, &mut io_a);
+        assert!(!fa.use_hw_crypto_for_mesh_data);
+        assert_eq!(fa.hw_slots_used(), 0);
+        assert!(io_a.hw_keys.iter().all(|k| k.is_none()));
+
+        // Transitioning false -> true re-enables flag cleanly.
+        fa.set_hw_crypto_for_mesh_data(true, &mut io_a);
+        assert!(fa.use_hw_crypto_for_mesh_data);
+        assert_eq!(fa.hw_slots_used(), 0);
     }
 }

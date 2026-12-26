@@ -5,6 +5,7 @@
 pub mod hardware;
 pub mod hwinit;
 pub mod regs;
+pub mod wmm;
 
 pub use hardware::*;
 pub use hwinit::*;
