@@ -233,6 +233,7 @@ impl MeshFwd {
             if io.hw_crypto_set_key(existing as u8, mac, KeyCipher::Ccmp128, key, is_pairwise) {
                 return Some(existing as u8);
             }
+            io.hw_crypto_clear_key(existing as u8);
             self.hw_key_slots[existing] = HwKeySlot::Empty;
             return None;
         }
@@ -913,7 +914,33 @@ impl MeshFwd {
             while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
                 let _ = send_compressed_bar(b, peer, peering.cfg.own_mac, bar_tid, io);
             }
-            sent
+            if sent {
+                true
+            } else if let Some((key_copy, pn)) = sw_fallback_ctx {
+                used_hw = false;
+                let Ok(enc_len) = ccmp_encrypt_frame(
+                    &key_copy,
+                    pn,
+                    0,
+                    &hdr_buf[..hdr_len],
+                    &plain_body[..plain_len],
+                    &mut tx_buf,
+                ) else {
+                    return false;
+                };
+                io.tx_80211(TxFrameRequest {
+                    payload: &tx_buf[..enc_len],
+                    rate: rate_dec.phy_rate,
+                    flags: base_flags,
+                    crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
+                    tid,
+                    tx_retries_limit: 7,
+                    tx_ctx: 0,
+                })
+                .is_ok()
+            } else {
+                false
+            }
         } else if io.tx_80211(req).is_ok() {
             true
         } else if let Some((key_copy, pn)) = sw_fallback_ctx {

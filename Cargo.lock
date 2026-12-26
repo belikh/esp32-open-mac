@@ -191,6 +191,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "openmac-anqp"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-app"
 version = "0.1.0"
 dependencies = [
@@ -215,6 +219,14 @@ dependencies = [
  "openmac-wifi",
  "rust_crate",
 ]
+
+[[package]]
+name = "openmac-async"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-awdl"
+version = "0.1.0"
 
 [[package]]
 name = "openmac-ble"
@@ -256,6 +268,10 @@ name = "openmac-dect"
 version = "0.1.0"
 
 [[package]]
+name = "openmac-dpp"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-droneid"
 version = "0.1.0"
 dependencies = [
@@ -263,11 +279,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "openmac-dswifi"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-dvbt"
 version = "0.1.0"
 
 [[package]]
 name = "openmac-elrs"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-espnow"
 version = "0.1.0"
 
 [[package]]
@@ -295,6 +319,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "openmac-ftm"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-hal"
 version = "0.1.0"
 dependencies = [
@@ -320,7 +348,19 @@ name = "openmac-lte"
 version = "0.1.0"
 
 [[package]]
+name = "openmac-nan"
+version = "0.1.0"
+
+[[package]]
 name = "openmac-ntn"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-ocb"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-p2p"
 version = "0.1.0"
 
 [[package]]
@@ -329,6 +369,10 @@ version = "0.1.0"
 dependencies = [
  "openmac-idf-sys",
 ]
+
+[[package]]
+name = "openmac-psp"
+version = "0.1.0"
 
 [[package]]
 name = "openmac-rc"
@@ -344,6 +388,18 @@ dependencies = [
 
 [[package]]
 name = "openmac-sensing"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-smartconfig"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-tdma"
+version = "0.1.0"
+
+[[package]]
+name = "openmac-wapi"
 version = "0.1.0"
 
 [[package]]

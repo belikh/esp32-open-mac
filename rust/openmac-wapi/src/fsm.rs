@@ -326,7 +326,7 @@ impl WaiFsm {
 
     fn check_mic<C: WapiCrypto>(&mut self, received: &[u8; WAI_MIC_LEN], crypto: &C) -> Result<(), WapiError> {
         if !self.mic_armed {
-            return Ok(());
+            return Err(WapiError::MicMismatch);
         }
         let ok = crypto.verify_mic(&self.expected_mic, received);
         self.mic_armed = false;

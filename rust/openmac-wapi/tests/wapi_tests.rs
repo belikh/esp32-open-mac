@@ -475,6 +475,7 @@ fn fsm_psk_handshake_and_rekeying() {
             mic,
         }),
     };
+    asue.set_expected_mic(mic);
     assert_eq!(
         asue.step(WaiEvent::RxPacket(mann), &mut crypto).unwrap(),
         WaiAction::SendMulticastKeyResponse
@@ -490,6 +491,7 @@ fn fsm_psk_handshake_and_rekeying() {
             mic,
         }),
     };
+    ae.set_expected_mic(mic);
     assert_eq!(
         ae.step(WaiEvent::RxPacket(mresp), &mut crypto).unwrap(),
         WaiAction::InstallMulticastKey { msk_id: 0 }

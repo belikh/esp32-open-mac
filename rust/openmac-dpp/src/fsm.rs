@@ -440,6 +440,7 @@ impl DppFsm {
         }
 
         let mut status = None;
+        let mut r_hash = None;
         let mut r_proto = None;
         let mut r_nonce = None;
         let mut r_caps = None;
@@ -448,6 +449,7 @@ impl DppFsm {
         for item in AttrIter::new(frame.attrs) {
             match item? {
                 DppAttr::Status(s) => status = Some(s),
+                DppAttr::ResponderBootstrapKeyHash(v) => r_hash = Some(v),
                 DppAttr::ResponderProtocolKey(v) => r_proto = Some(v),
                 DppAttr::ResponderNonce(v) => r_nonce = Some(v),
                 DppAttr::ResponderCapabilities(c) => r_caps = Some(c),
@@ -460,6 +462,21 @@ impl DppFsm {
         if status != DppStatus::Ok {
             self.fail(status);
             return Err(DppError::PeerStatus(status));
+        }
+
+        let expected_r_hash = self
+            .peer_bootstrap_hash
+            .ok_or(DppError::MissingAttribute(DPP_ATTR_R_BOOTSTRAP_KEY_HASH))?;
+        let r_hash = r_hash.ok_or(DppError::MissingAttribute(DPP_ATTR_R_BOOTSTRAP_KEY_HASH))?;
+        if r_hash.len() != DPP_BOOTSTRAP_HASH_LEN {
+            return Err(DppError::InvalidAttributeLength {
+                id: DPP_ATTR_R_BOOTSTRAP_KEY_HASH,
+                len: u16::try_from(r_hash.len()).unwrap_or(u16::MAX),
+            });
+        }
+        if r_hash != expected_r_hash {
+            self.fail(DppStatus::NoMatch);
+            return Err(DppError::BootstrapKeyMismatch);
         }
 
         let r_proto = r_proto.ok_or(DppError::MissingAttribute(DPP_ATTR_R_PROTOCOL_KEY))?;
