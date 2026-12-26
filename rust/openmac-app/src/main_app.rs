@@ -646,6 +646,7 @@ pub mod device {
   csi rate <peer_ms> [global_ms] | filter probe|ht|all | beacon <ms> | probe [ht20|ht40] [n]\n\
   ota status | confirm\n\
   ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on|off|list\n\
+  crypto probe\n\
   sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0\n\
   sdr cap [n] [0|1|6] | spec [n] [0|1|6] | lte <mhz> | ctdo [apply] | vco\n\
   sdr probe regs | lanes | ctrl | coex | deep\n\
@@ -1443,6 +1444,29 @@ pub mod device {
             }
         } else if strcmp(argv[0], c"ble".as_ptr()) == 0 && argc >= 2 {
             cli_handle_ble(argc, &argv);
+        } else if strcmp(argv[0], c"crypto".as_ptr()) == 0 {
+            if argc >= 2 && strcmp(argv[1], c"probe".as_ptr()) == 0 {
+                printf(c"hw crypto slot probe (0..24):\n".as_ptr());
+                for slot in 0u8..25u8 {
+                    let mut p = openmac_hal::HwCryptoSlotProbe::default();
+                    if openmac_hal::openmac_hw_crypto_probe_slot(slot, &mut p) {
+                        printf(
+                            c"  slot=%2u addr=0x%08lx active=%u rw=%u g128=%u g256=%u w0=0x%08lx w1=0x%08lx\n"
+                                .as_ptr(),
+                            slot as c_uint,
+                            p.slot_base as c_ulong,
+                            p.active as c_uint,
+                            p.rw_ok as c_uint,
+                            p.gcmp128_bits as c_uint,
+                            p.gcmp256_bits as c_uint,
+                            p.orig_w0 as c_ulong,
+                            p.orig_w1 as c_ulong,
+                        );
+                    }
+                }
+            } else {
+                printf(c"usage: crypto probe\n".as_ptr());
+            }
         } else if strcmp(argv[0], c"sdr".as_ptr()) == 0 {
             cli_handle_sdr(argc, &argv);
         } else if strcmp(argv[0], c"lte".as_ptr()) == 0 {

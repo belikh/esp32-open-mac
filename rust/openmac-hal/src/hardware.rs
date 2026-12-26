@@ -1120,6 +1120,73 @@ pub unsafe extern "C" fn openmac_hw_crypto_set_key(
     true
 }
 
+/// Non-destructive silicon probe result for one hardware crypto key slot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HwCryptoSlotProbe {
+    pub slot_base: u32,
+    pub orig_w0: u32,
+    pub orig_w1: u32,
+    pub active: bool,
+    pub rw_ok: bool,
+    pub gcmp128_bits: u8,
+    pub gcmp256_bits: u8,
+}
+
+/// Non-destructively probes a hardware crypto key slot (`0..=31`).
+///
+/// Active slots are reported read-only and never overwritten. Inactive slots save
+/// all 8 words, write a sentinel with enable bit `0`, read back key/cipher bits,
+/// and restore the original 8 words before releasing `S_HW_CRYPTO_MUX`.
+#[no_mangle]
+pub unsafe extern "C" fn openmac_hw_crypto_probe_slot(
+    slot: u8,
+    out: *mut HwCryptoSlotProbe,
+) -> bool {
+    if slot >= 32 || out.is_null() {
+        return false;
+    }
+    let slot_base = WIFI_CRYPTO_KEY_TABLE_BASE + (slot as u32) * WIFI_CRYPTO_KEY_SLOT_STRIDE;
+
+    S_HW_CRYPTO_MUX.enter();
+    let active = (*S_HW_CRYPTO_ACTIVE_MASK.get() & (1u32 << slot)) != 0;
+    let mut saved = [0u32; 8];
+    for (i, word) in saved.iter_mut().enumerate() {
+        *word = mmio::read32(slot_base + (i as u32) * 4);
+    }
+    let mut res = HwCryptoSlotProbe {
+        slot_base,
+        orig_w0: saved[0],
+        orig_w1: saved[1],
+        active,
+        rw_ok: false,
+        gcmp128_bits: 0,
+        gcmp256_bits: 0,
+    };
+    if !active {
+        let sent_w0 = 0xA55A_0000u32 | (slot as u32);
+        let sent_w2 = 0x5AA5_1234u32;
+        mmio::write32(slot_base, sent_w0);
+        mmio::write32(slot_base + 0x08, sent_w2);
+        let rb_w0 = mmio::read32(slot_base);
+        let rb_w2 = mmio::read32(slot_base + 0x08);
+        res.rw_ok = rb_w0 == sent_w0 && rb_w2 == sent_w2;
+
+        mmio::write32(slot_base + 0x04, 5u32 << 16);
+        res.gcmp128_bits = ((mmio::read32(slot_base + 0x04) >> 16) & 0x7) as u8;
+        mmio::write32(slot_base + 0x04, 6u32 << 16);
+        res.gcmp256_bits = ((mmio::read32(slot_base + 0x04) >> 16) & 0x7) as u8;
+
+        for (i, &word) in saved.iter().enumerate() {
+            mmio::write32(slot_base + (i as u32) * 4, word);
+        }
+    }
+    S_HW_CRYPTO_MUX.exit();
+
+    ptr::write(out, res);
+    true
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn openmac_hw_crypto_clear_key(slot: u8) {
     if (slot as usize) >= HW_CRYPTO_MAX_SLOTS {
