@@ -91,8 +91,12 @@ pub struct MeshFwdStats {
     pub tx_dropped_no_peer: u32,
     pub rx_delivered: u32,
     pub rx_decrypt_errors: u32,
+    pub rx_hw_ok: u32,
+    pub rx_sw_fallback: u32,
     pub rx_dup_dropped: u32,
     pub rx_ttl_dropped: u32,
+    pub tx_hw_encrypted: u32,
+    pub tx_sw_fallback: u32,
     pub fwd_tx: u32,
     pub fwd_ttl_dropped: u32,
     pub fwd_no_path: u32,
@@ -109,11 +113,19 @@ fn is_mcast_mac(mac: &MacAddr) -> bool {
     (mac[0] & 0x01) != 0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HwKeySlot {
+    Empty,
+    Pairwise(MacAddr),
+    OwnMgtk,
+    PeerMgtk(MacAddr),
+}
+
 pub struct MeshFwd {
     own_mesh_seqno: u32,
     pxu_seqno: u8,
     pub use_hw_crypto_for_mesh_data: bool,
-    hw_key_slots: [Option<MacAddr>; HW_CRYPTO_SLOTS],
+    hw_key_slots: [HwKeySlot; HW_CRYPTO_SLOTS],
     proxy_table: [MeshProxyEntry; MESH_FWD_MAX_PROXY_ENTRIES],
     local_proxies: [LocalProxyEntry; MESH_FWD_MAX_LOCAL_PROXIES],
     rmc: [RmcEntry; MESH_FWD_RMC_CACHE_SIZE],
@@ -130,7 +142,7 @@ impl MeshFwd {
             own_mesh_seqno: 0,
             pxu_seqno: 0,
             use_hw_crypto_for_mesh_data: false,
-            hw_key_slots: [None; HW_CRYPTO_SLOTS],
+            hw_key_slots: [HwKeySlot::Empty; HW_CRYPTO_SLOTS],
             proxy_table: [EMPTY_PROXY; MESH_FWD_MAX_PROXY_ENTRIES],
             local_proxies: [EMPTY_LOCAL; MESH_FWD_MAX_LOCAL_PROXIES],
             rmc: [EMPTY_RMC; MESH_FWD_RMC_CACHE_SIZE],
@@ -142,8 +154,12 @@ impl MeshFwd {
                 tx_dropped_no_peer: 0,
                 rx_delivered: 0,
                 rx_decrypt_errors: 0,
+                rx_hw_ok: 0,
+                rx_sw_fallback: 0,
                 rx_dup_dropped: 0,
                 rx_ttl_dropped: 0,
+                tx_hw_encrypted: 0,
+                tx_sw_fallback: 0,
                 fwd_tx: 0,
                 fwd_ttl_dropped: 0,
                 fwd_no_path: 0,
@@ -180,12 +196,62 @@ impl MeshFwd {
     pub fn hw_slot_for_peer(&self, peer_mac: &MacAddr) -> Option<u8> {
         self.hw_key_slots
             .iter()
-            .position(|s| *s == Some(*peer_mac))
+            .position(|s| *s == HwKeySlot::Pairwise(*peer_mac))
             .map(|i| i as u8)
     }
 
-    /// Allocates a hardware CCMP-128 key slot (`0..15`) when a peer reaches `ESTAB`.
-    /// Falls back transparently to software CCMP-128 if slots are exhausted or disabled.
+    pub fn hw_slot_for_own_mgtk(&self) -> Option<u8> {
+        self.hw_key_slots
+            .iter()
+            .position(|s| *s == HwKeySlot::OwnMgtk)
+            .map(|i| i as u8)
+    }
+
+    pub fn hw_slot_for_peer_mgtk(&self, peer_mac: &MacAddr) -> Option<u8> {
+        self.hw_key_slots
+            .iter()
+            .position(|s| *s == HwKeySlot::PeerMgtk(*peer_mac))
+            .map(|i| i as u8)
+    }
+
+    pub fn hw_slots_used(&self) -> usize {
+        self.hw_key_slots
+            .iter()
+            .filter(|s| **s != HwKeySlot::Empty)
+            .count()
+    }
+
+    fn install_or_refresh_slot<IO: MacBackendIo>(
+        &mut self,
+        target: HwKeySlot,
+        mac: &MacAddr,
+        key: &[u8; 16],
+        is_pairwise: bool,
+        io: &mut IO,
+    ) -> Option<u8> {
+        if let Some(existing) = self.hw_key_slots.iter().position(|s| *s == target) {
+            if io.hw_crypto_set_key(existing as u8, mac, KeyCipher::Ccmp128, key, is_pairwise) {
+                return Some(existing as u8);
+            }
+            self.hw_key_slots[existing] = HwKeySlot::Empty;
+            return None;
+        }
+        let free = self
+            .hw_key_slots
+            .iter()
+            .position(|s| *s == HwKeySlot::Empty)?;
+        if io.hw_crypto_set_key(free as u8, mac, KeyCipher::Ccmp128, key, is_pairwise) {
+            self.hw_key_slots[free] = target;
+            Some(free as u8)
+        } else {
+            None
+        }
+    }
+
+    /// Allocates hardware CCMP-128 key slots (`0..HW_CRYPTO_SLOTS`) when a peer reaches `ESTAB`.
+    /// Prioritises pairwise MTK (PTK), then own MGTK and peer MGTK (GTK) when
+    /// `use_hw_crypto_for_mesh_data` is enabled. Falls back transparently to software
+    /// CCMP-128 if slots are exhausted, disabled, or rejected by the backend.
     pub fn on_peer_estab<IO: MacBackendIo>(
         &mut self,
         peering: &MeshPeering,
@@ -199,43 +265,64 @@ impl MeshFwd {
         let Some(peer) = peering.find_peer(peer_mac) else {
             return;
         };
-        if !peer.has_mtk {
-            return;
-        }
-        if let Some(existing) = self.hw_slot_for_peer(peer_mac) {
-            if !io.hw_crypto_set_key(
-                existing,
+        if peer.has_mtk {
+            let _ = self.install_or_refresh_slot(
+                HwKeySlot::Pairwise(*peer_mac),
                 peer_mac,
-                KeyCipher::Ccmp128,
                 peer.mtk.as_bytes(),
                 true,
-            ) {
-                self.hw_key_slots[existing as usize] = None;
-            }
-            return;
+                io,
+            );
         }
-        if let Some(free) = self.hw_key_slots.iter().position(|s| s.is_none()) {
-            if io.hw_crypto_set_key(
-                free as u8,
-                peer_mac,
-                KeyCipher::Ccmp128,
-                peer.mtk.as_bytes(),
-                true,
-            ) {
-                self.hw_key_slots[free] = Some(*peer_mac);
+        if self.use_hw_crypto_for_mesh_data {
+            let _ = self.install_or_refresh_slot(
+                HwKeySlot::OwnMgtk,
+                &peering.cfg.own_mac,
+                peering.own_mgtk.as_bytes(),
+                false,
+                io,
+            );
+            if peer.has_peer_mgtk {
+                let _ = self.install_or_refresh_slot(
+                    HwKeySlot::PeerMgtk(*peer_mac),
+                    peer_mac,
+                    peer.peer_mgtk.as_bytes(),
+                    false,
+                    io,
+                );
             }
         }
     }
 
-    /// Releases hardware crypto slot and purges remote proxy entries on peer loss.
+    /// Releases hardware crypto slots (pairwise MTK and peer MGTK) and purges remote proxy entries on peer loss.
     pub fn on_peer_lost<IO: MacBackendIo>(&mut self, peer_mac: &MacAddr, io: &mut IO) {
         for (idx, slot) in self.hw_key_slots.iter_mut().enumerate() {
-            if *slot == Some(*peer_mac) {
+            if *slot == HwKeySlot::Pairwise(*peer_mac) || *slot == HwKeySlot::PeerMgtk(*peer_mac) {
                 io.hw_crypto_clear_key(idx as u8);
-                *slot = None;
+                *slot = HwKeySlot::Empty;
             }
         }
         self.proxy_purge_mesh_addr(peer_mac);
+    }
+
+    /// Releases the shared local MGTK hardware key slot (for example when no peers remain).
+    pub fn clear_own_mgtk_hw_key<IO: MacBackendIo>(&mut self, io: &mut IO) {
+        for (idx, slot) in self.hw_key_slots.iter_mut().enumerate() {
+            if *slot == HwKeySlot::OwnMgtk {
+                io.hw_crypto_clear_key(idx as u8);
+                *slot = HwKeySlot::Empty;
+            }
+        }
+    }
+
+    /// Releases all allocated hardware crypto key slots.
+    pub fn clear_all_hw_keys<IO: MacBackendIo>(&mut self, io: &mut IO) {
+        for (idx, slot) in self.hw_key_slots.iter_mut().enumerate() {
+            if *slot != HwKeySlot::Empty {
+                io.hw_crypto_clear_key(idx as u8);
+                *slot = HwKeySlot::Empty;
+            }
+        }
     }
 
     pub fn proxy_set(&mut self, ext_mac: &MacAddr, mesh_addr: &MacAddr, now_us: i64) -> bool {
@@ -675,6 +762,37 @@ impl MeshFwd {
             let Some(pn) = next_ccmp_pn(&mut peering.own_mgtk_tx_pn) else {
                 return false;
             };
+            let hw_slot = if self.use_hw_crypto_for_mesh_data {
+                self.hw_slot_for_own_mgtk()
+                    .filter(|&s| (s as usize) < HW_CRYPTO_SLOTS)
+            } else {
+                None
+            };
+            if let Some(slot) = hw_slot {
+                if let Ok(hw_len) = write_hw_ccmp_tx_frame(
+                    &mut tx_buf,
+                    &hdr,
+                    pn,
+                    peering.own_mgtk_key_id,
+                    &plain_body[..plain_len],
+                ) {
+                    if io
+                        .tx_80211(TxFrameRequest {
+                            payload: &tx_buf[..hw_len],
+                            rate: rate_dec.phy_rate,
+                            flags: flags | (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8),
+                            crypto_key_slot: slot,
+                            tid,
+                            tx_retries_limit: 7,
+                            tx_ctx: 0,
+                        })
+                        .is_ok()
+                    {
+                        self.stats.tx_hw_encrypted = self.stats.tx_hw_encrypted.saturating_add(1);
+                        return true;
+                    }
+                }
+            }
             let Ok(enc_len) = ccmp_encrypt_frame(
                 &peering.own_mgtk,
                 pn,
@@ -685,7 +803,7 @@ impl MeshFwd {
             ) else {
                 return false;
             };
-            return io
+            let ok = io
                 .tx_80211(TxFrameRequest {
                     payload: &tx_buf[..enc_len],
                     rate: rate_dec.phy_rate,
@@ -696,14 +814,24 @@ impl MeshFwd {
                     tx_ctx: 0,
                 })
                 .is_ok();
+            if ok && self.use_hw_crypto_for_mesh_data {
+                self.stats.tx_sw_fallback = self.stats.tx_sw_fallback.saturating_add(1);
+            }
+            return ok;
         }
 
         // Unicast 4-address Mesh Data: dynamic rate selection + A-MPDU batching
         let rate_dec = rates.select_rate(&ra, now_us);
-        let mut flags = ffi::sys::RS_TX_FLAG_REPORT_STATUS as u8;
-        if rate_dec.ht40 {
-            flags |= ffi::sys::RS_TX_FLAG_HT40 as u8;
-        }
+        let base_flags = {
+            let mut f = ffi::sys::RS_TX_FLAG_REPORT_STATUS as u8;
+            if rate_dec.ht40 {
+                f |= ffi::sys::RS_TX_FLAG_HT40 as u8;
+            }
+            f
+        };
+        let mut flags = base_flags;
+        let mut sw_fallback_ctx: Option<(crate::crypto::Key16, u64)> = None;
+        let mut used_hw = false;
 
         let (tx_len, crypto_key_slot) = if !peering.cfg.sae_enabled {
             tx_buf[..hdr_len].copy_from_slice(&hdr_buf[..hdr_len]);
@@ -712,6 +840,7 @@ impl MeshFwd {
         } else {
             let hw_slot = if self.use_hw_crypto_for_mesh_data {
                 self.hw_slot_for_peer(&ra)
+                    .filter(|&s| (s as usize) < HW_CRYPTO_SLOTS)
             } else {
                 None
             };
@@ -730,13 +859,26 @@ impl MeshFwd {
             };
 
             if let Some(slot) = hw_slot {
-                let Ok(hw_len) =
+                if let Ok(hw_len) =
                     write_hw_ccmp_tx_frame(&mut tx_buf, &hdr, pn, 0, &plain_body[..plain_len])
-                else {
-                    return false;
-                };
-                flags |= ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8;
-                (hw_len, slot)
+                {
+                    flags |= ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8;
+                    used_hw = true;
+                    sw_fallback_ctx = Some((key_copy, pn));
+                    (hw_len, slot)
+                } else {
+                    let Ok(enc_len) = ccmp_encrypt_frame(
+                        &key_copy,
+                        pn,
+                        0,
+                        &hdr_buf[..hdr_len],
+                        &plain_body[..plain_len],
+                        &mut tx_buf,
+                    ) else {
+                        return false;
+                    };
+                    (enc_len, RS_CRYPTO_KEY_SLOT_NONE_U8)
+                }
             } else {
                 let Ok(enc_len) = ccmp_encrypt_frame(
                     &key_copy,
@@ -761,17 +903,50 @@ impl MeshFwd {
             tx_retries_limit: 7,
             tx_ctx: 0,
         };
-        if let Some(b) = ba {
-            let ok = ampdu_tx
+        let ok = if let Some(b) = ba {
+            let sent = ampdu_tx
                 .submit_frame(b, io, ra, tid, true, req, now_us)
                 .is_ok();
             while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
                 let _ = send_compressed_bar(b, peer, peering.cfg.own_mac, bar_tid, io);
             }
-            ok
+            sent
+        } else if io.tx_80211(req).is_ok() {
+            true
+        } else if let Some((key_copy, pn)) = sw_fallback_ctx {
+            used_hw = false;
+            let Ok(enc_len) = ccmp_encrypt_frame(
+                &key_copy,
+                pn,
+                0,
+                &hdr_buf[..hdr_len],
+                &plain_body[..plain_len],
+                &mut tx_buf,
+            ) else {
+                return false;
+            };
+            io.tx_80211(TxFrameRequest {
+                payload: &tx_buf[..enc_len],
+                rate: rate_dec.phy_rate,
+                flags: base_flags,
+                crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
+                tid,
+                tx_retries_limit: 7,
+                tx_ctx: 0,
+            })
+            .is_ok()
         } else {
-            io.tx_80211(req).is_ok()
+            false
+        };
+
+        if ok && peering.cfg.sae_enabled {
+            if used_hw {
+                self.stats.tx_hw_encrypted = self.stats.tx_hw_encrypted.saturating_add(1);
+            } else if self.use_hw_crypto_for_mesh_data {
+                self.stats.tx_sw_fallback = self.stats.tx_sw_fallback.saturating_add(1);
+            }
         }
+        ok
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1002,20 +1177,31 @@ impl MeshFwd {
                 }
                 let mut chdr = [0u8; CCMP_HDR_LEN];
                 chdr.copy_from_slice(&frame[hdr_len..hdr_len + CCMP_HDR_LEN]);
-                let Ok((pn, _)) = ccmp_parse_hdr(&chdr) else {
+                let Ok((pn, key_id)) = ccmp_parse_hdr(&chdr) else {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                     return;
                 };
-                let replay = if is_ra_mcast {
-                    &mut rx_peer.peer_mgtk_rx_replay[tid as usize]
+                let (key_valid, replay) = if is_ra_mcast {
+                    (
+                        rx_peer.has_peer_mgtk && key_id == rx_peer.peer_mgtk_key_id,
+                        &mut rx_peer.peer_mgtk_rx_replay[tid as usize],
+                    )
                 } else {
-                    &mut rx_peer.rx_replay[tid as usize]
+                    (
+                        rx_peer.has_mtk && key_id == 0,
+                        &mut rx_peer.rx_replay[tid as usize],
+                    )
                 };
+                if !key_valid {
+                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    return;
+                }
                 if replay.check(pn).is_err() {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                     return;
                 }
                 replay.commit(pn);
+                self.stats.rx_hw_ok = self.stats.rx_hw_ok.saturating_add(1);
                 &frame[hdr_len + CCMP_HDR_LEN..frame.len() - CCMP_MIC_LEN]
             } else {
                 let (key, replay) = if is_ra_mcast {
@@ -1041,6 +1227,9 @@ impl MeshFwd {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                     return;
                 };
+                if hw_crypto_status == RxCryptoStatus::HwKeyMiss {
+                    self.stats.rx_sw_fallback = self.stats.rx_sw_fallback.saturating_add(1);
+                }
                 &plain_buf[..info.plain_len]
             }
         } else {
@@ -1158,10 +1347,19 @@ mod tests {
     use crate::mesh_peering::MeshPeeringConfig;
     use crate::types::{ChannelBandwidth, OperatingMode, RxFrameMeta};
 
+    struct TxRecord {
+        payload: std::vec::Vec<u8>,
+        flags: u8,
+        crypto_key_slot: u8,
+    }
+
     struct MockIo {
         tx: std::vec::Vec<std::vec::Vec<u8>>,
+        tx_records: std::vec::Vec<TxRecord>,
         rx_eth: std::vec::Vec<std::vec::Vec<u8>>,
-        hw_keys: [Option<MacAddr>; 16],
+        hw_keys: [Option<(MacAddr, bool)>; HW_CRYPTO_SLOTS],
+        allow_hw_crypto: bool,
+        fail_hw_tx: bool,
         seed: u64,
     }
 
@@ -1169,8 +1367,11 @@ mod tests {
         fn new() -> Self {
             Self {
                 tx: std::vec::Vec::new(),
+                tx_records: std::vec::Vec::new(),
                 rx_eth: std::vec::Vec::new(),
-                hw_keys: [None; 16],
+                hw_keys: [None; HW_CRYPTO_SLOTS],
+                allow_hw_crypto: true,
+                fail_hw_tx: false,
                 seed: 77,
             }
         }
@@ -1186,12 +1387,25 @@ mod tests {
             Ok(())
         }
         fn tx_80211(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+            if self.fail_hw_tx && (req.flags & (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8)) != 0 {
+                return Err(());
+            }
             self.tx.push(req.payload.to_vec());
+            self.tx_records.push(TxRecord {
+                payload: req.payload.to_vec(),
+                flags: req.flags,
+                crypto_key_slot: req.crypto_key_slot,
+            });
             Ok(())
         }
-        fn tx_ampdu_batch(&mut self, reqs: &[TxFrameRequest<'_>], _: u8, _: u8, _: u8, _: u32, _: usize) -> Result<(), ()> {
+        fn tx_ampdu_batch(&mut self, reqs: &[TxFrameRequest<'_>], _: u8, flags: u8, crypto_key_slot: u8, _: u32, _: usize) -> Result<(), ()> {
             for r in reqs {
                 self.tx.push(r.payload.to_vec());
+                self.tx_records.push(TxRecord {
+                    payload: r.payload.to_vec(),
+                    flags,
+                    crypto_key_slot,
+                });
             }
             Ok(())
         }
@@ -1207,12 +1421,17 @@ mod tests {
         fn filters_set_client(&mut self, _: u8, _: &MacAddr, _: &MacAddr) {}
         fn filters_set_ap(&mut self, _: u8, _: &MacAddr) {}
         fn filters_set_mesh(&mut self, _: u8, _: &MacAddr) {}
-        fn hw_crypto_set_key(&mut self, slot: u8, mac: &MacAddr, _: KeyCipher, _: &[u8; 16], _: bool) -> bool {
-            self.hw_keys[slot as usize] = Some(*mac);
+        fn hw_crypto_set_key(&mut self, slot: u8, mac: &MacAddr, _: KeyCipher, _: &[u8; 16], is_pairwise: bool) -> bool {
+            if !self.allow_hw_crypto || (slot as usize) >= HW_CRYPTO_SLOTS {
+                return false;
+            }
+            self.hw_keys[slot as usize] = Some((*mac, is_pairwise));
             true
         }
         fn hw_crypto_clear_key(&mut self, slot: u8) {
-            self.hw_keys[slot as usize] = None;
+            if (slot as usize) < HW_CRYPTO_SLOTS {
+                self.hw_keys[slot as usize] = None;
+            }
         }
         fn hw_ba_rx_setup(&mut self, _: &MacAddr, _: u8, _: u16, _: u8) -> bool { true }
         fn hw_ba_rx_teardown(&mut self, _: &MacAddr, _: u8) {}
@@ -1311,5 +1530,340 @@ mod tests {
         fb.tick(10_000 + MESH_FWD_PROXY_TIMEOUT_US + 1);
         assert_eq!(fb.proxy_lookup(&ext_mac, 10_000 + MESH_FWD_PROXY_TIMEOUT_US + 1), None);
         assert_eq!(fb.stats.proxy_expired, 1);
+    }
+
+    fn setup_sae_peering_pair() -> (MeshPeering, MeshPeering, MockIo, MockIo) {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let mut io_a = MockIo::new();
+        let mut io_b = MockIo::new();
+        io_a.seed = 111;
+        io_b.seed = 222;
+        let mut pa = MeshPeering::empty();
+        let mut pb = MeshPeering::empty();
+        for (p, mac, io) in [(&mut pa, mac_a, &mut io_a), (&mut pb, mac_b, &mut io_b)] {
+            let mut cfg = MeshPeeringConfig::default();
+            cfg.own_mac = mac;
+            cfg.sae_enabled = true;
+            cfg.h2e_enabled = true;
+            cfg.pmf_enabled = true;
+            cfg.mesh_id[..8].copy_from_slice(b"hw-ccmp!");
+            cfg.mesh_id_len = 8;
+            cfg.passphrase[..12].copy_from_slice(b"test-mesh-pw");
+            cfg.passphrase_len = 12;
+            p.init(cfg, 0, io);
+        }
+        let meta = RxFrameMeta {
+            rssi: -45, rate: 0x0B, mcs: 0, sig_mode: 0, cwb: false, sgi: false,
+            channel: 1, secondary_channel: 0, filter_match: 0, timestamp_us: 0,
+            hw_crypto: RxCryptoStatus::None,
+        };
+        let mut t = 1_000i64;
+        pb.send_beacon(t, &mut io_b);
+        for _ in 0..16 {
+            let from_b: std::vec::Vec<_> = io_b.tx.drain(..).collect();
+            for f in from_b {
+                if let Ok((h, hl)) = MacHeader::parse(&f) {
+                    pa.rx_mgmt_frame(&h, hl, &f, &f[hl..], &meta, t + 200, &mut io_a);
+                }
+            }
+            let from_a: std::vec::Vec<_> = io_a.tx.drain(..).collect();
+            for f in from_a {
+                if let Ok((h, hl)) = MacHeader::parse(&f) {
+                    pb.rx_mgmt_frame(&h, hl, &f, &f[hl..], &meta, t + 300, &mut io_b);
+                }
+            }
+            pa.tick(t + 400, &mut io_a);
+            pb.tick(t + 400, &mut io_b);
+            if pa.is_estab(&mac_b) && pb.is_estab(&mac_a) {
+                break;
+            }
+            t += 100_000;
+        }
+        io_a.tx_records.clear();
+        io_b.tx_records.clear();
+        assert!(pa.is_estab(&mac_b));
+        assert!(pb.is_estab(&mac_a));
+        (pa, pb, io_a, io_b)
+    }
+
+    fn build_synthetic_hw_ok_frame(
+        hdr: &MacHeader,
+        pn: u64,
+        key_id: u8,
+        payload: &[u8],
+    ) -> std::vec::Vec<u8> {
+        let mut body = [0u8; 96];
+        let blen = {
+            let mut w = BufWriter::new(&mut body);
+            MeshControl {
+                flags: MESH_CTRL_AE_NONE,
+                ae_mode: MESH_CTRL_AE_NONE,
+                ttl: 10,
+                seqno: pn as u32,
+                addr5: ZERO_MAC,
+                addr6: ZERO_MAC,
+            }
+            .write(&mut w)
+            .unwrap();
+            LlcSnap { ethertype: 0x0800 }.write(&mut w).unwrap();
+            w.write_bytes(payload).unwrap();
+            w.len()
+        };
+        let mut out = [0u8; 160];
+        let len = write_hw_ccmp_tx_frame(&mut out, hdr, pn, key_id, &body[..blen]).unwrap();
+        out[..len].to_vec()
+    }
+
+    #[test]
+    fn hw_ccmp_ptk_and_mgtk_offload_dispatch_and_slot_release() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let (mut pa, _pb, mut io_a, _io_b) = setup_sae_peering_pair();
+        let mut ha = MeshHwmp::empty();
+        ha.init(crate::mesh_hwmp::MeshRootMode::NonRoot, 5000, 0);
+        let mut fa = MeshFwd::empty();
+        fa.init(true);
+        let mut ra = PeerRateTable::new();
+        let mut aa = TxAmpduCollector::new();
+
+        fa.on_peer_estab(&pa, &mac_b, true, &mut io_a);
+        let ptk_slot = fa.hw_slot_for_peer(&mac_b).expect("pairwise MTK slot");
+        let own_mgtk_slot = fa.hw_slot_for_own_mgtk().expect("own MGTK slot");
+        let peer_mgtk_slot = fa.hw_slot_for_peer_mgtk(&mac_b).expect("peer MGTK slot");
+        assert_eq!(io_a.hw_keys[ptk_slot as usize], Some((mac_b, true)));
+        assert_eq!(io_a.hw_keys[own_mgtk_slot as usize], Some((mac_a, false)));
+        assert_eq!(io_a.hw_keys[peer_mgtk_slot as usize], Some((mac_b, false)));
+        assert_eq!(fa.hw_slots_used(), 3);
+
+        // Unicast 4-address TX uses HW offload with pairwise slot and key_id 0
+        let ctrl = MeshControl {
+            flags: MESH_CTRL_AE_NONE,
+            ae_mode: MESH_CTRL_AE_NONE,
+            ttl: 10,
+            seqno: 1,
+            addr5: ZERO_MAC,
+            addr6: ZERO_MAC,
+        };
+        assert!(fa.build_and_emit_mesh_data(
+            &mut pa, &mut ra, None, &mut aa, mac_b, mac_b, mac_a, &ctrl, 0x0800, b"hw-uc", 10_000, &mut io_a
+        ));
+        let uc = io_a.tx_records.pop().unwrap();
+        assert_ne!(uc.flags & (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
+        assert_eq!(uc.crypto_key_slot, ptk_slot);
+        let (uc_hdr, uc_hlen) = MacHeader::parse(&uc.payload).unwrap();
+        assert!(uc_hdr.protected_frame);
+        let mut uc_chdr = [0u8; CCMP_HDR_LEN];
+        uc_chdr.copy_from_slice(&uc.payload[uc_hlen..uc_hlen + CCMP_HDR_LEN]);
+        let (uc_pn, uc_kid) = ccmp_parse_hdr(&uc_chdr).unwrap();
+        assert_eq!(uc_kid, 0);
+        assert!(uc_pn >= 1);
+        assert_eq!(fa.stats.tx_hw_encrypted, 1);
+
+        // Multicast 3-address TX uses HW offload with own MGTK slot and own_mgtk_key_id
+        let mut mctrl = ctrl;
+        mctrl.seqno = 2;
+        assert!(fa.build_and_emit_mesh_data(
+            &mut pa, &mut ra, None, &mut aa, BROADCAST_MAC, BROADCAST_MAC, mac_a, &mctrl, 0x0800, b"hw-mc", 11_000, &mut io_a
+        ));
+        let mc = io_a.tx_records.pop().unwrap();
+        assert_ne!(mc.flags & (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
+        assert_eq!(mc.crypto_key_slot, own_mgtk_slot);
+        let (mc_hdr, mc_hlen) = MacHeader::parse(&mc.payload).unwrap();
+        assert!(mc_hdr.protected_frame);
+        let mut mc_chdr = [0u8; CCMP_HDR_LEN];
+        mc_chdr.copy_from_slice(&mc.payload[mc_hlen..mc_hlen + CCMP_HDR_LEN]);
+        let (mc_pn, mc_kid) = ccmp_parse_hdr(&mc_chdr).unwrap();
+        assert_eq!(mc_kid, pa.own_mgtk_key_id);
+        assert!(mc_pn >= 1);
+        assert_eq!(fa.stats.tx_hw_encrypted, 2);
+
+        // When backend rejects HW_ENCRYPT TX on multicast, falls back cleanly to SW CCMP
+        io_a.fail_hw_tx = true;
+        mctrl.seqno = 3;
+        assert!(fa.build_and_emit_mesh_data(
+            &mut pa, &mut ra, None, &mut aa, BROADCAST_MAC, BROADCAST_MAC, mac_a, &mctrl, 0x0800, b"sw-fb-mc", 12_000, &mut io_a
+        ));
+        let mc_fb = io_a.tx_records.pop().unwrap();
+        assert_eq!(mc_fb.flags & (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
+        assert_eq!(mc_fb.crypto_key_slot, RS_CRYPTO_KEY_SLOT_NONE_U8);
+        assert_eq!(fa.stats.tx_sw_fallback, 1);
+
+        // When backend rejects HW_ENCRYPT TX on unicast (direct path), falls back cleanly to SW CCMP
+        mctrl.seqno = 4;
+        assert!(fa.build_and_emit_mesh_data(
+            &mut pa, &mut ra, None, &mut aa, mac_b, mac_b, mac_a, &mctrl, 0x0800, b"sw-fb-uc", 13_000, &mut io_a
+        ));
+        let uc_fb = io_a.tx_records.pop().unwrap();
+        assert_eq!(uc_fb.flags & (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
+        assert_eq!(uc_fb.crypto_key_slot, RS_CRYPTO_KEY_SLOT_NONE_U8);
+        assert_eq!(fa.stats.tx_sw_fallback, 2);
+
+        // Peer loss clears pairwise MTK + peer MGTK, leaving own MGTK until cleared
+        fa.on_peer_lost(&mac_b, &mut io_a);
+        assert_eq!(fa.hw_slot_for_peer(&mac_b), None);
+        assert_eq!(fa.hw_slot_for_peer_mgtk(&mac_b), None);
+        assert_eq!(fa.hw_slot_for_own_mgtk(), Some(own_mgtk_slot));
+        assert_eq!(io_a.hw_keys[ptk_slot as usize], None);
+        assert_eq!(io_a.hw_keys[peer_mgtk_slot as usize], None);
+
+        fa.clear_own_mgtk_hw_key(&mut io_a);
+        assert_eq!(fa.hw_slot_for_own_mgtk(), None);
+        assert_eq!(io_a.hw_keys[own_mgtk_slot as usize], None);
+        assert_eq!(fa.hw_slots_used(), 0);
+    }
+
+    #[test]
+    fn hw_ccmp_rx_key_id_replay_and_sw_fallback_checks() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let (mut pa, mut pb, mut io_a, mut io_b) = setup_sae_peering_pair();
+        let mut ha = MeshHwmp::empty();
+        let mut hb = MeshHwmp::empty();
+        ha.init(crate::mesh_hwmp::MeshRootMode::NonRoot, 5000, 0);
+        hb.init(crate::mesh_hwmp::MeshRootMode::NonRoot, 5000, 0);
+        let mut fa = MeshFwd::empty();
+        let mut fb = MeshFwd::empty();
+        fa.init(true);
+        fb.init(true);
+        let mut ra = PeerRateTable::new();
+        let mut rb = PeerRateTable::new();
+        let mut aa = TxAmpduCollector::new();
+        let mut ab = TxAmpduCollector::new();
+
+        // Install keys with backend rejecting all HW slots -> pure SW fallback on TX
+        io_a.allow_hw_crypto = false;
+        fa.on_peer_estab(&pa, &mac_b, true, &mut io_a);
+        assert_eq!(fa.hw_slots_used(), 0);
+
+        let ctrl = MeshControl {
+            flags: MESH_CTRL_AE_NONE,
+            ae_mode: MESH_CTRL_AE_NONE,
+            ttl: 10,
+            seqno: 100,
+            addr5: ZERO_MAC,
+            addr6: ZERO_MAC,
+        };
+        assert!(fa.build_and_emit_mesh_data(
+            &mut pa, &mut ra, None, &mut aa, mac_b, mac_b, mac_a, &ctrl, 0x0800, b"sw-only", 20_000, &mut io_a
+        ));
+        let sw_rec = io_a.tx_records.pop().unwrap();
+        assert_eq!(sw_rec.flags & (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
+        assert_eq!(sw_rec.crypto_key_slot, RS_CRYPTO_KEY_SLOT_NONE_U8);
+        assert_eq!(fa.stats.tx_sw_fallback, 1);
+
+        // RX with HwKeyMiss falls back cleanly to SW CCMP decrypt and verifies MIC/PN
+        fb.rx_data_frame(
+            &mut pb, &mut hb, &mut rb, None, &mut ab, &sw_rec.payload,
+            RxCryptoStatus::HwKeyMiss, 21_000, &mut io_b,
+        );
+        assert_eq!(fb.stats.rx_sw_fallback, 1);
+        assert_eq!(fb.stats.rx_delivered, 1);
+        assert_eq!(&io_b.rx_eth[0][14..], b"sw-only");
+
+        // Replaying the exact same frame on HwKeyMiss must fail replay check
+        fb.rx_data_frame(
+            &mut pb, &mut hb, &mut rb, None, &mut ab, &sw_rec.payload,
+            RxCryptoStatus::HwKeyMiss, 22_000, &mut io_b,
+        );
+        assert_eq!(fb.stats.rx_decrypt_errors, 1);
+        assert_eq!(fb.stats.rx_delivered, 1);
+
+        // Unicast HW_OK with wrong key_id (1 instead of 0) must be rejected
+        let uc_hdr = MacHeader::data_4addr(
+            Some(QOS_MESH_CTRL_PRESENT), mac_b, mac_a, mac_b, mac_a, 10,
+        );
+        let bad_uc_kid = build_synthetic_hw_ok_frame(&uc_hdr, 50, 1, b"bad-kid");
+        fb.rx_data_frame(
+            &mut pb, &mut hb, &mut rb, None, &mut ab, &bad_uc_kid,
+            RxCryptoStatus::HwOk, 23_000, &mut io_b,
+        );
+        assert_eq!(fb.stats.rx_decrypt_errors, 2);
+        assert_eq!(fb.stats.rx_hw_ok, 0);
+
+        // Valid unicast HW_OK with key_id 0 and monotonic PN succeeds
+        let good_uc = build_synthetic_hw_ok_frame(&uc_hdr, 51, 0, b"good-uc");
+        fb.rx_data_frame(
+            &mut pb, &mut hb, &mut rb, None, &mut ab, &good_uc,
+            RxCryptoStatus::HwOk, 24_000, &mut io_b,
+        );
+        assert_eq!(fb.stats.rx_hw_ok, 1);
+        assert_eq!(fb.stats.rx_delivered, 2);
+        assert_eq!(&io_b.rx_eth[1][14..], b"good-uc");
+
+        // Replayed unicast HW_OK PN must be rejected
+        let replay_uc = build_synthetic_hw_ok_frame(&uc_hdr, 51, 0, b"replay");
+        fb.rx_data_frame(
+            &mut pb, &mut hb, &mut rb, None, &mut ab, &replay_uc,
+            RxCryptoStatus::HwOk, 25_000, &mut io_b,
+        );
+        assert_eq!(fb.stats.rx_decrypt_errors, 3);
+        assert_eq!(fb.stats.rx_hw_ok, 1);
+
+        // Multicast HW_OK with wrong key_id (0 instead of peer_mgtk_key_id=1) must be rejected
+        let mc_hdr = MacHeader::data_3addr(
+            Some(0), false, true, BROADCAST_MAC, mac_a, mac_a, 11,
+        );
+        let mut mc_hdr_mesh = mc_hdr;
+        if let Some(ref mut q) = mc_hdr_mesh.qos_ctrl {
+            *q |= QOS_MESH_CTRL_PRESENT;
+        }
+        let bad_mc_kid = build_synthetic_hw_ok_frame(&mc_hdr_mesh, 60, 0, b"bad-mc");
+        fb.rx_data_frame(
+            &mut pb, &mut hb, &mut rb, None, &mut ab, &bad_mc_kid,
+            RxCryptoStatus::HwOk, 26_000, &mut io_b,
+        );
+        assert_eq!(fb.stats.rx_decrypt_errors, 4);
+
+        // Valid multicast HW_OK with matching peer_mgtk_key_id=1 succeeds
+        let good_mc = build_synthetic_hw_ok_frame(&mc_hdr_mesh, 61, 1, b"good-mc");
+        fb.rx_data_frame(
+            &mut pb, &mut hb, &mut rb, None, &mut ab, &good_mc,
+            RxCryptoStatus::HwOk, 27_000, &mut io_b,
+        );
+        assert_eq!(fb.stats.rx_hw_ok, 2);
+        assert_eq!(fb.stats.rx_delivered, 3);
+        assert_eq!(&io_b.rx_eth[2][14..], b"good-mc");
+    }
+
+    #[test]
+    fn hw_slot_exhaustion_falls_back_gracefully() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let (mut pa, _pb, mut io_a, _io_b) = setup_sae_peering_pair();
+        let mut fa = MeshFwd::empty();
+        fa.init(true);
+        let mut ra = PeerRateTable::new();
+        let mut aa = TxAmpduCollector::new();
+
+        // Fill all HW_CRYPTO_SLOTS with synthetic pairwise entries
+        for i in 0..HW_CRYPTO_SLOTS {
+            let fake = [0x02, 0xFE, 0x00, 0x00, 0x00, i as u8];
+            fa.hw_key_slots[i] = HwKeySlot::Pairwise(fake);
+        }
+        assert_eq!(fa.hw_slots_used(), HW_CRYPTO_SLOTS);
+
+        // Peer establishment must not overwrite existing slots or panic
+        fa.on_peer_estab(&pa, &mac_b, true, &mut io_a);
+        assert_eq!(fa.hw_slot_for_peer(&mac_b), None);
+        assert_eq!(fa.hw_slot_for_own_mgtk(), None);
+        assert_eq!(fa.hw_slots_used(), HW_CRYPTO_SLOTS);
+
+        // TX to mac_b falls back cleanly to SW CCMP-128
+        let ctrl = MeshControl {
+            flags: MESH_CTRL_AE_NONE,
+            ae_mode: MESH_CTRL_AE_NONE,
+            ttl: 10,
+            seqno: 500,
+            addr5: ZERO_MAC,
+            addr6: ZERO_MAC,
+        };
+        assert!(fa.build_and_emit_mesh_data(
+            &mut pa, &mut ra, None, &mut aa, mac_b, mac_b, mac_a, &ctrl, 0x0800, b"slot-full", 30_000, &mut io_a
+        ));
+        let rec = io_a.tx_records.pop().unwrap();
+        assert_eq!(rec.flags & (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
+        assert_eq!(rec.crypto_key_slot, RS_CRYPTO_KEY_SLOT_NONE_U8);
+        assert_eq!(fa.stats.tx_sw_fallback, 1);
     }
 }

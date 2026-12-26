@@ -493,6 +493,9 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                 PeeringEvent::PeerLost { peer_mac } => {
                     self.hwmp.on_peer_lost(&mut self.peering, &peer_mac, io);
                     self.fwd.on_peer_lost(&peer_mac, io);
+                    if self.peering.estab_count() == 0 {
+                        self.fwd.clear_own_mgtk_hw_key(io);
+                    }
                     self.rates.remove_peer(&peer_mac);
                     self.ba.remove_peer(&peer_mac);
                     self.ampdu_tx.remove_peer(&peer_mac);
