@@ -22,6 +22,7 @@ members = [
     "rust/openmac-droneid",
     "rust/openmac-awdl",
     "rust/openmac-counting",
+    "rust/openmac-nan",
     "rust/openmac-wifi",
     "rust/openmac-async",
     "rust/openmac-p2p",
