@@ -1,0 +1,15 @@
+[package]
+name = "openmac-ftm"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room no_std IEEE 802.11mc Fine Timing Measurement (FTM / Wi-Fi RTT) foundations with 802.11az parameter hooks"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+
+[dependencies]
