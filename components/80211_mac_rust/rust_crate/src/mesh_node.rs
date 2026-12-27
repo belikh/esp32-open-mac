@@ -43,6 +43,7 @@ pub struct MeshConfig {
     pub bandwidth: ChannelBandwidth,
     pub ht_enabled: bool,
     pub ampdu_enabled: bool,
+    pub rx_ampdu_enabled: bool,
     pub hw_crypto_enabled: bool,
     pub hw_crypto_mesh_data: bool,
     pub sae_enabled: bool,
@@ -74,6 +75,7 @@ impl Default for MeshConfig {
             bandwidth: ChannelBandwidth::Bw20,
             ht_enabled: true,
             ampdu_enabled: true,
+            rx_ampdu_enabled: true,
             hw_crypto_enabled: true,
             hw_crypto_mesh_data: false,
             sae_enabled: true,
@@ -101,6 +103,7 @@ impl From<&OpenMacConfig> for MeshConfig {
             bandwidth: c.bandwidth,
             ht_enabled: c.ht_enabled,
             ampdu_enabled: c.ampdu_enabled,
+            rx_ampdu_enabled: c.ampdu_enabled,
             hw_crypto_enabled: c.hw_crypto_enabled,
             hw_crypto_mesh_data: false,
             sae_enabled: c.mesh_sae_enable,
@@ -207,6 +210,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                 bandwidth: ChannelBandwidth::Bw20,
                 ht_enabled: true,
                 ampdu_enabled: true,
+                rx_ampdu_enabled: true,
                 hw_crypto_enabled: true,
                 hw_crypto_mesh_data: false,
                 sae_enabled: true,
@@ -402,9 +406,9 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                 starting_seq_ctrl,
             } => {
                 let (_, immediate_ba, tid, win_size) = decode_ba_param_set(ba_param_set);
-                if !self.cfg.ampdu_enabled {
-                    // Decline incoming ADDBA when A-MPDU aggregation is disabled so the
-                    // mesh peer uses HT single-MPDU SIFS Auto-ACK without arming HW RX BA.
+                if !self.cfg.ampdu_enabled || !self.cfg.rx_ampdu_enabled {
+                    // Keep incoming aggregation disabled independently of our TX A-MPDU
+                    // capability so affected multi-VIF RX Block Ack hardware is not armed.
                     let seq = self.peering.next_seq_num();
                     let resp_act = BlockAckAction::AddbaResp {
                         dialog_token,
@@ -1741,15 +1745,17 @@ mod tests {
     }
 
     #[test]
-    fn mesh_ampdu_disabled_declines_addba_without_installing_ba_or_hw_rx_ba() {
+    fn mesh_rx_ampdu_disabled_declines_addba_while_tx_ampdu_stays_enabled() {
         let mac0 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x31];
         let mac1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x32];
         let mut cfg0 = make_mesh_cfg(false, MeshRootMode::NonRoot);
         cfg0.ht_enabled = true;
-        cfg0.ampdu_enabled = false;
+        cfg0.ampdu_enabled = true;
+        cfg0.rx_ampdu_enabled = false;
         let mut cfg1 = make_mesh_cfg(false, MeshRootMode::NonRoot);
         cfg1.ht_enabled = true;
-        cfg1.ampdu_enabled = false;
+        cfg1.ampdu_enabled = true;
+        cfg1.rx_ampdu_enabled = false;
 
         let mut nodes = [MeshNode::empty(), MeshNode::empty()];
         let mut ios = [SimIo::new(mac0, 101), SimIo::new(mac1, 102)];
@@ -1764,7 +1770,7 @@ mod tests {
             t += 120_000;
         }
         assert!(nodes[0].peering.is_estab(&mac1));
-        assert_eq!(nodes[0].stats().addba_tx, 0);
+        assert!(nodes[0].stats().addba_tx > 0);
         assert!(ios[0].ba_rx_active.is_empty());
         ios[0].tx_queue.clear();
 

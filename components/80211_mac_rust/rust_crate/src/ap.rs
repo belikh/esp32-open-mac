@@ -126,6 +126,7 @@ pub struct ApConfig {
     pub bandwidth: ChannelBandwidth,
     pub ht_enabled: bool,
     pub ampdu_enabled: bool,
+    pub rx_ampdu_enabled: bool,
     pub hw_crypto_enabled: bool,
     pub ba_win_size: u8,
     pub link_fail_threshold: u8,
@@ -156,6 +157,7 @@ impl Default for ApConfig {
             bandwidth: ChannelBandwidth::Bw20,
             ht_enabled: true,
             ampdu_enabled: true,
+            rx_ampdu_enabled: true,
             hw_crypto_enabled: true,
             ba_win_size: 8,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
@@ -186,6 +188,7 @@ impl ApConfig {
             bandwidth: c.bandwidth,
             ht_enabled: c.ht_enabled,
             ampdu_enabled: c.ampdu_enabled,
+            rx_ampdu_enabled: c.ampdu_enabled,
             hw_crypto_enabled: c.hw_crypto_enabled,
             ba_win_size: 8,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
@@ -425,6 +428,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 bandwidth: ChannelBandwidth::Bw20,
                 ht_enabled: true,
                 ampdu_enabled: true,
+                rx_ampdu_enabled: true,
                 hw_crypto_enabled: true,
                 ba_win_size: 8,
                 link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
@@ -2162,9 +2166,9 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 starting_seq_ctrl,
             } => {
                 let (_, immediate_ba, tid, win_size) = decode_ba_param_set(ba_param_set);
-                if !self.cfg.ampdu_enabled {
-                    // Decline incoming ADDBA when A-MPDU aggregation is disabled so the
-                    // client uses HT single-MPDU SIFS Auto-ACK without arming HW RX BA.
+                if !self.cfg.ampdu_enabled || !self.cfg.rx_ampdu_enabled {
+                    // Keep incoming aggregation disabled independently of our TX A-MPDU
+                    // capability so affected multi-VIF RX Block Ack hardware is not armed.
                     let seq = self.clients[idx].next_mgmt_seq();
                     let resp_act = BlockAckAction::AddbaResp {
                         dialog_token,
@@ -3715,7 +3719,7 @@ mod tests {
     }
 
     #[test]
-    fn ap_ampdu_disabled_declines_addba_without_installing_ba_or_hw_rx_ba() {
+    fn ap_rx_ampdu_disabled_declines_addba_without_disabling_tx_ampdu() {
         let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x0B];
         let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x0B];
         let mut cfg = ApConfig::default();
@@ -3723,8 +3727,9 @@ mod tests {
         cfg.hw_filter_slot = 1;
         cfg.auth_mode = AuthMode::Open;
         cfg.ht_enabled = true;
-        cfg.ampdu_enabled = false;
-        cfg.ssid[..9].copy_from_slice(b"no-ampdu!");
+        cfg.ampdu_enabled = true;
+        cfg.rx_ampdu_enabled = false;
+        cfg.ssid[..9].copy_from_slice(b"rx-no-ba!");
         cfg.ssid_len = 9;
 
         let mut ap = ApNode::new(cfg);
@@ -3732,7 +3737,7 @@ mod tests {
         assert!(ap.start(1_000, &mut io));
         io.tx_queue.clear();
 
-        // Authorize an HT-capable client: must NOT initiate outgoing ADDBA when ampdu_enabled == false.
+        // TX aggregation remains enabled and negotiates an outgoing Block Ack agreement.
         ap.core.clients[0].in_use = true;
         ap.core.clients[0].mac = sta_mac;
         ap.core.clients[0].aid = 1;
@@ -3744,10 +3749,11 @@ mod tests {
         };
         ap.core
             .authorize_client(0, 1_200, &mut io, &mut ap.rates, &mut ap.ba);
-        assert_eq!(ap.core.stats.addba_tx, 0);
-        assert!(io.tx_queue.is_empty());
+        assert_eq!(ap.core.stats.addba_tx, 1);
+        assert_eq!(io.tx_queue.len(), 1);
+        io.tx_queue.clear();
 
-        // Incoming ADDBA Request must be declined (status 37) without calling hw_ba_rx_setup_vif.
+        // RX aggregation remains declined (status 37) without arming hardware RX BA.
         let mut addba_buf = [0u8; 64];
         let addba_len = {
             let mut w = BufWriter::new(&mut addba_buf);

@@ -268,14 +268,9 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
         // (`rx_state == 0` with raw ciphertext intact). Both 4-addr mesh and
         // 2-addr SoftAP therefore use deterministic software CCMP-128.
         acfg.hw_crypto_enabled = false;
-        // Force HT20 MCS0-7 single-MPDU mode (`ht_enabled` preserved, `ampdu_enabled = false`):
-        // `filters_set_mesh_mode` keeps `WIFI_RX_SNIFFER_CTRL` bit 15 enabled for 4-addr mesh
-        // frames, which conflicts with ESP32-S3's 2-VIF `WIFI_MAC_RX_AGG_CTRL` hardware RX
-        // BlockAck engine under concurrent Mesh + SoftAP traffic. Keeping `ht_enabled = true`
-        // with `ampdu_enabled = false` uses HT20 MCS0-7 rates (65 / 72.2 Mbps + Short GI) with
-        // deterministic hardware SIFS Auto-ACK (`WIFI_MAC_ADDR_ACK_ENABLE_SLOT_0/1`),
-        // eliminating 2-VIF HW BA wedges, `BA_WAIT` `slot_err` stalls, and RX BA reorder stalls.
-        acfg.ampdu_enabled = false;
+        // Preserve TX A-MPDU for throughput, but never negotiate RX Block Ack while the
+        // Mesh+AP RX sniffer filter can wedge the ESP32-S3 dual-VIF RX BA engine.
+        acfg.rx_ampdu_enabled = false;
         // Shorten SoftAP beacon period to 40 TU (40.96 ms) in MeshAp so Android clients
         // entering 802.11 power-save (`PM=1`) wake on TIM PVB in ~41 ms instead of ~102 ms.
         acfg.beacon_interval_tu = 40;
@@ -288,10 +283,9 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
         let mut mcfg = MeshConfig::from(cfg);
         mcfg.hw_crypto_enabled = false;
         mcfg.hw_crypto_mesh_data = false;
-        // Force HT20 MCS0-7 single-MPDU mode (`ht_enabled` preserved, `ampdu_enabled = false`)
-        // to avoid 2-VIF `WIFI_MAC_RX_AGG_CTRL` + `WIFI_RX_SNIFFER_CTRL` bit 15 RX BA wedges
-        // and `BA_WAIT` `slot_err` stalls while retaining HT20 MCS0-7 rates with SIFS Auto-ACK.
-        mcfg.ampdu_enabled = false;
+        // Preserve outgoing A-MPDU aggregation while refusing incoming Block Ack agreements;
+        // this avoids arming the dual-VIF RX BA engine that wedges with the mesh RX filter.
+        mcfg.rx_ampdu_enabled = false;
         mcfg
     }
 
@@ -1181,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn ap_hw_crypto_disabled_ht_preserved_ampdu_forced_off_and_ba_rx_vif_forwarding() {
+    fn mesh_ap_keeps_tx_ampdu_and_disables_rx_ampdu_and_hw_crypto() {
         let ap_mac: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
         let sta_mac: MacAddr = [0x02, 0x55, 0x66, 0x77, 0x88, 0x01];
 
@@ -1193,13 +1187,15 @@ mod tests {
         let mcfg = MeshApStack::<MockIo>::build_mesh_cfg(&cfg);
         assert!(!acfg.hw_crypto_enabled);
         assert!(acfg.ht_enabled);
-        assert!(!acfg.ampdu_enabled);
+        assert!(acfg.ampdu_enabled);
+        assert!(!acfg.rx_ampdu_enabled);
         assert_eq!(acfg.beacon_interval_tu, 40);
         assert_eq!(acfg.hw_filter_slot, 1);
         assert!(!mcfg.hw_crypto_enabled);
         assert!(!mcfg.hw_crypto_mesh_data);
         assert!(mcfg.ht_enabled);
-        assert!(!mcfg.ampdu_enabled);
+        assert!(mcfg.ampdu_enabled);
+        assert!(!mcfg.rx_ampdu_enabled);
 
         let mut io = MockIo::new(11);
         let mut cap = BridgeCapture::new();
