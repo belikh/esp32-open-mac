@@ -10,9 +10,9 @@ use crate::ffi;
 use crate::frame::{
     ccmp_parse_hdr, write_hw_ccmp_tx_frame, BufReader, BufWriter, LlcSnap, MacHeader,
     MeshActionFrame, MeshControl, PxuIe, PxucIe, ACTION_CAT_MESH, ACTION_MESH_PROXY_UPDATE,
-    ACTION_MESH_PROXY_UPDATE_CONFIRM, CCMP_HDR_LEN, CCMP_MIC_LEN, FC_STYPE_ACTION,
+    ACTION_MESH_PROXY_UPDATE_CONFIRM, CCMP_HDR_LEN, CCMP_MIC_LEN, ETHERTYPE_PAE, FC_STYPE_ACTION,
     FC_STYPE_DATA, FC_STYPE_QOS_DATA, MESH_CTRL_AE_1ADDR, MESH_CTRL_AE_2ADDR, MESH_CTRL_AE_NONE,
-    PXU_FLAG_DELETE, PXU_MAX_ADDRS, QOS_MESH_CTRL_PRESENT, QOS_TID_MASK,
+    PXU_FLAG_DELETE, PXU_MAX_ADDRS, QOS_AMSDU_PRESENT, QOS_MESH_CTRL_PRESENT, QOS_TID_MASK,
 };
 use crate::mesh_hwmp::{MeshHwmp, PendingPacket};
 use crate::mesh_peering::{MeshPeering, MpmState};
@@ -29,6 +29,98 @@ pub const MESH_FWD_DEFAULT_TTL: u8 = 31;
 pub const MESH_FWD_PROXY_TIMEOUT_US: i64 = 300_000_000;
 pub const MESH_FWD_MAX_PAYLOAD_LEN: usize = 1520;
 pub const HW_CRYPTO_SLOTS: usize = 16;
+const PN_WINDOW_PEER_SLOTS: usize = 16;
+const PN_WINDOW_TIDS: usize = 8;
+const MESH_UNICAST_DATA_TX_RETRIES: u8 = 10;
+const MESH_RX_PLAIN_BUF_LEN: usize = 3904;
+const FRAGATTACKS_RFC1042_DA: MacAddr = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00];
+
+/// 64-PN sliding replay window for CCMP-128 RX.
+///
+/// Accepts strictly newer PNs as well as out-of-order PNs within 64 packets of
+/// `max_pn` that have not yet been accepted, preventing false replay/decrypt
+/// errors under 802.11n A-MPDU / BlockAck reordering. `bitmap == 0` encodes an
+/// uninitialised window (committing any PN sets bit 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PnReplayWindow {
+    max_pn: u64,
+    bitmap: u64,
+}
+
+impl PnReplayWindow {
+    const fn empty() -> Self {
+        Self {
+            max_pn: 0,
+            bitmap: 0,
+        }
+    }
+
+    fn sync_from_counter(&mut self, last_pn: Option<u64>) {
+        match last_pn {
+            None => *self = Self::empty(),
+            Some(pn) if self.bitmap == 0 => {
+                self.max_pn = pn;
+                self.bitmap = 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn check(&self, pn: u64) -> bool {
+        if self.bitmap == 0 {
+            return true;
+        }
+        if pn > self.max_pn {
+            return true;
+        }
+        let diff = self.max_pn - pn;
+        if diff >= 64 {
+            return false;
+        }
+        (self.bitmap & (1u64 << diff)) == 0
+    }
+
+    fn commit(&mut self, pn: u64) {
+        if self.bitmap == 0 {
+            self.max_pn = pn;
+            self.bitmap = 1;
+            return;
+        }
+        if pn > self.max_pn {
+            let shift = pn - self.max_pn;
+            self.bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.max_pn = pn;
+        } else {
+            let diff = self.max_pn - pn;
+            if diff < 64 {
+                self.bitmap |= 1u64 << diff;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeerPnWindows {
+    in_use: bool,
+    mac: MacAddr,
+    uc: [PnReplayWindow; PN_WINDOW_TIDS],
+    mc: [PnReplayWindow; PN_WINDOW_TIDS],
+}
+
+impl PeerPnWindows {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            mac: ZERO_MAC,
+            uc: [PnReplayWindow::empty(); PN_WINDOW_TIDS],
+            mc: [PnReplayWindow::empty(); PN_WINDOW_TIDS],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MeshProxyEntry {
@@ -113,6 +205,7 @@ fn is_mcast_mac(mac: &MacAddr) -> bool {
     (mac[0] & 0x01) != 0
 }
 
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HwKeySlot {
     Empty,
@@ -126,10 +219,12 @@ pub struct MeshFwd {
     pxu_seqno: u8,
     pub use_hw_crypto_for_mesh_data: bool,
     hw_key_slots: [HwKeySlot; HW_CRYPTO_SLOTS],
+    pn_windows: [PeerPnWindows; PN_WINDOW_PEER_SLOTS],
     proxy_table: [MeshProxyEntry; MESH_FWD_MAX_PROXY_ENTRIES],
     local_proxies: [LocalProxyEntry; MESH_FWD_MAX_LOCAL_PROXIES],
     rmc: [RmcEntry; MESH_FWD_RMC_CACHE_SIZE],
     rmc_head: usize,
+    rx_plain_buf: [u8; MESH_RX_PLAIN_BUF_LEN],
     pub stats: MeshFwdStats,
 }
 
@@ -138,15 +233,18 @@ impl MeshFwd {
         const EMPTY_PROXY: MeshProxyEntry = MeshProxyEntry::empty();
         const EMPTY_LOCAL: LocalProxyEntry = LocalProxyEntry::empty();
         const EMPTY_RMC: RmcEntry = RmcEntry::empty();
+        const EMPTY_PN_WIN: PeerPnWindows = PeerPnWindows::empty();
         Self {
             own_mesh_seqno: 0,
             pxu_seqno: 0,
             use_hw_crypto_for_mesh_data: false,
             hw_key_slots: [HwKeySlot::Empty; HW_CRYPTO_SLOTS],
+            pn_windows: [EMPTY_PN_WIN; PN_WINDOW_PEER_SLOTS],
             proxy_table: [EMPTY_PROXY; MESH_FWD_MAX_PROXY_ENTRIES],
             local_proxies: [EMPTY_LOCAL; MESH_FWD_MAX_LOCAL_PROXIES],
             rmc: [EMPTY_RMC; MESH_FWD_RMC_CACHE_SIZE],
             rmc_head: 0,
+            rx_plain_buf: [0u8; MESH_RX_PLAIN_BUF_LEN],
             stats: MeshFwdStats {
                 tx_unicast: 0,
                 tx_multicast: 0,
@@ -174,8 +272,26 @@ impl MeshFwd {
     }
 
     pub fn init(&mut self, use_hw_crypto_for_mesh_data: bool) {
-        *self = Self::empty();
+        // Reset fields in-place so `rust_mac_task` never constructs a multi-KiB
+        // `MeshFwd` temporary on its stack.
+        self.own_mesh_seqno = 0;
+        self.pxu_seqno = 0;
         self.use_hw_crypto_for_mesh_data = use_hw_crypto_for_mesh_data;
+        self.hw_key_slots.fill(HwKeySlot::Empty);
+        for s in &mut self.pn_windows {
+            *s = PeerPnWindows::empty();
+        }
+        for e in &mut self.proxy_table {
+            *e = MeshProxyEntry::empty();
+        }
+        for e in &mut self.local_proxies {
+            *e = LocalProxyEntry::empty();
+        }
+        for e in &mut self.rmc {
+            *e = RmcEntry::empty();
+        }
+        self.rmc_head = 0;
+        self.stats = MeshFwdStats::default();
     }
 
     fn rmc_check_and_insert(&mut self, orig_addr: &MacAddr, seqno: u32) -> bool {
@@ -253,6 +369,58 @@ impl MeshFwd {
     /// Prioritises pairwise MTK (PTK), then own MGTK and peer MGTK (GTK) when
     /// `use_hw_crypto_for_mesh_data` is enabled. Falls back transparently to software
     /// CCMP-128 if slots are exhausted, disabled, or rejected by the backend.
+    fn rmc_purge_orig(&mut self, orig_addr: &MacAddr) {
+        for e in &mut self.rmc {
+            if e.valid && e.orig_addr == *orig_addr {
+                *e = RmcEntry::empty();
+            }
+        }
+    }
+
+    fn reset_peer_pn_windows(&mut self, peer_mac: &MacAddr) {
+        for slot in &mut self.pn_windows {
+            if slot.in_use && slot.mac == *peer_mac {
+                *slot = PeerPnWindows::empty();
+            }
+        }
+    }
+
+    fn pn_window_mut(
+        &mut self,
+        peer_mac: &MacAddr,
+        is_mcast: bool,
+        tid: u8,
+    ) -> Option<&mut PnReplayWindow> {
+        let tid_idx = tid as usize;
+        if tid_idx >= PN_WINDOW_TIDS {
+            return None;
+        }
+        let mut free_idx: Option<usize> = None;
+        for (i, slot) in self.pn_windows.iter().enumerate() {
+            if slot.in_use {
+                if slot.mac == *peer_mac {
+                    let s = &mut self.pn_windows[i];
+                    return Some(if is_mcast {
+                        &mut s.mc[tid_idx]
+                    } else {
+                        &mut s.uc[tid_idx]
+                    });
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(i);
+            }
+        }
+        let idx = free_idx?;
+        self.pn_windows[idx] = PeerPnWindows::empty();
+        self.pn_windows[idx].in_use = true;
+        self.pn_windows[idx].mac = *peer_mac;
+        Some(if is_mcast {
+            &mut self.pn_windows[idx].mc[tid_idx]
+        } else {
+            &mut self.pn_windows[idx].uc[tid_idx]
+        })
+    }
+
     pub fn on_peer_estab<IO: MacBackendIo>(
         &mut self,
         peering: &MeshPeering,
@@ -260,6 +428,8 @@ impl MeshFwd {
         hw_crypto_enabled: bool,
         io: &mut IO,
     ) {
+        self.reset_peer_pn_windows(peer_mac);
+        self.rmc_purge_orig(peer_mac);
         if !hw_crypto_enabled || !peering.cfg.sae_enabled {
             return;
         }
@@ -297,6 +467,8 @@ impl MeshFwd {
 
     /// Releases hardware crypto slots (pairwise MTK and peer MGTK) and purges remote proxy entries on peer loss.
     pub fn on_peer_lost<IO: MacBackendIo>(&mut self, peer_mac: &MacAddr, io: &mut IO) {
+        self.reset_peer_pn_windows(peer_mac);
+        self.rmc_purge_orig(peer_mac);
         for (idx, slot) in self.hw_key_slots.iter_mut().enumerate() {
             if *slot == HwKeySlot::Pairwise(*peer_mac) || *slot == HwKeySlot::PeerMgtk(*peer_mac) {
                 io.hw_crypto_clear_key(idx as u8);
@@ -408,7 +580,7 @@ impl MeshFwd {
         count
     }
 
-    fn learn_local_proxy(&mut self, ext_mac: &MacAddr, now_us: i64) -> bool {
+    pub fn learn_local_proxy(&mut self, ext_mac: &MacAddr, now_us: i64) -> bool {
         if *ext_mac == ZERO_MAC || is_mcast_mac(ext_mac) {
             return false;
         }
@@ -917,7 +1089,7 @@ impl MeshFwd {
             flags,
             crypto_key_slot,
             tid,
-            tx_retries_limit: 7,
+            tx_retries_limit: MESH_UNICAST_DATA_TX_RETRIES,
             tx_ctx: 0,
         };
         let ok = if let Some(b) = ba {
@@ -947,7 +1119,7 @@ impl MeshFwd {
                     flags: base_flags,
                     crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
                     tid,
-                    tx_retries_limit: 7,
+                    tx_retries_limit: MESH_UNICAST_DATA_TX_RETRIES,
                     tx_ctx: 0,
                 })
                 .is_ok()
@@ -974,7 +1146,7 @@ impl MeshFwd {
                 flags: base_flags,
                 crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
                 tid,
-                tx_retries_limit: 7,
+                tx_retries_limit: MESH_UNICAST_DATA_TX_RETRIES,
                 tx_ctx: 0,
             })
             .is_ok()
@@ -1205,9 +1377,13 @@ impl MeshFwd {
             return;
         }
 
+        enum PlainSrc {
+            Frame(usize, usize),
+            Scratch(usize),
+        }
+
         let tid = hdr.qos_ctrl.map_or(0, |q| (q & QOS_TID_MASK) as u8);
-        let mut plain_buf = [0u8; 18 + 8 + MESH_FWD_MAX_PAYLOAD_LEN];
-        let plain: &[u8] = if sae_enabled {
+        let plain_src = if sae_enabled {
             if !hdr.protected_frame {
                 self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                 return;
@@ -1239,13 +1415,27 @@ impl MeshFwd {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                     return;
                 }
-                if replay.check(pn).is_err() {
-                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
-                    return;
+                if let Some(win) = self.pn_window_mut(&hdr.addr2, is_ra_mcast, tid) {
+                    win.sync_from_counter(replay.last());
+                    if !win.check(pn) {
+                        self.stats.rx_dup_dropped =
+                            self.stats.rx_dup_dropped.saturating_add(1);
+                        return;
+                    }
+                    win.commit(pn);
+                    if replay.last().is_none_or(|last| pn > last) {
+                        replay.commit(pn);
+                    }
+                } else {
+                    if replay.check(pn).is_err() {
+                        self.stats.rx_dup_dropped =
+                            self.stats.rx_dup_dropped.saturating_add(1);
+                        return;
+                    }
+                    replay.commit(pn);
                 }
-                replay.commit(pn);
                 self.stats.rx_hw_ok = self.stats.rx_hw_ok.saturating_add(1);
-                &frame[hdr_len + CCMP_HDR_LEN..frame.len() - CCMP_MIC_LEN]
+                PlainSrc::Frame(hdr_len + CCMP_HDR_LEN, frame.len() - CCMP_MIC_LEN)
             } else {
                 let (key, replay) = if is_ra_mcast {
                     if !rx_peer.has_peer_mgtk {
@@ -1266,21 +1456,70 @@ impl MeshFwd {
                     (&rx_peer.mtk, &mut rx_peer.rx_replay[tid as usize])
                 };
 
-                let Ok(info) = ccmp_decrypt_frame(key, Some(replay), frame, &mut plain_buf) else {
+                if frame.len() < hdr_len + CCMP_HDR_LEN + CCMP_MIC_LEN {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                     return;
+                }
+                let mut chdr = [0u8; CCMP_HDR_LEN];
+                chdr.copy_from_slice(&frame[hdr_len..hdr_len + CCMP_HDR_LEN]);
+                let Ok((pn, _key_id)) = ccmp_parse_hdr(&chdr) else {
+                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    return;
+                };
+
+                let use_win = (tid as usize) < PN_WINDOW_TIDS;
+                if use_win {
+                    let replay_last = replay.last();
+                    if let Some(win) = self.pn_window_mut(&hdr.addr2, is_ra_mcast, tid) {
+                        win.sync_from_counter(replay_last);
+                        if !win.check(pn) {
+                            self.stats.rx_dup_dropped =
+                                self.stats.rx_dup_dropped.saturating_add(1);
+                            return;
+                        }
+                    }
+                }
+
+                let info = if use_win {
+                    let Ok(info) = ccmp_decrypt_frame(key, None, frame, &mut self.rx_plain_buf)
+                    else {
+                        self.stats.rx_decrypt_errors =
+                            self.stats.rx_decrypt_errors.saturating_add(1);
+                        return;
+                    };
+                    if let Some(win) = self.pn_window_mut(&hdr.addr2, is_ra_mcast, tid) {
+                        win.commit(pn);
+                    }
+                    if replay.last().is_none_or(|last| pn > last) {
+                        replay.commit(pn);
+                    }
+                    info
+                } else {
+                    match ccmp_decrypt_frame(key, Some(replay), frame, &mut self.rx_plain_buf) {
+                        Ok(info) => info,
+                        Err(crate::crypto::CryptoError::Replay) => {
+                            self.stats.rx_dup_dropped =
+                                self.stats.rx_dup_dropped.saturating_add(1);
+                            return;
+                        }
+                        Err(_) => {
+                            self.stats.rx_decrypt_errors =
+                                self.stats.rx_decrypt_errors.saturating_add(1);
+                            return;
+                        }
+                    }
                 };
                 if hw_crypto_status == RxCryptoStatus::HwKeyMiss {
                     self.stats.rx_sw_fallback = self.stats.rx_sw_fallback.saturating_add(1);
                 }
-                &plain_buf[..info.plain_len]
+                PlainSrc::Scratch(info.plain_len)
             }
         } else {
             if hdr.protected_frame {
                 self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                 return;
             }
-            &frame[hdr_len..]
+            PlainSrc::Frame(hdr_len, frame.len())
         };
 
         if let Some(q) = hdr.qos_ctrl {
@@ -1289,9 +1528,17 @@ impl MeshFwd {
             }
         }
 
-        let mut pb = BufReader::new(plain);
-        let (Ok(mut ctrl), Ok(llc)) = (MeshControl::parse(&mut pb), LlcSnap::parse(&mut pb)) else {
-            return;
+        let is_amsdu = hdr.qos_ctrl.is_some_and(|q| (q & QOS_AMSDU_PRESENT) != 0);
+        let (mut ctrl, ctrl_end, plain_len) = {
+            let plain = match plain_src {
+                PlainSrc::Frame(s, e) => &frame[s..e],
+                PlainSrc::Scratch(len) => &self.rx_plain_buf[..len],
+            };
+            let mut pb = BufReader::new(plain);
+            let Ok(ctrl) = MeshControl::parse(&mut pb) else {
+                return;
+            };
+            (ctrl, pb.pos(), plain.len())
         };
 
         if ctrl.ttl == 0 {
@@ -1315,29 +1562,104 @@ impl MeshFwd {
             }
         }
 
+        let is_da_mcast = is_mcast_mac(&mesh_da);
+        let is_for_me = mesh_da == peering.cfg.own_mac;
+        let mut eth = [0u8; 14 + MESH_FWD_MAX_PAYLOAD_LEN];
+
+        if is_amsdu {
+            if is_for_me || is_da_mcast {
+                let mut pos = ctrl_end;
+                while pos + 14 <= plain_len {
+                    let (sa, msdu_len, next_pos) = {
+                        let plain = match plain_src {
+                            PlainSrc::Frame(s, e) => &frame[s..e],
+                            PlainSrc::Scratch(len) => &self.rx_plain_buf[..len],
+                        };
+                        let mut da = ZERO_MAC;
+                        let mut sa = ZERO_MAC;
+                        da.copy_from_slice(&plain[pos..pos + 6]);
+                        sa.copy_from_slice(&plain[pos + 6..pos + 12]);
+                        // Mitigate CVE-2020-24588 (FragAttacks): reject forged SNAP header DA.
+                        if da == FRAGATTACKS_RFC1042_DA {
+                            return;
+                        }
+                        let sub_len =
+                            u16::from_be_bytes([plain[pos + 12], plain[pos + 13]]) as usize;
+                        let body_start = pos + 14;
+                        if sub_len > plain_len - body_start {
+                            break;
+                        }
+                        let body_end = body_start + sub_len;
+                        let pad = (4 - ((14 + sub_len) & 3)) & 3;
+                        let next_pos = if body_end == plain_len {
+                            plain_len
+                        } else {
+                            (body_end + pad).min(plain_len)
+                        };
+                        if sub_len < 8 || (sub_len - 8) > MESH_FWD_MAX_PAYLOAD_LEN {
+                            pos = next_pos;
+                            continue;
+                        }
+                        let mut sb = BufReader::new(&plain[body_start..body_end]);
+                        let Ok(llc) = LlcSnap::parse(&mut sb) else {
+                            pos = next_pos;
+                            continue;
+                        };
+                        if llc.ethertype == ETHERTYPE_PAE {
+                            pos = next_pos;
+                            continue;
+                        }
+                        let sub_payload = sb.remaining_slice();
+                        eth[0..6].copy_from_slice(&da);
+                        eth[6..12].copy_from_slice(&sa);
+                        eth[12..14].copy_from_slice(&llc.ethertype.to_be_bytes());
+                        eth[14..14 + sub_payload.len()].copy_from_slice(sub_payload);
+                        (sa, sub_payload.len(), next_pos)
+                    };
+                    if sa != peering.cfg.own_mac && sa != mesh_sa && !peering.is_estab(&sa) {
+                        self.proxy_set(&sa, &mesh_sa, now_us);
+                    }
+                    let _ = io.rx_to_netif(
+                        ffi::sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
+                        &eth[..14 + msdu_len],
+                    );
+                    self.stats.rx_delivered = self.stats.rx_delivered.saturating_add(1);
+                    pos = next_pos;
+                }
+            }
+            return;
+        }
+
         let (eth_dst, eth_src) = match ctrl.ae_mode {
             MESH_CTRL_AE_1ADDR => (mesh_da, ctrl.addr5),
             MESH_CTRL_AE_2ADDR => (ctrl.addr5, ctrl.addr6),
             _ => (mesh_da, mesh_sa),
         };
 
-        let payload = pb.remaining_slice();
-        if payload.len() > MESH_FWD_MAX_PAYLOAD_LEN {
-            return;
-        }
-
-        let is_da_mcast = is_mcast_mac(&mesh_da);
-        let is_for_me = mesh_da == peering.cfg.own_mac;
-
-        if is_for_me || is_da_mcast {
-            let mut eth = [0u8; 14 + MESH_FWD_MAX_PAYLOAD_LEN];
+        let (ethertype, payload_len) = {
+            let plain = match plain_src {
+                PlainSrc::Frame(s, e) => &frame[s..e],
+                PlainSrc::Scratch(len) => &self.rx_plain_buf[..len],
+            };
+            let mut pb = BufReader::new(&plain[ctrl_end..]);
+            let Ok(llc) = LlcSnap::parse(&mut pb) else {
+                return;
+            };
+            let payload = pb.remaining_slice();
+            if payload.len() > MESH_FWD_MAX_PAYLOAD_LEN {
+                return;
+            };
             eth[0..6].copy_from_slice(&eth_dst);
             eth[6..12].copy_from_slice(&eth_src);
             eth[12..14].copy_from_slice(&llc.ethertype.to_be_bytes());
             eth[14..14 + payload.len()].copy_from_slice(payload);
+            (llc.ethertype, payload.len())
+        };
+
+        if is_for_me || is_da_mcast {
             let _ = io.rx_to_netif(
                 ffi::sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
-                &eth[..14 + payload.len()],
+                &eth[..14 + payload_len],
             );
             self.stats.rx_delivered = self.stats.rx_delivered.saturating_add(1);
         }
@@ -1349,11 +1671,12 @@ impl MeshFwd {
                 return;
             }
             ctrl.ttl -= 1;
+            let payload = &eth[14..14 + payload_len];
 
             if is_da_mcast {
                 if self.build_and_emit_mesh_data(
                     peering, rates, ba, ampdu_tx, mesh_da, mesh_da, mesh_sa, &ctrl,
-                    llc.ethertype, payload, now_us, io,
+                    ethertype, payload, now_us, io,
                 ) {
                     self.stats.fwd_tx = self.stats.fwd_tx.saturating_add(1);
                 }
@@ -1362,7 +1685,7 @@ impl MeshFwd {
                 hwmp.mark_path_used(&mesh_da, now_us);
                 if self.build_and_emit_mesh_data(
                     peering, rates, ba, ampdu_tx, next_hop, mesh_da, mesh_sa, &ctrl,
-                    llc.ethertype, payload, now_us, io,
+                    ethertype, payload, now_us, io,
                 ) {
                     self.stats.fwd_tx = self.stats.fwd_tx.saturating_add(1);
                 }
@@ -1398,6 +1721,7 @@ mod tests {
         payload: std::vec::Vec<u8>,
         flags: u8,
         crypto_key_slot: u8,
+        tx_retries_limit: u8,
     }
 
     struct MockIo {
@@ -1442,6 +1766,7 @@ mod tests {
                 payload: req.payload.to_vec(),
                 flags: req.flags,
                 crypto_key_slot: req.crypto_key_slot,
+                tx_retries_limit: req.tx_retries_limit,
             });
             Ok(())
         }
@@ -1452,6 +1777,7 @@ mod tests {
                     payload: r.payload.to_vec(),
                     flags,
                     crypto_key_slot,
+                    tx_retries_limit: r.tx_retries_limit,
                 });
             }
             Ok(())
@@ -1822,6 +2148,7 @@ mod tests {
         let sw_rec = io_a.tx_records.pop().unwrap();
         assert_eq!(sw_rec.flags & (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
         assert_eq!(sw_rec.crypto_key_slot, RS_CRYPTO_KEY_SLOT_NONE_U8);
+        assert_eq!(sw_rec.tx_retries_limit, 10);
         assert_eq!(fa.stats.tx_sw_fallback, 1);
 
         // RX with HwKeyMiss falls back cleanly to SW CCMP decrypt and verifies MIC/PN
@@ -1833,15 +2160,16 @@ mod tests {
         assert_eq!(fb.stats.rx_delivered, 1);
         assert_eq!(&io_b.rx_eth[0][14..], b"sw-only");
 
-        // Replaying the exact same frame on HwKeyMiss must fail replay check
+        // Replaying the exact same frame on HwKeyMiss must fail replay check as rx_dup_dropped
         fb.rx_data_frame(
             &mut pb, &mut hb, &mut rb, None, &mut ab, &sw_rec.payload,
             RxCryptoStatus::HwKeyMiss, 22_000, &mut io_b,
         );
-        assert_eq!(fb.stats.rx_decrypt_errors, 1);
+        assert_eq!(fb.stats.rx_decrypt_errors, 0);
+        assert_eq!(fb.stats.rx_dup_dropped, 1);
         assert_eq!(fb.stats.rx_delivered, 1);
 
-        // Unicast HW_OK with wrong key_id (1 instead of 0) must be rejected
+        // Unicast HW_OK with wrong key_id (1 instead of 0) must be rejected as rx_decrypt_errors
         let uc_hdr = MacHeader::data_4addr(
             Some(QOS_MESH_CTRL_PRESENT), mac_b, mac_a, mac_b, mac_a, 10,
         );
@@ -1850,7 +2178,8 @@ mod tests {
             &mut pb, &mut hb, &mut rb, None, &mut ab, &bad_uc_kid,
             RxCryptoStatus::HwOk, 23_000, &mut io_b,
         );
-        assert_eq!(fb.stats.rx_decrypt_errors, 2);
+        assert_eq!(fb.stats.rx_decrypt_errors, 1);
+        assert_eq!(fb.stats.rx_dup_dropped, 1);
         assert_eq!(fb.stats.rx_hw_ok, 0);
 
         // Valid unicast HW_OK with key_id 0 and monotonic PN succeeds
@@ -1863,16 +2192,17 @@ mod tests {
         assert_eq!(fb.stats.rx_delivered, 2);
         assert_eq!(&io_b.rx_eth[1][14..], b"good-uc");
 
-        // Replayed unicast HW_OK PN must be rejected
+        // Replayed unicast HW_OK PN must be rejected as rx_dup_dropped
         let replay_uc = build_synthetic_hw_ok_frame(&uc_hdr, 51, 0, b"replay");
         fb.rx_data_frame(
             &mut pb, &mut hb, &mut rb, None, &mut ab, &replay_uc,
             RxCryptoStatus::HwOk, 25_000, &mut io_b,
         );
-        assert_eq!(fb.stats.rx_decrypt_errors, 3);
+        assert_eq!(fb.stats.rx_decrypt_errors, 1);
+        assert_eq!(fb.stats.rx_dup_dropped, 2);
         assert_eq!(fb.stats.rx_hw_ok, 1);
 
-        // Multicast HW_OK with wrong key_id (0 instead of peer_mgtk_key_id=1) must be rejected
+        // Multicast HW_OK with wrong key_id (0 instead of peer_mgtk_key_id=1) must be rejected as rx_decrypt_errors
         let mc_hdr = MacHeader::data_3addr(
             Some(0), false, true, BROADCAST_MAC, mac_a, mac_a, 11,
         );
@@ -1885,7 +2215,8 @@ mod tests {
             &mut pb, &mut hb, &mut rb, None, &mut ab, &bad_mc_kid,
             RxCryptoStatus::HwOk, 26_000, &mut io_b,
         );
-        assert_eq!(fb.stats.rx_decrypt_errors, 4);
+        assert_eq!(fb.stats.rx_decrypt_errors, 2);
+        assert_eq!(fb.stats.rx_dup_dropped, 2);
 
         // Valid multicast HW_OK with matching peer_mgtk_key_id=1 succeeds
         let good_mc = build_synthetic_hw_ok_frame(&mc_hdr_mesh, 61, 1, b"good-mc");
@@ -1965,5 +2296,201 @@ mod tests {
         fa.set_hw_crypto_for_mesh_data(true, &mut io_a);
         assert!(fa.use_hw_crypto_for_mesh_data);
         assert_eq!(fa.hw_slots_used(), 0);
+    }
+
+    fn build_sw_ccmp_mesh_uc_frame(
+        peering_src: &MeshPeering,
+        dst: MacAddr,
+        src: MacAddr,
+        pn: u64,
+        mesh_seqno: u32,
+        seq_num: u16,
+        payload: &[u8],
+    ) -> std::vec::Vec<u8> {
+        let mut hdr = MacHeader::data_4addr(Some(QOS_MESH_CTRL_PRESENT), dst, src, dst, src, seq_num);
+        hdr.protected_frame = true;
+        let mut hdr_buf = [0u8; 32];
+        let hdr_len = {
+            let mut w = BufWriter::new(&mut hdr_buf);
+            hdr.write(&mut w).unwrap();
+            w.len()
+        };
+        let mut plain = [0u8; 96];
+        let plain_len = {
+            let mut w = BufWriter::new(&mut plain);
+            MeshControl {
+                flags: MESH_CTRL_AE_NONE,
+                ae_mode: MESH_CTRL_AE_NONE,
+                ttl: 10,
+                seqno: mesh_seqno,
+                addr5: ZERO_MAC,
+                addr6: ZERO_MAC,
+            }
+            .write(&mut w)
+            .unwrap();
+            LlcSnap { ethertype: 0x0800 }.write(&mut w).unwrap();
+            w.write_bytes(payload).unwrap();
+            w.len()
+        };
+        let key = &peering_src.find_peer(&dst).unwrap().mtk;
+        let mut out = [0u8; 160];
+        let len = ccmp_encrypt_frame(key, pn, 0, &hdr_buf[..hdr_len], &plain[..plain_len], &mut out)
+            .unwrap();
+        out[..len].to_vec()
+    }
+
+    #[test]
+    fn rx_sliding_replay_window_accepts_out_of_order_and_rejects_dups_and_stale() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let (pa, mut pb, _io_a, mut io_b) = setup_sae_peering_pair();
+        let mut hb = MeshHwmp::empty();
+        hb.init(crate::mesh_hwmp::MeshRootMode::NonRoot, 5000, 0);
+        let mut fb = MeshFwd::empty();
+        fb.init(false);
+        let mut rb = PeerRateTable::new();
+        let mut ab = TxAmpduCollector::new();
+
+        // Out-of-order valid SW-decrypted frames: PN 10, 12, 11 must all succeed.
+        let f10 = build_sw_ccmp_mesh_uc_frame(&pa, mac_b, mac_a, 10, 10, 10, b"pn10");
+        let f12 = build_sw_ccmp_mesh_uc_frame(&pa, mac_b, mac_a, 12, 12, 12, b"pn12");
+        let f11 = build_sw_ccmp_mesh_uc_frame(&pa, mac_b, mac_a, 11, 11, 11, b"pn11");
+        for f in [&f10, &f12, &f11] {
+            fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, f, RxCryptoStatus::None, 1_000, &mut io_b);
+        }
+        assert_eq!(fb.stats.rx_decrypt_errors, 0);
+        assert_eq!(fb.stats.rx_delivered, 3);
+
+        // Duplicate PN 11 must be rejected as rx_dup_dropped without inflating rx_decrypt_errors.
+        fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &f11, RxCryptoStatus::None, 1_100, &mut io_b);
+        assert_eq!(fb.stats.rx_decrypt_errors, 0);
+        assert_eq!(fb.stats.rx_dup_dropped, 1);
+        assert_eq!(fb.stats.rx_delivered, 3);
+
+        // Advance to PN 100, then stale PN 36 (diff == 64) must be rejected as rx_dup_dropped.
+        let f100 = build_sw_ccmp_mesh_uc_frame(&pa, mac_b, mac_a, 100, 100, 100, b"pn100");
+        let f36 = build_sw_ccmp_mesh_uc_frame(&pa, mac_b, mac_a, 36, 36, 36, b"pn36");
+        fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &f100, RxCryptoStatus::None, 1_200, &mut io_b);
+        fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &f36, RxCryptoStatus::None, 1_300, &mut io_b);
+        assert_eq!(fb.stats.rx_decrypt_errors, 0);
+        assert_eq!(fb.stats.rx_dup_dropped, 2);
+        assert_eq!(fb.stats.rx_delivered, 4);
+
+        // Corrupt MIC at PN 200 must increment rx_decrypt_errors and NOT advance the replay window.
+        let mut bad200 = build_sw_ccmp_mesh_uc_frame(&pa, mac_b, mac_a, 200, 200, 200, b"bad200");
+        let last = bad200.len() - 1;
+        bad200[last] ^= 0xFF;
+        fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &bad200, RxCryptoStatus::None, 1_400, &mut io_b);
+        assert_eq!(fb.stats.rx_decrypt_errors, 1);
+        assert_eq!(fb.stats.rx_dup_dropped, 2);
+
+        // Valid PN 101 must still be accepted (even if PN 200 failed MIC).
+        let f101 = build_sw_ccmp_mesh_uc_frame(&pa, mac_b, mac_a, 101, 101, 101, b"pn101");
+        fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &f101, RxCryptoStatus::None, 1_500, &mut io_b);
+        assert_eq!(fb.stats.rx_decrypt_errors, 1);
+        assert_eq!(fb.stats.rx_dup_dropped, 2);
+        assert_eq!(fb.stats.rx_delivered, 5);
+
+        // Same out-of-order acceptance on HwOk path (PN 150, 148).
+        let uc_hdr = MacHeader::data_4addr(Some(QOS_MESH_CTRL_PRESENT), mac_b, mac_a, mac_b, mac_a, 150);
+        let h150 = build_synthetic_hw_ok_frame(&uc_hdr, 150, 0, b"hw150");
+        let h148 = build_synthetic_hw_ok_frame(&uc_hdr, 148, 0, b"hw148");
+        fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &h150, RxCryptoStatus::HwOk, 1_600, &mut io_b);
+        fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &h148, RxCryptoStatus::HwOk, 1_700, &mut io_b);
+        assert_eq!(fb.stats.rx_decrypt_errors, 1);
+        assert_eq!(fb.stats.rx_dup_dropped, 2);
+        assert_eq!(fb.stats.rx_delivered, 7);
+    }
+
+    #[test]
+    fn mesh_rx_ccmp_amsdu_unpacks_two_large_subframes_and_blocks_fragattacks_da() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let ext_client = [0x02, 0x60, 0x00, 0x00, 0x00, 0x99];
+        let (pa, mut pb, _io_a, mut io_b) = setup_sae_peering_pair();
+        let mut hb = MeshHwmp::empty();
+        hb.init(crate::mesh_hwmp::MeshRootMode::NonRoot, 5000, 0);
+        let mut fb = MeshFwd::empty();
+        fb.init(false);
+        let mut rb = PeerRateTable::new();
+        let mut ab = TxAmpduCollector::new();
+
+        let append_subframe =
+            |out: &mut std::vec::Vec<u8>, da: MacAddr, sa: MacAddr, payload: &[u8], with_pad: bool| {
+                let sub_len = (8 + payload.len()) as u16;
+                out.extend_from_slice(&da);
+                out.extend_from_slice(&sa);
+                out.extend_from_slice(&sub_len.to_be_bytes());
+                let mut llc = [0u8; 8];
+                let mut lw = BufWriter::new(&mut llc);
+                (LlcSnap { ethertype: 0x0800 }).write(&mut lw).unwrap();
+                out.extend_from_slice(&llc);
+                out.extend_from_slice(payload);
+                if with_pad {
+                    let pad = (4 - ((14 + sub_len as usize) & 3)) & 3;
+                    out.resize(out.len() + pad, 0);
+                }
+            };
+
+        let build_mesh_amsdu = |pn: u64, seqno: u32, subframes: &[u8]| -> std::vec::Vec<u8> {
+            let mut hdr = MacHeader::data_4addr(
+                Some(QOS_MESH_CTRL_PRESENT | QOS_AMSDU_PRESENT),
+                mac_b,
+                mac_a,
+                mac_b,
+                mac_a,
+                pn as u16,
+            );
+            hdr.protected_frame = true;
+            let mut hbuf = [0u8; 32];
+            let hlen = {
+                let mut hw = BufWriter::new(&mut hbuf);
+                hdr.write(&mut hw).unwrap();
+                hw.len()
+            };
+            let mut plain = std::vec::Vec::with_capacity(6 + subframes.len());
+            let mut ctrl_buf = [0u8; 18];
+            let clen = {
+                let mut cw = BufWriter::new(&mut ctrl_buf);
+                MeshControl {
+                    flags: MESH_CTRL_AE_NONE,
+                    ae_mode: MESH_CTRL_AE_NONE,
+                    ttl: 10,
+                    seqno,
+                    addr5: ZERO_MAC,
+                    addr6: ZERO_MAC,
+                }
+                .write(&mut cw)
+                .unwrap();
+                cw.len()
+            };
+            plain.extend_from_slice(&ctrl_buf[..clen]);
+            plain.extend_from_slice(subframes);
+            let key = &pa.find_peer(&mac_b).unwrap().mtk;
+            let mut enc = std::vec![0u8; hlen + 8 + plain.len() + 8];
+            let elen = ccmp_encrypt_frame(key, pn, 0, &hbuf[..hlen], &plain, &mut enc).unwrap();
+            enc.truncate(elen);
+            enc
+        };
+
+        let seg1 = [0xC3u8; 1460];
+        let seg2 = [0xD4u8; 1460];
+        let mut subs_ok = std::vec::Vec::new();
+        append_subframe(&mut subs_ok, ext_client, mac_a, &seg1, true);
+        append_subframe(&mut subs_ok, ext_client, mac_a, &seg2, false);
+        let f_ok = build_mesh_amsdu(1, 1, &subs_ok);
+        fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &f_ok, RxCryptoStatus::None, 2_000, &mut io_b);
+        assert_eq!(fb.stats.rx_decrypt_errors, 0);
+        assert_eq!(fb.stats.rx_delivered, 2);
+        assert_eq!(io_b.rx_eth.len(), 2);
+        assert_eq!(&io_b.rx_eth[0][14..], &seg1);
+        assert_eq!(&io_b.rx_eth[1][14..], &seg2);
+
+        // FragAttacks DA aa:aa:03:00:00:00 must be rejected.
+        let mut subs_bad = std::vec::Vec::new();
+        append_subframe(&mut subs_bad, FRAGATTACKS_RFC1042_DA, mac_a, b"bad", false);
+        let f_bad = build_mesh_amsdu(2, 2, &subs_bad);
+        fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &f_bad, RxCryptoStatus::None, 3_000, &mut io_b);
+        assert_eq!(fb.stats.rx_delivered, 2);
     }
 }

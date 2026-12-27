@@ -168,8 +168,22 @@ pub const EID_PXU: u8 = 137;
 pub const EID_PXUC: u8 = 138;
 pub const EID_AMPE: u8 = 139;
 pub const EID_MIC: u8 = 140;
+pub const EID_VENDOR_SPECIFIC: u8 = 221;
 pub const EID_RSNX: u8 = 244;
 pub const EID_EXTENSION: u8 = 255;
+
+/// Wi-Fi Alliance WMM / WME Parameter Element payload (`EID 221`, 24 bytes).
+///
+/// Required in SoftAP Beacons, Probe Responses, and (Re)Association Responses so
+/// 802.11n clients (such as Android / `wpa_supplicant`) enable WMM QoS and HT MCS rates.
+pub const WMM_PARAM_OUI_PAYLOAD: [u8; 24] = [
+    0x00, 0x50, 0xf2, 0x02, 0x01, 0x01, // OUI 00:50:f2, type 2 (WMM), subtype 1 (Param), version 1
+    0x00, 0x00,                         // QoS Info (U-APSD=0, param_set_count=0), Reserved
+    0x03, 0xa4, 0x00, 0x00,             // AC_BE: AIFSN=3, CWmin=15, CWmax=1023, TXOP=0
+    0x27, 0xa4, 0x00, 0x00,             // AC_BK: AIFSN=7, CWmin=15, CWmax=1023, TXOP=0
+    0x42, 0x43, 0x5e, 0x00,             // AC_VI: AIFSN=2, CWmin=7,  CWmax=15,   TXOP=94
+    0x62, 0x32, 0x2f, 0x00,             // AC_VO: AIFSN=2, CWmin=3,  CWmax=7,    TXOP=47
+];
 
 // Element ID Extensions (EID 255)
 pub const EID_EXT_PASSWORD_ID: u8 = 33;
@@ -681,7 +695,7 @@ impl MacHeader {
     }
 }
 
-/// Control frame codecs (`BAR` and compressed `BA`).
+/// Control frame codecs (`BAR`, compressed `BA`, and `PS-Poll`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlFrame {
     BlockAckReq {
@@ -699,9 +713,22 @@ pub enum ControlFrame {
         starting_seq_ctrl: u16,
         bitmap: [u8; 8],
     },
+    PsPoll {
+        aid: u16,
+        bssid: MacAddr,
+        ta: MacAddr,
+    },
 }
 
 impl ControlFrame {
+    pub const fn ps_poll(aid: u16, bssid: MacAddr, ta: MacAddr) -> Self {
+        Self::PsPoll {
+            aid: aid & 0x3FFF,
+            bssid,
+            ta,
+        }
+    }
+
     pub fn compressed_bar(ra: MacAddr, ta: MacAddr, tid: u8, ssn: u16) -> Self {
         let bar_control = (((tid as u16) & 0x0F) << 12) | 0x0004; // Compressed Bitmap = bit 2
         let starting_seq_ctrl = seq_ctrl_make(ssn, 0);
@@ -762,6 +789,11 @@ impl ControlFrame {
                     bitmap,
                 })
             }
+            FC_STYPE_CTRL_PS_POLL => Ok(Self::PsPoll {
+                aid: duration & 0x3FFF,
+                bssid: ra,
+                ta,
+            }),
             _ => Err(FrameError::Unsupported),
         }
     }
@@ -798,6 +830,12 @@ impl ControlFrame {
                 w.write_le16(starting_seq_ctrl)?;
                 w.write_bytes(&bitmap)
             }
+            Self::PsPoll { aid, bssid, ta } => {
+                w.write_le16(fc_make(FC_TYPE_CTRL, FC_STYPE_CTRL_PS_POLL, FC_PWRMGT))?;
+                w.write_le16((aid & 0x3FFF) | 0xC000)?;
+                w.write_bytes(&bssid)?;
+                w.write_bytes(&ta)
+            }
         }
     }
 
@@ -805,6 +843,7 @@ impl ControlFrame {
         match *self {
             Self::BlockAckReq { bar_control, .. } => ((bar_control >> 12) & 0x0F) as u8,
             Self::BlockAck { ba_control, .. } => ((ba_control >> 12) & 0x0F) as u8,
+            Self::PsPoll { .. } => 0,
         }
     }
 
@@ -812,6 +851,7 @@ impl ControlFrame {
         match *self {
             Self::BlockAckReq { starting_seq_ctrl, .. }
             | Self::BlockAck { starting_seq_ctrl, .. } => (starting_seq_ctrl >> 4) & 0x0FFF,
+            Self::PsPoll { .. } => 0,
         }
     }
 
@@ -2504,6 +2544,20 @@ impl BeaconFrame {
         bssid: MacAddr,
         seq_num: u16,
     ) -> Result<(), FrameError> {
+        self.build_with_wmm(w, is_probe_resp, ra, ta, bssid, seq_num, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_wmm(
+        &self,
+        w: &mut BufWriter<'_>,
+        is_probe_resp: bool,
+        ra: MacAddr,
+        ta: MacAddr,
+        bssid: MacAddr,
+        seq_num: u16,
+        wmm_param: bool,
+    ) -> Result<(), FrameError> {
         let subtype = if is_probe_resp {
             FC_STYPE_PROBE_RESP
         } else {
@@ -2557,6 +2611,9 @@ impl BeaconFrame {
         }
         if let Some(ref rsnx) = self.rsnx {
             rsnx.write(w)?;
+        }
+        if wmm_param {
+            write_ie_raw(w, EID_VENDOR_SPECIFIC, &WMM_PARAM_OUI_PAYLOAD)?;
         }
         Ok(())
     }
@@ -3069,6 +3126,18 @@ impl AssocRespFrame {
         bssid: MacAddr,
         seq_num: u16,
     ) -> Result<(), FrameError> {
+        self.build_with_wmm(w, ra, ta, bssid, seq_num, false)
+    }
+
+    pub fn build_with_wmm(
+        &self,
+        w: &mut BufWriter<'_>,
+        ra: MacAddr,
+        ta: MacAddr,
+        bssid: MacAddr,
+        seq_num: u16,
+        wmm_param: bool,
+    ) -> Result<(), FrameError> {
         let subtype = if self.is_reassoc {
             FC_STYPE_REASSOC_RESP
         } else {
@@ -3090,6 +3159,9 @@ impl AssocRespFrame {
         }
         if let Some(ref htop) = self.ht_op {
             htop.write(w)?;
+        }
+        if wmm_param {
+            write_ie_raw(w, EID_VENDOR_SPECIFIC, &WMM_PARAM_OUI_PAYLOAD)?;
         }
         Ok(())
     }
@@ -3677,6 +3749,12 @@ mod tests {
         ba.write(&mut w2).unwrap();
         assert_eq!(w2.len(), 28);
         assert_eq!(ControlFrame::parse(w2.written()).unwrap(), ba);
+
+        let psp = ControlFrame::ps_poll(5, MAC_A, MAC_B);
+        let mut w3 = BufWriter::new(&mut buf);
+        psp.write(&mut w3).unwrap();
+        assert_eq!(w3.len(), 16);
+        assert_eq!(ControlFrame::parse(w3.written()).unwrap(), psp);
     }
 
     #[test]

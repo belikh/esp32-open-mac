@@ -1310,12 +1310,37 @@ impl MeshHwmp {
         }
     }
 
+    fn clear_caches_for_peer(&mut self, peer_mac: &MacAddr) {
+        for e in &mut self.preq_cache {
+            if e.valid && e.orig_addr == *peer_mac {
+                *e = PreqCacheEntry::empty();
+            }
+        }
+        for e in &mut self.rann_cache {
+            if e.valid && e.root_addr == *peer_mac {
+                *e = RannCacheEntry::empty();
+            }
+        }
+    }
+
+    pub fn on_peer_estab(&mut self, peer_mac: &MacAddr) {
+        self.clear_caches_for_peer(peer_mac);
+        for p in &mut self.paths {
+            if p.in_use && (p.dst == *peer_mac || p.next_hop == *peer_mac) {
+                p.sn_valid = false;
+                p.sn = 0;
+                p.preq_retries = 0;
+            }
+        }
+    }
+
     pub fn on_peer_lost<IO: MacBackendIo>(
         &mut self,
         peering: &mut MeshPeering,
         peer_mac: &MacAddr,
         io: &mut IO,
     ) {
+        self.clear_caches_for_peer(peer_mac);
         let mut perr = PerrIe {
             ttl: MESH_HWMP_DEFAULT_TTL,
             num_dests: 0,
@@ -1328,19 +1353,25 @@ impl MeshHwmp {
             if p.next_hop == *peer_mac || p.dst == *peer_mac {
                 p.valid = false;
                 p.resolving = false;
-                if p.sn_valid {
+                let perr_sn = if p.sn_valid {
                     p.sn = p.sn.wrapping_add(1);
-                }
+                    p.sn
+                } else {
+                    0
+                };
                 if (perr.num_dests as usize) < PERR_MAX_DESTS {
                     perr.dests[perr.num_dests as usize] = PerrDest {
                         flags: 0,
                         dest_addr: p.dst,
-                        dest_hwmp_seqno: if p.sn_valid { p.sn } else { 0 },
+                        dest_hwmp_seqno: perr_sn,
                         dest_ext_addr: None,
                         reason_code: REASON_MESH_PEERING_CANCELLED,
                     };
                     perr.num_dests += 1;
                 }
+                p.sn_valid = false;
+                p.sn = 0;
+                p.preq_retries = 0;
             }
         }
         if perr.num_dests > 0 && peering.estab_count() > 0 {
@@ -1541,5 +1572,53 @@ mod tests {
         assert!(ha.lookup(&pa, &mac_c, 3_000).is_none());
         assert_eq!(ha.stats.perr_tx, 1);
         assert_eq!(ha.stats.preq_tx, 1);
+    }
+
+    #[test]
+    fn peer_lost_clears_preq_cache_and_resets_sn_so_restarted_peer_gets_prep() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let mut io = MockIo::new();
+        let mut pa = open_peering(mac_a, &mut io);
+        force_estab(&mut pa, mac_b, &mut io);
+
+        let mut ha = MeshHwmp::empty();
+        ha.init(MeshRootMode::NonRoot, 5000, 0);
+
+        let hdr = MacHeader::mgmt(crate::frame::FC_STYPE_ACTION, BROADCAST_MAC, mac_b, mac_b, 1);
+        let mut targets = [PreqTarget::default(); PREQ_MAX_TARGETS];
+        targets[0] = PreqTarget {
+            flags: PREQ_TARGET_FLAG_USN,
+            target_addr: mac_a,
+            target_hwmp_seqno: 0,
+        };
+        let preq_before = PreqIe {
+            flags: 0,
+            hop_count: 0,
+            ttl: 31,
+            preq_id: 1,
+            orig_addr: mac_b,
+            orig_hwmp_seqno: 15,
+            orig_ext_addr: None,
+            lifetime: 5000,
+            metric: 0,
+            target_count: 1,
+            targets,
+        };
+        ha.handle_preq(&mut pa, &hdr, 100, &preq_before, 10_000, &mut io);
+        assert_eq!(ha.stats.prep_tx, 1);
+
+        // Simulate peer B bouncing radio: lost -> caches cleared and path SN invalidated.
+        ha.on_peer_lost(&mut pa, &mac_b, &mut io);
+
+        // Peer B comes back with reset preq_id=1 and orig_hwmp_seqno=2 (lower than 15).
+        let preq_after = PreqIe {
+            preq_id: 1,
+            orig_hwmp_seqno: 2,
+            ..preq_before
+        };
+        ha.handle_preq(&mut pa, &hdr, 100, &preq_after, 20_000, &mut io);
+        assert_eq!(ha.stats.preq_dup_dropped, 0);
+        assert_eq!(ha.stats.prep_tx, 2);
     }
 }

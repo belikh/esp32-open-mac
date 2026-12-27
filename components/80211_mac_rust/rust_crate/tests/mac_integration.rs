@@ -516,11 +516,11 @@ fn mesh_rann_and_proactive_preq_trees() {
     assert!(rts[0].mesh().unwrap().hwmp.lookup(&rts[0].mesh().unwrap().peering, &mac2, t).is_some());
 
     // 2. Proactive PREQ Root via MeshNode
-    let mut p0 = Box::new(MeshNode::new(
+    let mut p0 = Box::new(MeshNode::<TestIo>::new(
         make_mesh_node_cfg(false, MeshRootMode::ProactivePreqRoot),
         mac0,
     ));
-    let mut p1 = Box::new(MeshNode::new(
+    let mut p1 = Box::new(MeshNode::<TestIo>::new(
         make_mesh_node_cfg(false, MeshRootMode::NonRoot),
         mac1,
     ));

@@ -15,6 +15,7 @@ pub enum OperatingMode {
     Sta,
     Ap,
     ApSta,
+    MeshAp,
 }
 
 impl From<OperatingMode> for sys::rs_operating_mode_t {
@@ -24,6 +25,7 @@ impl From<OperatingMode> for sys::rs_operating_mode_t {
             OperatingMode::Sta => sys::rs_operating_mode_t::RS_MODE_STA,
             OperatingMode::Ap => sys::rs_operating_mode_t::RS_MODE_AP,
             OperatingMode::ApSta => sys::rs_operating_mode_t::RS_MODE_APSTA,
+            OperatingMode::MeshAp => sys::rs_operating_mode_t::RS_MODE_MESH_AP,
         }
     }
 }
@@ -35,6 +37,7 @@ impl From<sys::rs_operating_mode_t> for OperatingMode {
             sys::rs_operating_mode_t::RS_MODE_STA => OperatingMode::Sta,
             sys::rs_operating_mode_t::RS_MODE_AP => OperatingMode::Ap,
             sys::rs_operating_mode_t::RS_MODE_APSTA => OperatingMode::ApSta,
+            sys::rs_operating_mode_t::RS_MODE_MESH_AP => OperatingMode::MeshAp,
         }
     }
 }
@@ -433,6 +436,17 @@ pub trait MacBackendIo {
     fn hw_crypto_clear_key(&mut self, slot: u8);
 
     fn hw_ba_rx_setup(&mut self, peer_mac: &MacAddr, tid: u8, ssn: u16, win_size: u8) -> bool;
+    fn hw_ba_rx_setup_vif(
+        &mut self,
+        if_idx: u8,
+        peer_mac: &MacAddr,
+        tid: u8,
+        ssn: u16,
+        win_size: u8,
+    ) -> bool {
+        let _ = if_idx;
+        self.hw_ba_rx_setup(peer_mac, tid, ssn, win_size)
+    }
     fn hw_ba_rx_teardown(&mut self, peer_mac: &MacAddr, tid: u8);
 
     fn get_iface_mac(&self, iface: sys::rs_mac_interface_type_t) -> MacAddr;
@@ -634,6 +648,17 @@ impl MacBackendIo for HardwareBackendIo {
     fn hw_ba_rx_setup(&mut self, peer_mac: &MacAddr, tid: u8, ssn: u16, win_size: u8) -> bool {
         unsafe { sys::rs_hw_ba_rx_setup(peer_mac.as_ptr(), tid, ssn, win_size) }
     }
+
+    fn hw_ba_rx_setup_vif(
+        &mut self,
+        if_idx: u8,
+        peer_mac: &MacAddr,
+        tid: u8,
+        ssn: u16,
+        win_size: u8,
+    ) -> bool {
+        unsafe { sys::rs_hw_ba_rx_setup_vif(peer_mac.as_ptr(), tid, ssn, win_size, if_idx) }
+     }
 
     fn hw_ba_rx_teardown(&mut self, peer_mac: &MacAddr, tid: u8) {
         unsafe { sys::rs_hw_ba_rx_teardown(peer_mac.as_ptr(), tid) };

@@ -100,6 +100,7 @@ fn generate_sdkconfig_rs(out_dir: &Path) {
         ("CONFIG_OPENMAC_MODE_AP", false),
         ("CONFIG_OPENMAC_MODE_APSTA", false),
         ("CONFIG_OPENMAC_MODE_MESH", true),
+        ("CONFIG_OPENMAC_MODE_MESH_AP", false),
         ("CONFIG_OPENMAC_MODE_STA", false),
         ("CONFIG_OPENMAC_OTA_ENABLE", true),
         ("CONFIG_OPENMAC_STA_AUTH_OPEN", false),

@@ -132,6 +132,7 @@ mod platform {
         pub fn enable_wifi_agc();
         pub fn tx_pwctrl_background(a: i32, b: i32);
         pub fn phy_s3_reapply_rx_gain();
+        pub fn heap_caps_free(ptr: *mut c_void);
 
         pub fn c_recycle_tx_smart_frame(frame: *mut rs_smart_frame_t);
         pub fn c_post_tx_status(status: *const rs_tx_status_t);
@@ -232,6 +233,18 @@ mod platform {
     #[inline(always)]
     pub unsafe fn dma_malloc(size: usize) -> *mut u8 {
         idf::heap_caps_malloc(size, idf::MALLOC_CAP_DMA | idf::MALLOC_CAP_INTERNAL) as *mut u8
+    }
+
+    #[inline(always)]
+    pub unsafe fn dma_free(ptr: *mut u8, _size: usize) {
+        if !ptr.is_null() {
+            heap_caps_free(ptr as *mut c_void);
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn dma_free_bytes() -> usize {
+        idf::heap_caps_get_free_size(idf::MALLOC_CAP_DMA | idf::MALLOC_CAP_INTERNAL)
     }
 
     #[inline(always)]
@@ -386,6 +399,11 @@ pub mod platform {
         pub tx_statuses: Vec<RecordedTxStatus>,
         pub sem_take_fail: bool,
         pub queue_send_fail: bool,
+        pub dma_malloc_calls: usize,
+        pub dma_malloc_fail_after: Option<usize>,
+        pub dma_free_calls: usize,
+        pub dma_free_bytes: usize,
+        pub rx_handed_to_mac: usize,
     }
 
     pub static HOST_MOCK: Mutex<HostMockState> = Mutex::new(HostMockState {
@@ -407,6 +425,11 @@ pub mod platform {
         tx_statuses: Vec::new(),
         sem_take_fail: false,
         queue_send_fail: false,
+        dma_malloc_calls: 0,
+        dma_malloc_fail_after: None,
+        dma_free_calls: 0,
+        dma_free_bytes: usize::MAX,
+        rx_handed_to_mac: 0,
     });
 
     static DUMMY_QUEUE_TOKEN: AtomicU32 = AtomicU32::new(1);
@@ -432,6 +455,11 @@ pub mod platform {
         st.tx_statuses.clear();
         st.sem_take_fail = false;
         st.queue_send_fail = false;
+        st.dma_malloc_calls = 0;
+        st.dma_malloc_fail_after = None;
+        st.dma_free_calls = 0;
+        st.dma_free_bytes = usize::MAX;
+        st.rx_handed_to_mac = 0;
     }
 
     pub fn ms_to_ticks(ms: u32) -> u32 {
@@ -515,8 +543,39 @@ pub mod platform {
     }
 
     pub unsafe fn dma_malloc(size: usize) -> *mut u8 {
+        {
+            let mut st = HOST_MOCK.lock().unwrap();
+            let call_idx = st.dma_malloc_calls;
+            st.dma_malloc_calls += 1;
+            if let Some(limit) = st.dma_malloc_fail_after {
+                if call_idx >= limit {
+                    return ptr::null_mut();
+                }
+            }
+            if st.dma_free_bytes != usize::MAX {
+                st.dma_free_bytes = st.dma_free_bytes.saturating_sub(size);
+            }
+        }
         let layout = std::alloc::Layout::from_size_align(size.max(4), 4).unwrap();
         std::alloc::alloc_zeroed(layout)
+    }
+
+    pub unsafe fn dma_free(ptr: *mut u8, size: usize) {
+        if !ptr.is_null() {
+            {
+                let mut st = HOST_MOCK.lock().unwrap();
+                st.dma_free_calls += 1;
+                if st.dma_free_bytes != usize::MAX {
+                    st.dma_free_bytes = st.dma_free_bytes.saturating_add(size);
+                }
+            }
+            let layout = std::alloc::Layout::from_size_align(size.max(4), 4).unwrap();
+            std::alloc::dealloc(ptr, layout);
+        }
+    }
+
+    pub unsafe fn dma_free_bytes() -> usize {
+        HOST_MOCK.lock().unwrap().dma_free_bytes
     }
 
     pub unsafe fn setup_wifi_interrupt(_handler: unsafe extern "C" fn(*mut c_void)) {}
@@ -555,7 +614,9 @@ pub mod platform {
             });
         }
     }
-    pub unsafe fn c_hand_rx_to_mac_stack(_item: *mut dma_list_item) {}
+    pub unsafe fn c_hand_rx_to_mac_stack(_item: *mut dma_list_item) {
+        HOST_MOCK.lock().unwrap().rx_handed_to_mac += 1;
+    }
     pub unsafe fn csi_isr_latch_rx_gain() {}
     pub unsafe fn csi_note_tx_us(_ts: i64) {}
     pub unsafe fn csi_process_rx_dma_item(
@@ -608,6 +669,14 @@ static LAST_PWCTRL_US: SyncCell<i64> = SyncCell::new(0);
 
 static RX_CHAIN_BEGIN: SyncCell<*mut dma_list_item> = SyncCell::new(ptr::null_mut());
 static RX_CHAIN_LAST: SyncCell<*mut dma_list_item> = SyncCell::new(ptr::null_mut());
+static S_RX_POOL: SyncCell<[*mut dma_list_item; RX_BUFFER_AMOUNT]> =
+    SyncCell::new([ptr::null_mut(); RX_BUFFER_AMOUNT]);
+static RX_CHAIN_ALLOCATED: AtomicU32 = AtomicU32::new(0);
+static LAST_RX_ACTIVITY_US: SyncCell<i64> = SyncCell::new(0);
+const RX_WATCHDOG_INIT_US: i64 = 4_000_000;
+const RX_WATCHDOG_MAX_US: i64 = 16_000_000;
+static RX_WATCHDOG_THRESHOLD_US: SyncCell<i64> = SyncCell::new(RX_WATCHDOG_INIT_US);
+static RX_WATCHDOG_TRIGGER_COUNT: AtomicU32 = AtomicU32::new(0);
 static RX_CHAIN_MUX: Spinlock = Spinlock::new();
 
 static INTERRUPT_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -617,7 +686,9 @@ static RX_FRAME_COUNT: AtomicU32 = AtomicU32::new(0);
 static TX_TIMEOUT_RECLAIM_COUNT: AtomicU32 = AtomicU32::new(0);
 static S_HW_READY: AtomicBool = AtomicBool::new(false);
 
-const DEFAULT_MODE_U8: u8 = if sdkconfig::CONFIG_OPENMAC_MODE_MESH {
+const DEFAULT_MODE_U8: u8 = if sdkconfig::CONFIG_OPENMAC_MODE_MESH_AP {
+    rs_operating_mode_t::RS_MODE_MESH_AP as u8
+} else if sdkconfig::CONFIG_OPENMAC_MODE_MESH {
     rs_operating_mode_t::RS_MODE_MESH as u8
 } else {
     rs_operating_mode_t::RS_MODE_STA as u8
@@ -638,6 +709,7 @@ struct TxHardwareSlot {
     frame_count: u8,
     peer_mac: [u8; 6],
     rate: u32,
+    orig_rate: u32,
     flags: u8,
     crypto_key_slot: u8,
     retries_limit: u8,
@@ -666,6 +738,7 @@ impl TxHardwareSlot {
             frame_count: 0,
             peer_mac: [0; 6],
             rate: 0,
+            orig_rate: 0,
             flags: 0,
             crypto_key_slot: 0,
             retries_limit: 0,
@@ -721,6 +794,7 @@ pub struct HwBaRxSession {
     pub tid: u8,
     pub ssn: u16,
     pub win_size: u8,
+    pub if_idx: u8,
     pub active: bool,
 }
 
@@ -731,6 +805,7 @@ impl HwBaRxSession {
             tid: 0,
             ssn: 0,
             win_size: 0,
+            if_idx: 0,
             active: false,
         }
     }
@@ -812,8 +887,17 @@ fn mode_from_u8(v: u8) -> rs_operating_mode_t {
         0 => rs_operating_mode_t::RS_MODE_MESH,
         1 => rs_operating_mode_t::RS_MODE_STA,
         2 => rs_operating_mode_t::RS_MODE_AP,
+        4 => rs_operating_mode_t::RS_MODE_MESH_AP,
         _ => rs_operating_mode_t::RS_MODE_APSTA,
     }
+}
+
+#[inline(always)]
+fn is_mesh_mode(mode: rs_operating_mode_t) -> bool {
+    matches!(
+        mode,
+        rs_operating_mode_t::RS_MODE_MESH | rs_operating_mode_t::RS_MODE_MESH_AP
+    )
 }
 
 #[inline(always)]
@@ -1033,7 +1117,11 @@ pub unsafe extern "C" fn openmac_hw_wait_ready(timeout_ms: u32) -> bool {
 unsafe fn refresh_hw_crypto_ctrl_locked() {
     let mode = mode_from_u8(S_OPERATING_MODE.load(Ordering::Relaxed));
     let mask = *S_HW_CRYPTO_ACTIVE_MASK.get();
-    if mode == rs_operating_mode_t::RS_MODE_MESH || mask == 0 {
+    // Bench-verified on ESP32-S3: while WIFI_RX_SNIFFER_CTRL bit 15 is set
+    // (required for 4-addr mesh RX in RS_MODE_MESH and RS_MODE_MESH_AP),
+    // hardware RX crypto leaves raw ciphertext untouched with rx_state == 0.
+    // Keep WIFI_CRYPTO_CTRL_REG gated off in all mesh modes.
+    if is_mesh_mode(mode) || mask == 0 {
         mmio::write32(WIFI_CRYPTO_CTRL_REG, 0);
     } else {
         mmio::write32(WIFI_CRYPTO_CTRL_REG, mask);
@@ -1043,7 +1131,7 @@ unsafe fn refresh_hw_crypto_ctrl_locked() {
 #[no_mangle]
 pub unsafe extern "C" fn openmac_hw_set_operating_mode(mode: rs_operating_mode_t) {
     S_OPERATING_MODE.store(mode as u8, Ordering::Release);
-    if mode != rs_operating_mode_t::RS_MODE_MESH {
+    if !is_mesh_mode(mode) {
         mmio::clear_bits32(WIFI_RX_SNIFFER_CTRL, (1 << 15) | 0xe0);
     }
     S_HW_CRYPTO_MUX.enter();
@@ -1230,12 +1318,15 @@ pub unsafe extern "C" fn openmac_hw_dma_get_hw_crypto_status(
     let is_mc = (*pl.add(4) & 0x01) != 0;
     let is_4addr = (fc1 & 0x03) == 0x03;
 
+    // 4-address mesh frames, non-data frames, and multicast/broadcast frames are
+    // handled in software CCMP-128. Return NONE before inspecting rx_state so
+    // they never trigger spurious HW_KEY_MISS / HW_MIC_ERR drops.
+    if is_4addr || ftype != 2 || is_mc {
+        return rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_NONE;
+    }
+
     if rx_state == 0 {
-        if openmac_hw_get_operating_mode() == rs_operating_mode_t::RS_MODE_MESH
-            || is_4addr
-            || ftype != 2
-            || is_mc
-        {
+        if is_mesh_mode(openmac_hw_get_operating_mode()) {
             return rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_NONE;
         }
         let ta = core::slice::from_raw_parts(pl.add(10), 6);
@@ -1270,16 +1361,18 @@ pub unsafe extern "C" fn openmac_hw_dma_get_hw_crypto_status(
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub unsafe extern "C" fn openmac_hw_ba_rx_setup(
+pub unsafe extern "C" fn openmac_hw_ba_rx_setup_vif(
     peer_mac: *const u8,
     tid: u8,
     ssn: u16,
     win_size: u8,
+    if_idx: u8,
 ) -> bool {
     if peer_mac.is_null() || tid >= 8 || win_size == 0 || win_size > 64 {
         return false;
     }
     let peer = core::slice::from_raw_parts(peer_mac, 6);
+    let vif = if_idx & 0x03;
 
     let mut stored = false;
     let mut hw_slot: Option<usize> = None;
@@ -1291,6 +1384,7 @@ pub unsafe extern "C" fn openmac_hw_ba_rx_setup(
         if s.active && s.tid == tid && s.peer_mac == peer {
             s.ssn = ssn & 0x0fff;
             s.win_size = win_size;
+            s.if_idx = vif;
             stored = true;
             hw_slot = Some(i);
             break;
@@ -1306,6 +1400,7 @@ pub unsafe extern "C" fn openmac_hw_ba_rx_setup(
             s.tid = tid;
             s.ssn = ssn & 0x0fff;
             s.win_size = win_size;
+            s.if_idx = vif;
             s.active = true;
             *S_BA_RX_ACTIVE_COUNT.get() += 1;
             stored = true;
@@ -1316,14 +1411,7 @@ pub unsafe extern "C" fn openmac_hw_ba_rx_setup(
     if stored {
         if let Some(slot) = hw_slot {
             if slot < HW_BA_RX_HW_SLOTS {
-                hw_ba_rx_program_slot(
-                    slot as u8,
-                    peer_mac,
-                    tid,
-                    ssn & 0x0fff,
-                    win_size,
-                    S_RX_BA_IF_IDX.load(Ordering::Relaxed),
-                );
+                hw_ba_rx_program_slot(slot as u8, peer_mac, tid, ssn & 0x0fff, win_size, vif);
             }
         }
         mmio::set_bits32(WIFI_MAC_RX_AGG_CTRL, 1 << 27);
@@ -1338,6 +1426,45 @@ pub unsafe extern "C" fn openmac_hw_ba_rx_setup(
     S_BA_RX_MUX.exit();
 
     stored
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openmac_hw_ba_rx_setup(
+    peer_mac: *const u8,
+    tid: u8,
+    ssn: u16,
+    win_size: u8,
+) -> bool {
+    openmac_hw_ba_rx_setup_vif(
+        peer_mac,
+        tid,
+        ssn,
+        win_size,
+        S_RX_BA_IF_IDX.load(Ordering::Relaxed),
+    )
+}
+
+unsafe fn sync_hw_ba_rx_agg_ctrl_locked() {
+    if *S_BA_RX_ACTIVE_COUNT.get() == 0 {
+        mmio::clear_bits32(WIFI_MAC_RX_AGG_CTRL, 1 << 27);
+    } else {
+        let sessions = &*S_BA_RX_SESSIONS.get();
+        for (i, s) in sessions.iter().enumerate().take(HW_BA_RX_HW_SLOTS) {
+            if s.active {
+                hw_ba_rx_program_slot(
+                    i as u8,
+                    s.peer_mac.as_ptr(),
+                    s.tid,
+                    s.ssn & 0x0fff,
+                    s.win_size,
+                    s.if_idx & 0x03,
+                );
+            } else {
+                hw_ba_rx_clear_slot(i as u8);
+            }
+        }
+        mmio::set_bits32(WIFI_MAC_RX_AGG_CTRL, 1 << 27);
+    }
 }
 
 #[no_mangle]
@@ -1361,6 +1488,9 @@ pub unsafe extern "C" fn openmac_hw_ba_rx_teardown(peer_mac: *const u8, tid: u8)
             }
             break;
         }
+    }
+    if *S_BA_RX_ACTIVE_COUNT.get() == 0 {
+        mmio::clear_bits32(WIFI_MAC_RX_AGG_CTRL, 1 << 27);
     }
     S_BA_RX_MUX.exit();
 }
@@ -1454,6 +1584,9 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
     if is_ampdu && rate < 0x10 {
         rate = 0x10;
         sl.rate = rate;
+        if sl.retries_done == 0 {
+            sl.orig_rate = rate;
+        }
     }
 
     let is_ht: u32 = if (0x10..=0x1f).contains(&rate) { 1 } else { 0 };
@@ -1662,7 +1795,28 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
         );
     }
 
-    mmio::write32(tx_duration_addr(slot), 0);
+    // Protect the 16 us SIFS + 44 us ACK window (60 us) against hidden/3-node
+    // single-channel collisions on unicast non-AMPDU frames. Control frames
+    // ((fc0 & 0x0c) == 0x04, e.g. PS-Poll carrying AID in bytes [2..4]) never
+    // have their header bytes modified, and IEEE 802.11 CCMP AAD excludes
+    // Duration/ID so updating [2..4] on software-encrypted MPDUs preserves MIC.
+    let nav_us: u32 = if !no_ack && !sl.last_tx_was_ampdu && count == 1 {
+        60
+    } else {
+        0
+    };
+    mmio::write32(tx_duration_addr(slot), nav_us);
+    if nav_us != 0 && !sl.frames[0].is_null() {
+        let f0 = &*sl.frames[0];
+        if !f0.payload.is_null() && f0.payload_length >= 4 {
+            let fc0 = *f0.payload;
+            if (fc0 & 0x0c) != 0x04 && *f0.payload.add(2) == 0 && *f0.payload.add(3) == 0 {
+                let nav_le = (nav_us as u16).to_le_bytes();
+                *f0.payload.add(2) = nav_le[0];
+                *f0.payload.add(3) = nav_le[1];
+            }
+        }
+    }
 
     if IS_ESP32S3 {
         mmio::write32(
@@ -1698,6 +1852,56 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
         | ((backoff_slots & 0x3ff) << WIFI_TX_CONFIG_BACKOFF_SHIFT)
         | WIFI_TX_CONFIG_DEFAULT_TIMEOUT;
     mmio::write32(tx_config_addr(slot), tx_cfg);
+}
+
+#[inline(always)]
+unsafe fn try_alloc_tx_slot(
+    slot_start: usize,
+    frames: *const *mut rs_smart_frame_t,
+    count: u8,
+    peer_mac: [u8; 6],
+    rate: u32,
+    flags: u8,
+    crypto_key_slot: u8,
+    retries_limit: u8,
+    tx_ctx: *mut c_void,
+) -> Option<usize> {
+    let mut allocated = None;
+    TX_SLOTS_MUX.enter();
+    if !S_TX_PAUSED.load(Ordering::Acquire) {
+        let slots = &mut *TX_SLOTS.get();
+        for i in slot_start..TX_SLOT_CNT {
+            if !slots[i].in_use {
+                slots[i].in_use = true;
+                slots[i].frame_count = count;
+                for k in 0..AMPDU_MAX_SUBFRAMES {
+                    slots[i].frames[k] = if k < (count as usize) {
+                        *frames.add(k)
+                    } else {
+                        ptr::null_mut()
+                    };
+                }
+                slots[i].peer_mac = peer_mac;
+                slots[i].rate = rate;
+                slots[i].orig_rate = rate;
+                slots[i].flags = flags;
+                slots[i].crypto_key_slot = crypto_key_slot;
+                slots[i].retries_limit = retries_limit;
+                slots[i].retries_done = 0;
+                slots[i].report_status = (flags & (RS_TX_FLAG_REPORT_STATUS as u8)) != 0;
+                slots[i].tx_ctx = tx_ctx;
+                slots[i].tx_start_us = platform::time_us();
+                slots[i].coex_req_event = 0;
+                slots[i].dma_desc_count = 0;
+                slots[i].last_tx_was_ampdu = false;
+                slots[i].hw_armed = false;
+                allocated = Some(i);
+                break;
+            }
+        }
+    }
+    TX_SLOTS_MUX.exit();
+    allocated
 }
 
 unsafe fn submit_tx_frames(
@@ -1745,47 +1949,32 @@ unsafe fn submit_tx_frames(
     let high_prio = is_high_priority_tx_frame(f0, count, flags);
     let slot_start = if high_prio || TX_SLOT_CNT <= 1 { 0 } else { 1 };
 
-    let mut slot = TX_SLOT_CNT;
-    TX_SLOTS_MUX.enter();
-    if S_TX_PAUSED.load(Ordering::Acquire) {
-        TX_SLOTS_MUX.exit();
-        return false;
+    // Reclaim any already-completed TX slots inline so multi-packet bursts and
+    // unpacked A-MSDUs on `rust_mac_task` free completed slots immediately,
+    // then return in 0 us when all data slots remain busy so `MacRuntime`'s
+    // software TX FIFO buffers packets 4..N without stalling RX DMA draining.
+    if !S_TX_PAUSED.load(Ordering::Acquire)
+        && (mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK) != 0
+    {
+        process_tx_complete_inner(false);
     }
-    let slots = &mut *TX_SLOTS.get();
-    for i in slot_start..TX_SLOT_CNT {
-        if !slots[i].in_use {
-            slot = i;
-            slots[i].in_use = true;
-            slots[i].frame_count = count;
-            for k in 0..AMPDU_MAX_SUBFRAMES {
-                slots[i].frames[k] = if k < (count as usize) {
-                    *frames.add(k)
-                } else {
-                    ptr::null_mut()
-                };
-            }
-            slots[i].peer_mac = peer_mac;
-            slots[i].rate = rate;
-            slots[i].flags = flags;
-            slots[i].crypto_key_slot = crypto_key_slot;
-            slots[i].retries_limit = retries_limit;
-            slots[i].retries_done = 0;
-            slots[i].report_status = (flags & (RS_TX_FLAG_REPORT_STATUS as u8)) != 0;
-            slots[i].tx_ctx = tx_ctx;
-            slots[i].tx_start_us = platform::time_us();
-            slots[i].coex_req_event = 0;
-            slots[i].dma_desc_count = 0;
-            slots[i].last_tx_was_ampdu = false;
-            slots[i].hw_armed = false;
-            break;
-        }
-    }
-    TX_SLOTS_MUX.exit();
 
-    if slot == TX_SLOT_CNT {
+    let slot_opt = try_alloc_tx_slot(
+        slot_start,
+        frames,
+        count,
+        peer_mac,
+        rate,
+        flags,
+        crypto_key_slot,
+        retries_limit,
+        tx_ctx,
+    );
+
+    let Some(slot) = slot_opt else {
         S_TX_SLOTS_FULL_COUNT.fetch_add(1, Ordering::Relaxed);
         return false;
-    }
+    };
 
     let init_backoff = ((platform::time_us() as u32) ^ (slot as u32)) & 0x0f;
     program_tx_slot_hw(slot as u32, init_backoff);
@@ -2005,7 +2194,7 @@ unsafe fn release_and_report_tx_slot(snap: &TxHardwareSlot, acked: bool, retry_c
     if snap.report_status {
         let st = rs_tx_status_t {
             peer_mac: snap.peer_mac,
-            rate: snap.rate,
+            rate: snap.orig_rate,
             flags: snap.flags,
             retry_count,
             acked,
@@ -2021,10 +2210,23 @@ unsafe fn release_and_report_tx_slot(snap: &TxHardwareSlot, acked: bool, retry_c
     }
 }
 
+#[inline(always)]
+const fn step_down_ht_retry_rate(rate: u32) -> u32 {
+    let lgi = rate & !0x08;
+    let mcs = lgi & 0x07;
+    0x10 | mcs.saturating_sub(2)
+}
+
 pub unsafe fn process_tx_complete() {
+    process_tx_complete_inner(true);
+}
+
+unsafe fn process_tx_complete_inner(allow_inline_pwctrl: bool) {
     loop {
+        TX_SLOTS_MUX.enter();
         let mask = mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK;
         if mask == 0 {
+            TX_SLOTS_MUX.exit();
             break;
         }
         let slot = mask.trailing_zeros();
@@ -2049,7 +2251,6 @@ pub unsafe fn process_tx_complete() {
             let mut retrying = false;
             let mut ack_failed = false;
 
-            TX_SLOTS_MUX.enter();
             let sl = &mut (*TX_SLOTS.get())[slot as usize];
             if sl.in_use && sl.hw_armed {
                 let no_ack = (sl.flags & (RS_TX_FLAG_NO_ACK as u8)) != 0;
@@ -2138,7 +2339,28 @@ pub unsafe fn process_tx_complete() {
                         ^ ((sl.retries_done as u32) * 13))
                         & cw_mask;
 
-                    let need_reprogram = ba_partial_retry
+                    // 3-stage HT multi-rate retry fallback for single-MPDU transmissions:
+                    // on retries 2, 5, and 8 (paired with tx_retries_limit = 10),
+                    // clear Short GI and step down 2 MCS indices (floored at
+                    // 0x10 = MCS0 LGI, never 1 Mbps DSSS), spanning ~15 ms across
+                    // phone BT/BLE coexistence slices while reprogramming PLCP1/HT-SIG.
+                    let mut rate_stepped_down = false;
+                    if !sl.last_tx_was_ampdu
+                        && sl.frame_count == 1
+                        && (0x11..=0x1f).contains(&sl.rate)
+                        && (sl.retries_done == 2
+                            || sl.retries_done == 5
+                            || sl.retries_done == 8)
+                    {
+                        let next_rate = step_down_ht_retry_rate(sl.rate);
+                        if next_rate != sl.rate {
+                            sl.rate = next_rate;
+                            rate_stepped_down = true;
+                        }
+                    }
+
+                    let need_reprogram = rate_stepped_down
+                        || ba_partial_retry
                         || sl.last_tx_was_ampdu
                         || (sl.frame_count == 1 && (sl.flags & (RS_TX_FLAG_AMPDU as u8)) != 0);
                     if need_reprogram {
@@ -2168,9 +2390,12 @@ pub unsafe fn process_tx_complete() {
                         for i in 0..desc_n {
                             sl.dma[i].set_owner(1);
                         }
-                        let cfg = mmio::read32(tx_config_addr(slot));
-                        let cfg = (cfg & !WIFI_TX_CONFIG_BACKOFF_MASK)
-                            | ((backoff & 0x3ff) << WIFI_TX_CONFIG_BACKOFF_SHIFT);
+                        // Re-assert TX_EN and DEFAULT_TIMEOUT alongside backoff in case
+                        // hardware cleared or modified them on the failed attempt.
+                        let cfg = (mmio::read32(tx_config_addr(slot)) & 0xf000_0000)
+                            | WIFI_TX_CONFIG_TX_EN_BIT
+                            | ((backoff & 0x3ff) << WIFI_TX_CONFIG_BACKOFF_SHIFT)
+                            | WIFI_TX_CONFIG_DEFAULT_TIMEOUT;
                         mmio::write32(tx_config_addr(slot), cfg);
                     }
                     clear_tx_error_w1c(slot_err_mask);
@@ -2212,6 +2437,8 @@ pub unsafe fn process_tx_complete() {
                 let acked = !ack_failed;
                 release_and_report_tx_slot(&snap, acked, snap.retries_done);
             }
+        } else {
+            TX_SLOTS_MUX.exit();
         }
 
         let now_us = platform::time_us();
@@ -2224,12 +2451,75 @@ pub unsafe fn process_tx_complete() {
         }
         TX_SLOTS_MUX.exit();
         if run_pwctrl {
-            platform::tx_pwctrl_background(1, 0);
+            if allow_inline_pwctrl {
+                platform::tx_pwctrl_background(1, 0);
+            } else {
+                request_tx_pwctrl_background();
+            }
         }
     }
 }
 
-pub unsafe fn reclaim_tx_errors_and_timeouts(_force_err_check: bool) {
+struct LogBuf<const N: usize> {
+    buf: [u8; N],
+    pos: usize,
+}
+
+impl<const N: usize> LogBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            pos: 0,
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.pos);
+        let n = bytes.len().min(avail);
+        self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
+        self.pos += n;
+    }
+
+    fn push_u32_dec(&mut self, mut v: u32) {
+        let mut tmp = [0u8; 10];
+        let mut len = 0usize;
+        if v == 0 {
+            tmp[0] = b'0';
+            len = 1;
+        } else {
+            while v > 0 && len < tmp.len() {
+                tmp[len] = b'0' + (v % 10) as u8;
+                v /= 10;
+                len += 1;
+            }
+        }
+        while len > 0 {
+            len -= 1;
+            if self.pos < N {
+                self.buf[self.pos] = tmp[len];
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn push_hex(&mut self, v: u32, digits: usize) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let d = digits.min(8);
+        for i in (0..d).rev() {
+            if self.pos < N {
+                self.buf[self.pos] = HEX[((v >> (i * 4)) & 0xf) as usize];
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.pos]).unwrap_or("")
+    }
+}
+
+pub unsafe fn reclaim_tx_errors_and_timeouts(force_err_check: bool) {
     for slot in 0..(TX_SLOT_CNT as u32) {
         let slot_bit = 1u32 << slot;
         let slot_err_mask = tx_slot_err_mask(slot);
@@ -2238,60 +2528,164 @@ pub unsafe fn reclaim_tx_errors_and_timeouts(_force_err_check: bool) {
         let mut timed_out = false;
         let mut hw_err_idle = false;
         let mut had_frame = false;
+        let mut retrying = false;
+        let mut dbg_plcp0: u32 = 0;
+        let mut dbg_tx_cfg: u32 = 0;
+        let mut dbg_comp: u32 = 0;
+        let mut dbg_err: u32 = 0;
+        let mut dbg_own: u32 = 0;
+        let mut dbg_fc0: u32 = 0;
+        let mut dbg_age_ms: u32 = 0;
 
         TX_SLOTS_MUX.enter();
         let complete_mask = mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK;
         let err = mmio::read32(WIFI_TXQ_GET_STATE_ERROR);
         if (complete_mask & slot_bit) == 0 {
-            let sl = &mut (*TX_SLOTS.get())[slot as usize];
-            if sl.in_use && sl.hw_armed {
-                let now_us = platform::time_us();
-                let age_us = now_us - sl.tx_start_us;
-                let plcp_idle = (mmio::read32(tx_plcp0_addr(slot)) & 0xc000_0000) == 0;
+            let mut need_reprogram_backoff: Option<u32> = None;
+            {
+                let sl = &mut (*TX_SLOTS.get())[slot as usize];
+                if sl.in_use && sl.hw_armed {
+                    let now_us = platform::time_us();
+                    let age_us = now_us - sl.tx_start_us;
+                    let plcp0 = mmio::read32(tx_plcp0_addr(slot));
+                    let plcp_idle = (plcp0 & 0xc000_0000) == 0;
+                    let slot_err = (err & slot_err_mask) != 0;
+                    let slot_dma_err = (err & (1u32 << (16 + slot))) != 0;
+                    let no_ack = (sl.flags & (RS_TX_FLAG_NO_ACK as u8)) != 0;
 
-                if ((err & slot_err_mask) != 0 && (plcp_idle || (err & (1u32 << (16 + slot))) != 0))
-                    || (err != 0 && age_us > 10_000 && plcp_idle)
-                {
-                    hw_err_idle = true;
-                } else if age_us > TX_SLOT_TIMEOUT_US {
-                    timed_out = true;
-                }
+                    if slot_dma_err || (slot_err && (force_err_check || plcp_idle || age_us > 1_500))
+                    {
+                        hw_err_idle = true;
+                    } else if age_us > TX_SLOT_TIMEOUT_US {
+                        timed_out = true;
+                    }
 
-                if timed_out || hw_err_idle {
-                    mmio::clear_bits32(tx_config_addr(slot), WIFI_TX_CONFIG_TX_EN_BIT);
-                    mmio::clear_bits32(tx_plcp0_addr(slot), 0xc000_0000);
+                    if timed_out || hw_err_idle {
+                        mmio::clear_bits32(tx_config_addr(slot), WIFI_TX_CONFIG_TX_EN_BIT);
+                        mmio::clear_bits32(tx_plcp0_addr(slot), 0xc000_0000);
+                        clear_tx_error_w1c(slot_err_mask);
+                        clear_tx_complete_w1c(slot_bit);
+
+                        if !timed_out
+                            && !slot_dma_err
+                            && !no_ack
+                            && sl.frame_count > 0
+                            && sl.retries_done < sl.retries_limit
+                        {
+                            sl.retries_done += 1;
+                            let n_rem = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
+                            for i in 0..n_rem {
+                                let f = sl.frames[i];
+                                if !f.is_null() && !(*f).payload.is_null() && (*f).payload_length >= 2
+                                {
+                                    *(*f).payload.add(1) |= 0x08;
+                                }
+                            }
+                            if sl.retries_done >= 3 && (0x18..=0x1f).contains(&sl.rate) {
+                                sl.rate -= 8;
+                            }
+                            if sl.retries_done >= 5 && (0x11..=0x17).contains(&sl.rate) {
+                                sl.rate = (sl.rate - 2).max(0x10);
+                            }
+                            let cw_exp = ((sl.retries_done as u32) + 3).min(8);
+                            let cw_mask = (1u32 << cw_exp) - 1;
+                            let backoff = ((now_us as u32)
+                                ^ (slot * 37)
+                                ^ ((sl.retries_done as u32) * 13))
+                                & cw_mask;
+                            need_reprogram_backoff = Some(backoff);
+                            retrying = true;
+                        } else {
+                            dbg_plcp0 = plcp0;
+                            dbg_tx_cfg = mmio::read32(tx_config_addr(slot));
+                            dbg_comp = complete_mask;
+                            dbg_err = err;
+                            dbg_own = sl.dma[0].owner() as u32;
+                            dbg_fc0 =
+                                if !sl.frames[0].is_null() && !(*sl.frames[0]).payload.is_null() {
+                                    *(*sl.frames[0]).payload as u32
+                                } else {
+                                    0
+                                };
+                            dbg_age_ms = (age_us.max(0) / 1000) as u32;
+
+                            snap = *sl;
+                            had_frame = snap.frame_count > 0;
+                            sl.in_use = false;
+                            sl.hw_armed = false;
+                            sl.frame_count = 0;
+                            sl.frames = [ptr::null_mut(); AMPDU_MAX_SUBFRAMES];
+                            sl.tx_start_us = 0;
+                            sl.coex_req_event = 0;
+                            sl.report_status = false;
+                            sl.tx_ctx = ptr::null_mut();
+                            sl.last_tx_was_ampdu = false;
+                            sl.dma_desc_count = 0;
+                        }
+                    }
+                } else if !sl.in_use && (err & slot_err_mask) != 0 {
                     clear_tx_error_w1c(slot_err_mask);
-                    clear_tx_complete_w1c(slot_bit);
-                    snap = *sl;
-                    had_frame = snap.frame_count > 0;
-                    sl.in_use = false;
-                    sl.hw_armed = false;
-                    sl.frame_count = 0;
-                    sl.frames = [ptr::null_mut(); AMPDU_MAX_SUBFRAMES];
-                    sl.tx_start_us = 0;
-                    sl.coex_req_event = 0;
-                    sl.report_status = false;
-                    sl.tx_ctx = ptr::null_mut();
-                    sl.last_tx_was_ampdu = false;
-                    sl.dma_desc_count = 0;
                 }
-            } else if !sl.in_use && (err & slot_err_mask) != 0 {
+            }
+
+            if let Some(backoff) = need_reprogram_backoff {
+                program_tx_slot_hw(slot, backoff);
+                let sl = &mut (*TX_SLOTS.get())[slot as usize];
+                if sl.coex_req_event == 0 {
+                    let f0 = sl.frames[0];
+                    if !f0.is_null() && !(*f0).payload.is_null() {
+                        platform::coex_tx_prepare(
+                            slot,
+                            (*f0).payload,
+                            (*f0).payload_length,
+                            &mut sl.coex_req_event as *mut u8,
+                        );
+                    }
+                }
                 clear_tx_error_w1c(slot_err_mask);
+                clear_tx_complete_w1c(slot_bit);
+                sl.tx_start_us = platform::time_us();
+                tx_dma_memory_barrier();
+                mmio::set_bits32(tx_plcp0_addr(slot), 0xc000_0000);
             }
         }
         TX_SLOTS_MUX.exit();
 
+        if retrying {
+            continue;
+        }
+
         if had_frame {
             let cnt = TX_TIMEOUT_RECLAIM_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-            if cnt <= 3 || (cnt % 50) == 0 {
-                platform::log_msg(
-                    2,
-                    if timed_out {
-                        "reclaimed stuck tx slot (timeout)"
-                    } else {
-                        "reclaimed stuck tx slot (hw_err)"
-                    },
-                );
+            if cnt <= 5 || (cnt % 50) == 0 {
+                let mut lb = LogBuf::<192>::new();
+                lb.push_str(if timed_out {
+                    "reclaimed stuck tx slot (timeout) s="
+                } else {
+                    "reclaimed stuck tx slot (hw_err) s="
+                });
+                lb.push_u32_dec(slot);
+                lb.push_str(" fc=0x");
+                lb.push_hex(dbg_fc0, 2);
+                lb.push_str(" r=0x");
+                lb.push_hex(snap.rate, 2);
+                lb.push_str(" fl=0x");
+                lb.push_hex(snap.flags as u32, 2);
+                lb.push_str(" rt=");
+                lb.push_u32_dec(snap.retries_done as u32);
+                lb.push_str(" own=");
+                lb.push_u32_dec(dbg_own);
+                lb.push_str(" age=");
+                lb.push_u32_dec(dbg_age_ms);
+                lb.push_str(" plcp0=0x");
+                lb.push_hex(dbg_plcp0, 8);
+                lb.push_str(" cfg=0x");
+                lb.push_hex(dbg_tx_cfg, 8);
+                lb.push_str(" err=0x");
+                lb.push_hex(dbg_err, 8);
+                lb.push_str(" cmp=0x");
+                lb.push_hex(dbg_comp, 2);
+                platform::log_msg(2, lb.as_str());
             }
             release_and_report_tx_slot(&snap, false, snap.retries_limit);
         } else if snap.coex_req_event != 0 {
@@ -2380,12 +2774,32 @@ unsafe fn setup_rx_chain() {
     mmio::clear_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
     *RX_CHAIN_BEGIN.get() = ptr::null_mut();
     *RX_CHAIN_LAST.get() = ptr::null_mut();
+    *S_RX_POOL.get() = [ptr::null_mut(); RX_BUFFER_AMOUNT];
 
-    for _ in 0..RX_BUFFER_AMOUNT {
-        let item = platform::dma_malloc(core::mem::size_of::<dma_list_item>()) as *mut dma_list_item;
+    const MIN_BASELINE_RX_BUFFERS: usize = 8;
+    const MIN_POST_RX_DMA_FREE_BYTES: usize = 64 * 1024;
+    let per_buf_bytes = core::mem::size_of::<dma_list_item>() + RX_BUFFER_SIZE;
+    let mut allocated: u32 = 0;
+
+    for i in 0..RX_BUFFER_AMOUNT {
+        if i >= MIN_BASELINE_RX_BUFFERS
+            && platform::dma_free_bytes()
+                < MIN_POST_RX_DMA_FREE_BYTES.saturating_add(per_buf_bytes)
+        {
+            break;
+        }
+        let item =
+            platform::dma_malloc(core::mem::size_of::<dma_list_item>()) as *mut dma_list_item;
+        if i >= MIN_BASELINE_RX_BUFFERS && item.is_null() {
+            break;
+        }
         assert_dma_internal_ptr(item);
 
         let packet = platform::dma_malloc(RX_BUFFER_SIZE);
+        if i >= MIN_BASELINE_RX_BUFFERS && packet.is_null() {
+            platform::dma_free(item as *mut u8, core::mem::size_of::<dma_list_item>());
+            break;
+        }
         assert_dma_internal_ptr(packet);
 
         ptr::write_bytes(item, 0, 1);
@@ -2399,11 +2813,21 @@ unsafe fn setup_rx_chain() {
         if (*RX_CHAIN_LAST.get()).is_null() {
             *RX_CHAIN_LAST.get() = item;
         }
+        (*S_RX_POOL.get())[allocated as usize] = item;
+        allocated += 1;
     }
+    RX_CHAIN_ALLOCATED.store(allocated, Ordering::Relaxed);
     *RX_CHAIN_BEGIN.get() = prev;
+    *LAST_RX_ACTIVITY_US.get() = platform::time_us();
+    *RX_WATCHDOG_THRESHOLD_US.get() = RX_WATCHDOG_INIT_US;
     set_rx_base_address(prev);
     update_rx_chain();
     RX_CHAIN_MUX.exit();
+}
+
+#[inline(always)]
+pub const fn is_rx_dscr_idle(reg_val: u32) -> bool {
+    (reg_val & 0x000f_ffff) == 0
 }
 
 pub unsafe fn recover_rx_chain() {
@@ -2418,6 +2842,23 @@ pub unsafe fn recover_rx_chain() {
     RX_CHAIN_MUX.exit();
 }
 
+/// Reloads `WIFI_BASE_RX_DSCR` only when RX DMA is idle, TX/MAC recovery is not
+/// paused, and the head descriptor at `RX_CHAIN_BEGIN` is owned by hardware
+/// with no unread payload (`owner != 0 && has_data == 0`). Never skips past an
+/// unread or aborted head descriptor so software FIFO order is preserved.
+unsafe fn restart_rx_dma_if_idle_locked() {
+    if S_TX_PAUSED.load(Ordering::Acquire) || !is_rx_dscr_idle(mmio::read32(WIFI_NEXT_RX_DSCR)) {
+        return;
+    }
+    let begin = *RX_CHAIN_BEGIN.get();
+    if !begin.is_null() && (*begin).owner() != 0 && (*begin).has_data() == 0 {
+        mmio::clear_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
+        set_rx_base_address(begin);
+        update_rx_chain();
+        mmio::set_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
+    }
+}
+
 #[cfg_attr(any(target_arch = "xtensa", target_os = "none"), no_mangle)]
 pub unsafe extern "C" fn rs_recycle_dma_item(item: *mut dma_list_item) {
     if item.is_null() {
@@ -2430,47 +2871,36 @@ pub unsafe extern "C" fn rs_recycle_dma_item(item: *mut dma_list_item) {
     (*item).next = ptr::null_mut();
 
     RX_CHAIN_MUX.enter();
+    let paused = S_TX_PAUSED.load(Ordering::Acquire);
     let begin = *RX_CHAIN_BEGIN.get();
     if !begin.is_null() {
         let last = *RX_CHAIN_LAST.get();
         (*last).next = item;
-        update_rx_chain();
-        if mmio::read32(WIFI_NEXT_RX_DSCR) == WIFI_NEXT_RX_DSCR_IDLE {
-            let last_dscr: *mut dma_list_item = if IS_ESP32S3 {
-                let last_off = mmio::read32(WIFI_LAST_RX_DSCR) & 0x000f_ffff;
-                if last_off != 0 {
-                    ((mmio::read32(WIFI_RX_DSCR_UPPER_BITS) & 0xfff0_0000) | last_off) as usize
-                        as *mut dma_list_item
-                } else {
-                    ptr::null_mut()
-                }
-            } else {
-                mmio::read32(WIFI_LAST_RX_DSCR) as usize as *mut dma_list_item
-            };
-
-            if last_dscr.is_null() {
-                set_rx_base_address(begin);
-            } else if item != last_dscr {
-                if !(*last_dscr).next.is_null() {
-                    set_rx_base_address((*last_dscr).next);
-                } else {
-                    set_rx_base_address(item);
-                }
-            }
-        }
         *RX_CHAIN_LAST.get() = item;
+        if !paused {
+            update_rx_chain();
+            restart_rx_dma_if_idle_locked();
+        }
     } else {
         *RX_CHAIN_BEGIN.get() = item;
         *RX_CHAIN_LAST.get() = item;
-        set_rx_base_address(item);
-        update_rx_chain();
-        mmio::set_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
+        if !paused {
+            mmio::clear_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
+            set_rx_base_address(item);
+            update_rx_chain();
+            mmio::set_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
+        }
     }
     RX_CHAIN_MUX.exit();
 }
 
 pub unsafe fn should_accept_rx_frame(pkt: *const wifi_promiscuous_pkt_openmac_t) -> bool {
-    if pkt.is_null() || (*pkt).rx_ctrl.sig_len() < 24 {
+    let max_sig_len =
+        RX_BUFFER_SIZE.saturating_sub(core::mem::size_of::<wifi_promiscuous_pkt_openmac_t>());
+    if pkt.is_null()
+        || (*pkt).rx_ctrl.sig_len() < 20
+        || ((*pkt).rx_ctrl.sig_len() as usize) > max_sig_len
+    {
         return false;
     }
 
@@ -2503,6 +2933,9 @@ pub unsafe fn should_accept_rx_frame(pkt: *const wifi_promiscuous_pkt_openmac_t)
         if stype == 8 || stype == 9 {
             return sig_len >= 24 && !is_mc;
         }
+        if stype == 10 {
+            return sig_len >= 20 && !is_mc;
+        }
         return false;
     }
 
@@ -2521,6 +2954,12 @@ pub unsafe fn should_accept_rx_frame(pkt: *const wifi_promiscuous_pkt_openmac_t)
             }
             return to_from_ds == 0x03;
         }
+        if mode == rs_operating_mode_t::RS_MODE_MESH_AP {
+            if is_mc {
+                return to_from_ds == 0x01 || to_from_ds == 0x02 || to_from_ds == 0x03;
+            }
+            return to_from_ds == 0x01 || to_from_ds == 0x03;
+        }
         return to_from_ds != 0x03;
     }
 
@@ -2531,16 +2970,22 @@ pub unsafe fn handle_rx_messages() {
     let mut received = 0usize;
     while received < RX_BUFFER_AMOUNT {
         let mut current: *mut dma_list_item = ptr::null_mut();
+        let mut had_data = false;
         RX_CHAIN_MUX.enter();
         let begin = *RX_CHAIN_BEGIN.get();
-        if !begin.is_null() && (*begin).has_data() != 0 {
+        if !begin.is_null() && ((*begin).has_data() != 0 || (*begin).owner() == 0) {
             current = begin;
+            had_data = (*current).has_data() != 0;
             let next = (*current).next;
             *RX_CHAIN_BEGIN.get() = next;
             if next.is_null() {
                 *RX_CHAIN_LAST.get() = ptr::null_mut();
             }
             (*current).next = ptr::null_mut();
+            if had_data {
+                *LAST_RX_ACTIVITY_US.get() = platform::time_us();
+                *RX_WATCHDOG_THRESHOLD_US.get() = RX_WATCHDOG_INIT_US;
+            }
         }
         RX_CHAIN_MUX.exit();
 
@@ -2548,6 +2993,13 @@ pub unsafe fn handle_rx_messages() {
             break;
         }
         received += 1;
+
+        if !had_data {
+            // Hardware cleared owner=0 without setting has_data=1 (PHY/CRC/sniffer abort):
+            // recycle immediately so it can never head-of-line block valid frames behind it.
+            rs_recycle_dma_item(current);
+            continue;
+        }
 
         platform::csi_process_rx_dma_item(
             current,
@@ -2563,6 +3015,124 @@ pub unsafe fn handle_rx_messages() {
         RX_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
         platform::c_hand_rx_to_mac_stack(current);
     }
+}
+
+/// Stepped-backoff RX idle watchdog (`4 s -> 8 s -> 16 s`) performing a full
+/// WDEV MAC RX recovery when no RX frames arrive within the active threshold.
+pub unsafe fn check_rx_idle_watchdog(now_us: i64) -> bool {
+    let stale = {
+        RX_CHAIN_MUX.enter();
+        let thresh =
+            (*RX_WATCHDOG_THRESHOLD_US.get()).clamp(RX_WATCHDOG_INIT_US, RX_WATCHDOG_MAX_US);
+        let s = now_us.saturating_sub(*LAST_RX_ACTIVITY_US.get()) >= thresh;
+        RX_CHAIN_MUX.exit();
+        s
+    };
+    if !stale {
+        return false;
+    }
+
+    handle_rx_messages();
+
+    let mut diag_chain_len: u32 = 0;
+    let diag_alloc = RX_CHAIN_ALLOCATED.load(Ordering::Relaxed);
+    let diag_next_dscr = mmio::read32(WIFI_NEXT_RX_DSCR);
+    let diag_bm084 = mmio::read32(WIFI_MAC_BITMASK_084);
+    let diag_int_cnt = INTERRUPT_COUNT.load(Ordering::Relaxed);
+    let diag_rx_cnt = RX_FRAME_COUNT.load(Ordering::Relaxed);
+    let diag_agg = mmio::read32(WIFI_MAC_RX_AGG_CTRL);
+
+    RX_CHAIN_MUX.enter();
+    let now_after = platform::time_us();
+    let thresh = (*RX_WATCHDOG_THRESHOLD_US.get()).clamp(RX_WATCHDOG_INIT_US, RX_WATCHDOG_MAX_US);
+    if now_after.saturating_sub(*LAST_RX_ACTIVITY_US.get()) < thresh {
+        RX_CHAIN_MUX.exit();
+        return false;
+    }
+    *LAST_RX_ACTIVITY_US.get() = now_after;
+    *RX_WATCHDOG_THRESHOLD_US.get() = (thresh * 2).min(RX_WATCHDOG_MAX_US);
+    let mut c_ptr = *RX_CHAIN_BEGIN.get();
+    while !c_ptr.is_null() && (diag_chain_len as usize) <= RX_BUFFER_AMOUNT {
+        diag_chain_len += 1;
+        c_ptr = (*c_ptr).next;
+    }
+    RX_CHAIN_MUX.exit();
+
+    let trig_cnt = RX_WATCHDOG_TRIGGER_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if trig_cnt <= 5 || (trig_cnt % 15) == 0 {
+        let mut lb = LogBuf::<192>::new();
+        lb.push_str("rx idle watchdog chain_len=");
+        lb.push_u32_dec(diag_chain_len);
+        lb.push_str(" alloc=");
+        lb.push_u32_dec(diag_alloc);
+        lb.push_str(" next_dscr=0x");
+        lb.push_hex(diag_next_dscr, 8);
+        lb.push_str(" bm084=0x");
+        lb.push_hex(diag_bm084, 8);
+        lb.push_str(" int_cnt=");
+        lb.push_u32_dec(diag_int_cnt);
+        lb.push_str(" rx_cnt=");
+        lb.push_u32_dec(diag_rx_cnt);
+        lb.push_str(" agg=0x");
+        lb.push_hex(diag_agg, 8);
+        platform::log_msg(2, lb.as_str());
+    }
+
+    S_TX_PAUSED.store(true, Ordering::Release);
+    quiesce_tx_slots_for_channel_switch();
+    deinit_mac();
+
+    S_BA_RX_MUX.enter();
+    sync_hw_ba_rx_agg_ctrl_locked();
+    S_BA_RX_MUX.exit();
+
+    RX_CHAIN_MUX.enter();
+    mmio::clear_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
+    let begin = *RX_CHAIN_BEGIN.get();
+    if !begin.is_null() {
+        let mut cur = begin;
+        let mut tail = begin;
+        let mut steps = 0usize;
+        while !cur.is_null() && steps <= RX_BUFFER_AMOUNT {
+            let sz = (*cur).size();
+            (*cur).set_length(sz);
+            (*cur).set_has_data(0);
+            (*cur).set_owner(1);
+            tail = cur;
+            cur = (*cur).next;
+            steps += 1;
+        }
+        *RX_CHAIN_LAST.get() = tail;
+        set_rx_base_address(begin);
+        update_rx_chain();
+    }
+    RX_CHAIN_MUX.exit();
+
+    #[cfg(any(target_arch = "xtensa", target_os = "none"))]
+    {
+        let ch = S_CURRENT_CHANNEL.load(Ordering::Relaxed).clamp(1, 13);
+        let bw = bw_from_u8(S_CURRENT_BW.load(Ordering::Relaxed));
+        let phy_bw: u8 = match bw {
+            rs_chan_bw_t::RS_BW_40_ABOVE => 1,
+            rs_chan_bw_t::RS_BW_40_BELOW => 0xff,
+            _ => 0,
+        };
+        platform::phy_set_chan_and_agc(ch, phy_bw, init_mac);
+    }
+    #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+    {
+        init_mac();
+    }
+
+    RX_CHAIN_MUX.enter();
+    if !(*RX_CHAIN_BEGIN.get()).is_null() {
+        mmio::set_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
+    }
+    *LAST_RX_ACTIVITY_US.get() = platform::time_us();
+    RX_CHAIN_MUX.exit();
+
+    S_TX_PAUSED.store(false, Ordering::Release);
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -2639,7 +3209,7 @@ pub unsafe extern "C" fn filters_set_scanning_mode(interface: u8, own_mac: *cons
     if interface >= NUM_VIFS || own_mac.is_null() {
         return;
     }
-    if openmac_hw_get_operating_mode() != rs_operating_mode_t::RS_MODE_MESH {
+    if !is_mesh_mode(openmac_hw_get_operating_mode()) {
         mmio::clear_bits32(WIFI_RX_SNIFFER_CTRL, (1 << 15) | 0xe0);
     }
     S_RX_BA_IF_IDX.store(interface & 0x03, Ordering::Relaxed);
@@ -2659,7 +3229,7 @@ pub unsafe extern "C" fn filters_set_client_mode(
     if interface >= NUM_VIFS || own_mac.is_null() || bssid.is_null() {
         return;
     }
-    if openmac_hw_get_operating_mode() != rs_operating_mode_t::RS_MODE_MESH {
+    if !is_mesh_mode(openmac_hw_get_operating_mode()) {
         mmio::clear_bits32(WIFI_RX_SNIFFER_CTRL, (1 << 15) | 0xe0);
     }
     S_RX_BA_IF_IDX.store(interface & 0x03, Ordering::Relaxed);
@@ -2675,17 +3245,19 @@ pub unsafe extern "C" fn filters_set_ap_mode(interface: u8, bssid: *const u8) {
     if interface >= NUM_VIFS || bssid.is_null() {
         return;
     }
-    if openmac_hw_get_operating_mode() != rs_operating_mode_t::RS_MODE_MESH {
+    if !is_mesh_mode(openmac_hw_get_operating_mode()) {
         mmio::clear_bits32(WIFI_RX_SNIFFER_CTRL, (1 << 15) | 0xe0);
+        S_RX_BA_IF_IDX.store(interface & 0x03, Ordering::Relaxed);
     }
-    S_RX_BA_IF_IDX.store(interface & 0x03, Ordering::Relaxed);
     set_mac_addr_filter(interface, bssid);
     set_bssid_filter(interface, bssid);
     set_enable_mac_addr_filter(interface, true);
     set_enable_bssid_filter(interface, false);
     set_some_kind_of_rx_policy(interface, false);
 
-    hal_mac_tsf_reset_openmac(1);
+    if !is_mesh_mode(openmac_hw_get_operating_mode()) {
+        hal_mac_tsf_reset_openmac(1);
+    }
     mmio::set_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
 }
 
@@ -2695,6 +3267,11 @@ pub unsafe extern "C" fn filters_set_mesh_mode(interface: u8, own_mac: *const u8
         return;
     }
     S_RX_BA_IF_IDX.store(interface & 0x03, Ordering::Relaxed);
+    S_BA_RX_MUX.enter();
+    if *S_BA_RX_ACTIVE_COUNT.get() == 0 {
+        mmio::clear_bits32(WIFI_MAC_RX_AGG_CTRL, 1 << 27);
+    }
+    S_BA_RX_MUX.exit();
     set_mac_addr_filter(interface, own_mac);
     set_enable_mac_addr_filter(interface, true);
     set_enable_bssid_filter(interface, false);
@@ -2710,24 +3287,95 @@ pub unsafe extern "C" fn filters_set_mesh_mode(interface: u8, own_mac: *const u8
 // Main hardware FreeRTOS task
 // ---------------------------------------------------------------------------
 
+#[inline(always)]
+unsafe fn dispatch_hardware_queue_entry(
+    queue_entry: &HardwareQueueEntry,
+    rx_sem: platform::SemaphoreHandle,
+    pending_cause: &mut u32,
+) {
+    match queue_entry.entry_type {
+        HardwareQueueEntryType::Rx => {
+            *pending_cause |= queue_entry.content.rx.interrupt_received;
+            let _ = platform::sem_give(rx_sem);
+        }
+        HardwareQueueEntryType::Tx => {}
+        HardwareQueueEntryType::ChangeChannel => {
+            let cc = queue_entry.content.change_channel;
+            change_channel_to_ex(cc.channel, cc.bw);
+        }
+        HardwareQueueEntryType::TxPwctrl => {
+            platform::tx_pwctrl_background(1, 0);
+        }
+        HardwareQueueEntryType::CoexStart => {
+            platform::coex_handle_start_event();
+        }
+        HardwareQueueEntryType::CoexSchm => {
+            platform::coex_handle_schm_event();
+        }
+        HardwareQueueEntryType::CoexTbtt => {
+            platform::coex_handle_tbtt_event();
+        }
+        HardwareQueueEntryType::CoexStatus => {
+            platform::coex_handle_status_event(queue_entry.content.coex_status.connected);
+        }
+    }
+}
+
+/// Pops one event from `HARDWARE_EVENT_QUEUE` (waiting up to `wait_ticks`),
+/// then drains up to 32 additional queued events non-blockingly so `rx_sem`
+/// permits are returned in batches without a 1-event-per-loop bottleneck.
+pub unsafe fn drain_hardware_event_queue_once(pending_cause: &mut u32, wait_ticks: u32) -> usize {
+    let q = *HARDWARE_EVENT_QUEUE.get();
+    let rx_sem = *RX_QUEUE_RESOURCES.get();
+    if q.is_null() {
+        return 0;
+    }
+    let mut drained = 0usize;
+    let mut queue_entry = HardwareQueueEntry::zeroed(HardwareQueueEntryType::Rx);
+    if platform::queue_receive(
+        q,
+        &mut queue_entry as *mut HardwareQueueEntry as *mut c_void,
+        wait_ticks,
+    ) {
+        dispatch_hardware_queue_entry(&queue_entry, rx_sem, pending_cause);
+        drained += 1;
+        for _ in 0..32 {
+            if !platform::queue_receive(
+                q,
+                &mut queue_entry as *mut HardwareQueueEntry as *mut c_void,
+                0,
+            ) {
+                break;
+            }
+            dispatch_hardware_queue_entry(&queue_entry, rx_sem, pending_cause);
+            drained += 1;
+        }
+    }
+    drained
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
     let init_channel: u8 = sdkconfig::CONFIG_OPENMAC_MESH_CHANNEL as u8;
 
     let q = platform::queue_create(
-        (RX_BUFFER_AMOUNT + 16) as u32,
+        (RX_BUFFER_AMOUNT + 32) as u32,
         core::mem::size_of::<HardwareQueueEntry>() as u32,
     );
     assert!(!q.is_null());
     *HARDWARE_EVENT_QUEUE.get() = q;
 
-    let rx_sem = platform::sem_create_counting(RX_BUFFER_AMOUNT as u32, RX_BUFFER_AMOUNT as u32);
+    let rx_sem_cap = (RX_BUFFER_AMOUNT + 16) as u32;
+    let rx_sem = platform::sem_create_counting(rx_sem_cap, rx_sem_cap);
     assert!(!rx_sem.is_null());
     *RX_QUEUE_RESOURCES.get() = rx_sem;
 
     setup_tx_ampdu_stage();
 
     hwinit();
+    S_BA_RX_MUX.enter();
+    sync_hw_ba_rx_agg_ctrl_locked();
+    S_BA_RX_MUX.exit();
     platform::coex_init(init_channel);
     setup_interrupt();
     setup_rx_chain();
@@ -2743,57 +3391,61 @@ pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
     mmio::set_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
     S_HW_READY.store(true, Ordering::Release);
 
-    platform::log_msg(3, "Wi-Fi hardware ready");
+    {
+        let mut lb = LogBuf::<96>::new();
+        lb.push_str("Wi-Fi hardware ready rx_bufs=");
+        lb.push_u32_dec(RX_CHAIN_ALLOCATED.load(Ordering::Relaxed));
+        lb.push_str(" free_dma=");
+        lb.push_u32_dec(platform::dma_free_bytes().min(u32::MAX as usize) as u32);
+        platform::log_msg(3, lb.as_str());
+    }
     platform::start_mac_task();
 
     let mut last_stats_us = platform::time_us();
     let mut last_reclaim_us = last_stats_us;
+    RX_CHAIN_MUX.enter();
+    *LAST_RX_ACTIVITY_US.get() = last_stats_us;
+    *RX_WATCHDOG_THRESHOLD_US.get() = RX_WATCHDOG_INIT_US;
+    RX_CHAIN_MUX.exit();
 
     loop {
         let mut pending_cause = PENDING_DMA_INT_CAUSE.swap(0, Ordering::Acquire);
-        let mut queue_entry = HardwareQueueEntry::zeroed(HardwareQueueEntryType::Rx);
-        if platform::queue_receive(
-            q,
-            &mut queue_entry as *mut HardwareQueueEntry as *mut c_void,
-            platform::ms_to_ticks(50),
-        ) {
-            match queue_entry.entry_type {
-                HardwareQueueEntryType::Rx => {
-                    pending_cause |= queue_entry.content.rx.interrupt_received;
-                    let _ = platform::sem_give(rx_sem);
-                }
-                HardwareQueueEntryType::Tx => {}
-                HardwareQueueEntryType::ChangeChannel => {
-                    let cc = queue_entry.content.change_channel;
-                    change_channel_to_ex(cc.channel, cc.bw);
-                }
-                HardwareQueueEntryType::TxPwctrl => {
-                    platform::tx_pwctrl_background(1, 0);
-                }
-                HardwareQueueEntryType::CoexStart => {
-                    platform::coex_handle_start_event();
-                }
-                HardwareQueueEntryType::CoexSchm => {
-                    platform::coex_handle_schm_event();
-                }
-                HardwareQueueEntryType::CoexTbtt => {
-                    platform::coex_handle_tbtt_event();
-                }
-                HardwareQueueEntryType::CoexStatus => {
-                    platform::coex_handle_status_event(queue_entry.content.coex_status.connected);
-                }
-            }
-        }
+        let rx_ready_pre = {
+            RX_CHAIN_MUX.enter();
+            let begin = *RX_CHAIN_BEGIN.get();
+            let ready = !begin.is_null() && ((*begin).has_data() != 0 || (*begin).owner() == 0);
+            RX_CHAIN_MUX.exit();
+            ready
+        };
+        let tx_done_ready = (mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK) != 0;
+        let wait_ticks = if pending_cause != 0 || rx_ready_pre || tx_done_ready {
+            0
+        } else {
+            platform::ms_to_ticks(2).max(1)
+        };
+        let _ = drain_hardware_event_queue_once(&mut pending_cause, wait_ticks);
 
-        // Also absorb any ISR causes latched while the queue receive returned.
+        // Also absorb any ISR causes latched while draining the event queue.
         pending_cause |= PENDING_DMA_INT_CAUSE.swap(0, Ordering::Acquire);
 
         if (pending_cause & 0x60_0000) != 0 {
             platform::log_msg(1, "fatal MAC DMA error, recovering RX chain");
             recover_rx_chain();
         }
-        if (pending_cause & 0x0100_4024) != 0 {
+        let rx_ready = {
+            RX_CHAIN_MUX.enter();
+            let begin = *RX_CHAIN_BEGIN.get();
+            let ready = !begin.is_null() && ((*begin).has_data() != 0 || (*begin).owner() == 0);
+            RX_CHAIN_MUX.exit();
+            ready
+        };
+        if (pending_cause & 0x0100_4024) != 0 || rx_ready {
             handle_rx_messages();
+        }
+        if is_rx_dscr_idle(mmio::read32(WIFI_NEXT_RX_DSCR)) {
+            RX_CHAIN_MUX.enter();
+            restart_rx_dma_if_idle_locked();
+            RX_CHAIN_MUX.exit();
         }
 
         // Always drain completed TX slots on every iteration to prevent missed TX IRQs.
@@ -2805,6 +3457,7 @@ pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
             reclaim_tx_errors_and_timeouts((pending_cause & (0x8_0000 | 0x100)) != 0);
             last_reclaim_us = now_us;
         }
+        let _ = check_rx_idle_watchdog(now_us);
 
         platform::coex_watchdog_tick(now_us);
         if now_us - last_stats_us >= 5_000_000 {
@@ -2904,5 +3557,733 @@ pub mod host_test {
     pub fn reset_ht40_saved() {
         S_HT40_CTRL_SAVED.store(false, Ordering::Relaxed);
         S_HT40_CTRL_DEFAULT.store(0, Ordering::Relaxed);
+    }
+
+    pub fn rx_ba_if_idx() -> u8 {
+        S_RX_BA_IF_IDX.load(Ordering::Relaxed)
+    }
+
+    pub fn timeout_reclaim_count() -> u32 {
+        TX_TIMEOUT_RECLAIM_COUNT.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_timeout_reclaim_count() {
+        TX_TIMEOUT_RECLAIM_COUNT.store(0, Ordering::Relaxed);
+    }
+
+    pub unsafe fn call_setup_rx_chain_and_count() -> usize {
+        setup_rx_chain();
+        let mut cnt = 0usize;
+        let mut cur = *RX_CHAIN_BEGIN.get();
+        while !cur.is_null() && cnt < 64 {
+            cnt += 1;
+            cur = (*cur).next;
+        }
+        cnt
+    }
+
+    pub unsafe fn set_rx_chain_bounds(begin: *mut dma_list_item, last: *mut dma_list_item) {
+        RX_CHAIN_MUX.enter();
+        *RX_CHAIN_BEGIN.get() = begin;
+        *RX_CHAIN_LAST.get() = last;
+        *LAST_RX_ACTIVITY_US.get() = platform::time_us();
+        *RX_WATCHDOG_THRESHOLD_US.get() = RX_WATCHDOG_INIT_US;
+        RX_CHAIN_MUX.exit();
+    }
+
+    pub unsafe fn rx_watchdog_threshold_us() -> i64 {
+        RX_CHAIN_MUX.enter();
+        let v = *RX_WATCHDOG_THRESHOLD_US.get();
+        RX_CHAIN_MUX.exit();
+        v
+    }
+
+    pub unsafe fn rx_pool_item(idx: usize) -> *mut dma_list_item {
+        (*S_RX_POOL.get())[idx]
+    }
+
+    pub fn tx_slots_full_count() -> u32 {
+        S_TX_SLOTS_FULL_COUNT.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_tx_slots_full_count() {
+        S_TX_SLOTS_FULL_COUNT.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static UNIT_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_frame(buf: &mut [u8], frame: &mut rs_smart_frame_t, len: usize) {
+        buf[0] = 0x08;
+        buf[1] = 0x00;
+        buf[4..10].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
+        frame.payload = buf.as_mut_ptr();
+        frame.payload_length = len;
+        frame.payload_size = buf.len();
+        frame.rate = 0x0b;
+        frame.flags = RS_TX_FLAG_REPORT_STATUS as u8;
+        frame.crypto_key_slot = 0x1f;
+        frame.tid = 0;
+        frame.tx_retries_limit = 3;
+        frame.tx_ctx = ptr::null_mut();
+    }
+
+    #[test]
+    fn reclaim_does_not_cross_slot_false_trigger() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(16, 100_000);
+        unsafe {
+            host_test::reset_tx_state();
+            host_test::reset_timeout_reclaim_count();
+
+            let mut buf = [0u8; 64];
+            let mut f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut buf, &mut f, 32);
+            assert!(transmit_80211_frame(&mut f));
+            // Non-high-priority frame uses slot 1.
+            assert!(host_test::tx_slot_in_use(1));
+
+            // Simulate PLCP idle on slot 1, and an error bit belonging only to slot 2.
+            mmio::clear_bits32(tx_plcp0_addr(1), 0xc000_0000);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << 2);
+            platform::HOST_MOCK.lock().unwrap().time_us = 120_000; // age 20ms > 10ms
+
+            reclaim_tx_errors_and_timeouts(true);
+            assert!(host_test::tx_slot_in_use(1));
+            assert_eq!(host_test::timeout_reclaim_count(), 0);
+
+            // Setting slot 1's DMA error bit (bit 17) reclaims slot 1 immediately without retry.
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << (16 + 1));
+            reclaim_tx_errors_and_timeouts(true);
+            assert!(!host_test::tx_slot_in_use(1));
+            assert_eq!(host_test::timeout_reclaim_count(), 1);
+        }
+    }
+
+    #[test]
+    fn reclaim_clears_slot_err_even_when_plcp_remains_armed() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(16, 100_000);
+        unsafe {
+            host_test::reset_tx_state();
+            host_test::reset_timeout_reclaim_count();
+
+            let mut buf = [0u8; 64];
+            let mut f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut buf, &mut f, 32);
+            *f.payload = 0x80; // Beacon
+            f.flags = RS_TX_FLAG_NO_ACK as u8;
+            f.rate = 0x00;
+            assert!(transmit_80211_frame(&mut f));
+            assert!(host_test::tx_slot_in_use(0) || host_test::tx_slot_in_use(1));
+            let s = if host_test::tx_slot_in_use(1) { 1 } else { 0 };
+
+            // Live ESP32-S3 symptom on NO_ACK beacon: plcp0[31:30] still 0xc, err has slot bit, cmp == 0.
+            mmio::set_bits32(tx_plcp0_addr(s as u32), 0xc000_0000);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << s);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);
+
+            // Without force_err_check and age <= 1.5ms, wait briefly.
+            platform::HOST_MOCK.lock().unwrap().time_us = 101_000;
+            reclaim_tx_errors_and_timeouts(false);
+            assert!(host_test::tx_slot_in_use(s));
+
+            // After 1.5ms (or on IRQ force_err_check), NO_ACK beacon reclaims immediately without retry.
+            platform::HOST_MOCK.lock().unwrap().time_us = 102_000;
+            reclaim_tx_errors_and_timeouts(false);
+            assert!(!host_test::tx_slot_in_use(s));
+            assert_eq!(host_test::timeout_reclaim_count(), 1);
+            assert_eq!(mmio::read32(tx_plcp0_addr(s as u32)) & 0xc000_0000, 0);
+        }
+    }
+
+    #[test]
+    fn reclaim_retries_ampdu_slot_err_with_rate_stepdown_before_dropping() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(16, 200_000);
+        unsafe {
+            host_test::reset_tx_state();
+            host_test::reset_timeout_reclaim_count();
+
+            let mut buf = [0u8; 64];
+            let mut f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut buf, &mut f, 36);
+            *f.payload = 0x88; // QoS Data
+            f.rate = 0x1f; // MCS7 SGI
+            f.flags = (RS_TX_FLAG_AMPDU | RS_TX_FLAG_REPORT_STATUS) as u8;
+            f.tx_retries_limit = 6;
+            assert!(transmit_80211_frame(&mut f));
+            assert!(host_test::tx_slot_in_use(1));
+            assert!(host_test::tx_slot_last_was_ampdu(1));
+
+            let expected_rates = [0x1f, 0x1f, 0x17, 0x17, 0x15, 0x13];
+            for (i, &exp_rate) in expected_rates.iter().enumerate() {
+                // Simulate ESP32-S3 BA_WAIT miss: plcp0 stays armed (0xc000_0000), slot_err set, cmp == 0.
+                mmio::set_bits32(tx_plcp0_addr(1), 0xc000_0000);
+                mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << 1);
+                mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);
+                platform::HOST_MOCK.lock().unwrap().time_us += 2_000;
+
+                reclaim_tx_errors_and_timeouts(true);
+                assert!(host_test::tx_slot_in_use(1));
+                assert_eq!(host_test::tx_slot_retries_done(1), (i + 1) as u8);
+                assert_eq!(host_test::tx_slot_rate(1), exp_rate);
+                // Single-frame AMPDU retry falls back to non-AMPDU ACK_WAIT!
+                assert!(!host_test::tx_slot_last_was_ampdu(1));
+                assert_ne!(*f.payload.add(1) & 0x08, 0); // FC.Retry set
+                assert_eq!(host_test::timeout_reclaim_count(), 0);
+            }
+
+            // 7th error (retries_done == retries_limit == 6) finally reclaims and reports failure.
+            mmio::set_bits32(tx_plcp0_addr(1), 0xc000_0000);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << 1);
+            reclaim_tx_errors_and_timeouts(true);
+            assert!(!host_test::tx_slot_in_use(1));
+            assert_eq!(host_test::timeout_reclaim_count(), 1);
+        }
+    }
+
+    #[test]
+    fn retry_reasserts_tx_en_and_default_timeout() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(16, 200_000);
+        unsafe {
+            host_test::reset_tx_state();
+
+            let mut buf = [0u8; 64];
+            let mut f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut buf, &mut f, 32);
+            assert!(transmit_80211_frame(&mut f));
+            assert!(host_test::tx_slot_in_use(1));
+
+            // Simulate hardware clearing TX_EN and timeout before reporting error+complete.
+            mmio::mock_set_reg(tx_config_addr(1), 0x1000_0000);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 1);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << 1);
+
+            process_tx_complete();
+            assert!(host_test::tx_slot_in_use(1));
+            assert_eq!(host_test::tx_slot_retries_done(1), 1);
+            let cfg = mmio::read32(tx_config_addr(1));
+            assert_ne!(cfg & WIFI_TX_CONFIG_TX_EN_BIT, 0);
+            assert_eq!(cfg & 0x0fff, WIFI_TX_CONFIG_DEFAULT_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn rx_crypto_status_returns_none_for_4addr_and_mcast_even_on_hw_err_state() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        unsafe {
+            host_test::reset_crypto_state();
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH_AP);
+
+            let mut pkt_buf = [0u8; std::mem::size_of::<wifi_promiscuous_pkt_openmac_t>() + 48];
+            let pkt = pkt_buf.as_mut_ptr() as *mut wifi_promiscuous_pkt_openmac_t;
+            let mut item: dma_list_item = std::mem::zeroed();
+            item.packet = pkt;
+            (*pkt).rx_ctrl.set_sig_len(40);
+            let pl = (*pkt).payload.as_mut_ptr();
+            *pl.add(0) = 0x08; // Data
+            *pl.add(1) = 0x43; // Protected + 4-addr (ToDS=1, FromDS=1)
+            *pl.add(4) = 0x02;
+            (*pkt).rx_ctrl.set_rx_state(0x41); // Non-zero MIC err state
+
+            assert_eq!(
+                openmac_hw_dma_get_hw_crypto_status(&item),
+                rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_NONE
+            );
+
+            // 2-addr multicast data frame with Protected=1 and non-zero rx_state
+            *pl.add(1) = 0x42;
+            *pl.add(4) = 0xff;
+            assert_eq!(
+                openmac_hw_dma_get_hw_crypto_status(&item),
+                rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_NONE
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_ap_filter_setup_preserves_mesh_ba_if_idx() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        unsafe {
+            let mesh_mac: [u8; 6] = [0x02, 0x10, 0x20, 0x30, 0x40, 0x08];
+            let ap_mac: [u8; 6] = [0x02, 0x10, 0x20, 0x30, 0x40, 0x09];
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH_AP);
+            filters_set_mesh_mode(0, mesh_mac.as_ptr());
+            assert_eq!(host_test::rx_ba_if_idx(), 0);
+            filters_set_ap_mode(1, ap_mac.as_ptr());
+            assert_eq!(host_test::rx_ba_if_idx(), 0);
+
+            // Outside mesh mode, AP mode still selects its own slot index.
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_APSTA);
+            filters_set_ap_mode(1, ap_mac.as_ptr());
+            assert_eq!(host_test::rx_ba_if_idx(), 1);
+        }
+    }
+
+    #[test]
+    fn ba_rx_setup_vif_programs_explicit_if_idx() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        unsafe {
+            host_test::reset_ba_state();
+            let mesh_mac: [u8; 6] = [0x02, 0x10, 0x20, 0x30, 0x40, 0x08];
+            let phone_mac: [u8; 6] = [0x02, 0xa0, 0xb0, 0xc0, 0xd0, 0x35];
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH_AP);
+            filters_set_mesh_mode(0, mesh_mac.as_ptr());
+            assert_eq!(host_test::rx_ba_if_idx(), 0);
+
+            // SoftAP client setup explicitly specifies VIF slot 1 even while S_RX_BA_IF_IDX == 0.
+            assert!(openmac_hw_ba_rx_setup_vif(phone_mac.as_ptr(), 0, 0x10, 8, 1));
+            let s0 = host_test::ba_rx_session(0);
+            assert!(s0.active);
+            assert_eq!(s0.if_idx, 1);
+            let mac_hi = mmio::read32(WIFI_MAC_RX_BA_AGREEMENT_BASE + 0x04);
+            assert_eq!((mac_hi >> 16) & 0x03, 1);
+        }
+    }
+
+    #[test]
+    fn mesh_ap_gates_off_hw_crypto_due_to_sniffer_ctrl_bypass() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        unsafe {
+            host_test::reset_crypto_state();
+            let phone: [u8; 6] = [0x02, 0xa0, 0xb0, 0xc0, 0xd0, 0x35];
+            let mesh_peer: [u8; 6] = [0x10, 0x22, 0x33, 0x44, 0x55, 0x66];
+            let key: [u8; 16] = [0x42; 16];
+
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH_AP);
+            assert!(openmac_hw_crypto_set_key(
+                8,
+                phone.as_ptr(),
+                rs_key_cipher_t::RS_KEY_CIPHER_CCMP_128,
+                key.as_ptr(),
+                true,
+            ));
+            // Both RS_MODE_MESH_AP and RS_MODE_MESH must gate WIFI_CRYPTO_CTRL_REG off
+            // because WIFI_RX_SNIFFER_CTRL bit 15 leaves RX ciphertext un-decrypted with rx_state == 0.
+            assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), 0);
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH);
+            assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), 0);
+
+            let mut pkt_buf = [0u8; std::mem::size_of::<wifi_promiscuous_pkt_openmac_t>() + 48];
+            let pkt = pkt_buf.as_mut_ptr() as *mut wifi_promiscuous_pkt_openmac_t;
+            let mut item: dma_list_item = std::mem::zeroed();
+            item.packet = pkt;
+            (*pkt).rx_ctrl.set_sig_len(40);
+            (*pkt).rx_ctrl.set_rx_state(0);
+            let pl = (*pkt).payload.as_mut_ptr();
+
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH_AP);
+            *pl.add(0) = 0x88;
+            *pl.add(1) = 0x41; // ToDS=1, FromDS=0, Protected=1
+            *pl.add(4) = 0x02;
+            ptr::copy_nonoverlapping(phone.as_ptr(), pl.add(10), 6);
+            assert_eq!(
+                openmac_hw_dma_get_hw_crypto_status(&item),
+                rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_NONE
+            );
+
+            // In RS_MODE_APSTA (no sniffer bit 15), slot 8 enables HW crypto and returns HW_OK.
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_APSTA);
+            assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), 1u32 << 8);
+            assert_eq!(
+                openmac_hw_dma_get_hw_crypto_status(&item),
+                rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_HW_OK
+            );
+
+            // 4-addr data still always returns NONE regardless of mode.
+            *pl.add(1) = 0x43;
+            ptr::copy_nonoverlapping(mesh_peer.as_ptr(), pl.add(10), 6);
+            assert_eq!(
+                openmac_hw_dma_get_hw_crypto_status(&item),
+                rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_NONE
+            );
+
+            openmac_hw_crypto_clear_key(8);
+        }
+    }
+
+    #[test]
+    fn ps_poll_control_frame_accepted_in_mesh_ap() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        unsafe {
+            iface_1_mac_addr = [0x02, 0x10, 0x20, 0x30, 0x40, 0x08];
+            iface_2_mac_addr = [0x02, 0x10, 0x20, 0x30, 0x40, 0x09];
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH_AP);
+
+            let mut pkt_buf = [0u8; std::mem::size_of::<wifi_promiscuous_pkt_openmac_t>() + 32];
+            let pkt = pkt_buf.as_mut_ptr() as *mut wifi_promiscuous_pkt_openmac_t;
+            let pl = (*pkt).payload.as_mut_ptr();
+            // PS-Poll: ftype=1, stype=10 -> fc0 = 0xa4; 16B MAC + 4B FCS = 20B
+            *pl.add(0) = 0xa4;
+            *pl.add(1) = 0x00;
+            ptr::copy_nonoverlapping(ptr::addr_of!(iface_2_mac_addr) as *const u8, pl.add(4), 6);
+            (*pkt).rx_ctrl.set_sig_len(20);
+            assert!(should_accept_rx_frame(pkt));
+
+            // Truncated (<20B) or multicast PS-Poll rejected.
+            (*pkt).rx_ctrl.set_sig_len(19);
+            assert!(!should_accept_rx_frame(pkt));
+            (*pkt).rx_ctrl.set_sig_len(20);
+            *pl.add(4) = 0xff;
+            assert!(!should_accept_rx_frame(pkt));
+        }
+    }
+
+    #[test]
+    fn setup_rx_chain_gracefully_handles_oom_past_ten_buffers() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(16, 100_000);
+        unsafe {
+            assert_eq!(RX_BUFFER_SIZE, 3968);
+            assert_eq!(RX_BUFFER_AMOUNT, 10);
+            // Fail on the 19th dma_malloc call: 9 full (item+packet) pairs = 18 calls,
+            // then buffer #9 (i=9 >= 8) gets item (call 18) and fails on packet (call 19) -> frees item and breaks with 9 buffers.
+            platform::HOST_MOCK.lock().unwrap().dma_malloc_fail_after = Some(19);
+            let allocated = host_test::call_setup_rx_chain_and_count();
+            assert_eq!(allocated, 9);
+            assert_eq!(platform::HOST_MOCK.lock().unwrap().dma_free_calls, 1);
+
+            // Also verify 64 KiB internal DMA headroom cap stops expansion past 8 before starving interface_init().
+            platform::host_reset_mock(16, 100_000);
+            let per_buf = core::mem::size_of::<dma_list_item>() + RX_BUFFER_SIZE;
+            // Budget for 8 baseline + 1 extra buffer + 64 KiB headroom (10th buffer would dip below 64 KiB).
+            platform::HOST_MOCK.lock().unwrap().dma_free_bytes = 64 * 1024 + 9 * per_buf + 64;
+            let capped = host_test::call_setup_rx_chain_and_count();
+            assert_eq!(capped, 9);
+            assert!(platform::dma_free_bytes() >= 64 * 1024);
+        }
+    }
+
+    #[test]
+    fn submit_tx_frames_reclaims_completed_slot_inline_when_data_slots_full() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(32, 100_000);
+        unsafe {
+            host_test::reset_tx_state();
+            host_test::reset_tx_slots_full_count();
+
+            // Fill all 3 ESP32-S3 bulk data slots (slots 1..TX_SLOT_CNT).
+            let mut bufs = [[0u8; 64]; TX_SLOT_CNT + 1];
+            let mut frames = [std::mem::zeroed::<rs_smart_frame_t>(); TX_SLOT_CNT + 1];
+            for i in 0..(TX_SLOT_CNT + 1) {
+                make_frame(&mut bufs[i], &mut frames[i], 48);
+                *frames[i].payload = 0x88; // QoS Data (non-high-prio -> slots 1..TX_SLOT_CNT)
+            }
+            for i in 0..(TX_SLOT_CNT - 1) {
+                assert!(transmit_80211_frame(&mut frames[i]));
+            }
+            for s in 1..TX_SLOT_CNT {
+                assert!(host_test::tx_slot_in_use(s));
+            }
+
+            // Without any hardware completion, 4th bulk data frame returns false and increments full count.
+            assert!(!transmit_80211_frame(&mut frames[TX_SLOT_CNT - 1]));
+            assert_eq!(host_test::tx_slots_full_count(), 1);
+
+            // Hardware completes slot 2 while wifi_hardware_task hasn't woken yet:
+            // inline process_tx_complete_inner(false) inside submit_tx_frames frees slot 2 and succeeds!
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 2);
+            assert!(transmit_80211_frame(&mut frames[TX_SLOT_CNT]));
+            assert!(host_test::tx_slot_in_use(2));
+            assert_eq!(host_test::tx_slots_full_count(), 1);
+            assert_eq!(platform::HOST_MOCK.lock().unwrap().recycled_frames.len(), 1);
+            // Inline path must never run PHY tx_pwctrl_background directly on rust_mac_task.
+            assert_eq!(platform::HOST_MOCK.lock().unwrap().pwctrl_calls, 0);
+        }
+    }
+
+    #[test]
+    fn unicast_nav_duration_populates_data_and_preserves_control_and_no_ack() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(32, 100_000);
+        unsafe {
+            host_test::reset_tx_state();
+
+            // 1. Unicast QoS Data frame with Duration/ID == 0 gets 60 us in register and payload[2..4].
+            let mut data_buf = [0u8; 64];
+            let mut data_f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut data_buf, &mut data_f, 48);
+            *data_f.payload = 0x88;
+            assert!(transmit_80211_frame(&mut data_f));
+            assert_eq!(mmio::read32(tx_duration_addr(1)), 60);
+            assert_eq!(u16::from_le_bytes([data_buf[2], data_buf[3]]), 60);
+
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 1);
+            process_tx_complete();
+
+            // 2. Control frame (PS-Poll fc0 = 0xa4) carrying AID 0xc002 in [2..4] must preserve [2..4]!
+            let mut ctrl_buf = [0u8; 32];
+            let mut ctrl_f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut ctrl_buf, &mut ctrl_f, 16);
+            ctrl_buf[0] = 0xa4; // Control PS-Poll ((fc0 & 0x0c) == 0x04)
+            ctrl_buf[2] = 0x00;
+            ctrl_buf[3] = 0x00;
+            ctrl_f.flags = 0; // High-priority control frame -> slot 0
+            assert!(transmit_80211_frame(&mut ctrl_f));
+            assert_eq!(mmio::read32(tx_duration_addr(0)), 60);
+            assert_eq!([ctrl_buf[2], ctrl_buf[3]], [0x00, 0x00]);
+
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 0);
+            process_tx_complete();
+
+            // 3. NO_ACK broadcast beacon keeps Duration == 0 in both register and payload[2..4].
+            let mut bcn_buf = [0u8; 64];
+            let mut bcn_f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut bcn_buf, &mut bcn_f, 48);
+            bcn_buf[0] = 0x80; // Beacon
+            bcn_f.flags = RS_TX_FLAG_NO_ACK as u8;
+            assert!(transmit_80211_frame(&mut bcn_f));
+            assert_eq!(mmio::read32(tx_duration_addr(0)), 0);
+            assert_eq!([bcn_buf[2], bcn_buf[3]], [0x00, 0x00]);
+        }
+    }
+
+    #[test]
+    fn single_mpdu_ht_retry_steps_down_rate_and_reprograms_plcp_while_reporting_orig_rate() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(32, 300_000);
+        unsafe {
+            host_test::reset_tx_state();
+
+            let mut buf = [0u8; 64];
+            let mut f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut buf, &mut f, 48);
+            *f.payload = 0x88; // Single-MPDU QoS Data (non-AMPDU)
+            f.rate = 0x1f; // MCS7 Short GI
+            f.flags = RS_TX_FLAG_REPORT_STATUS as u8;
+            f.tx_retries_limit = 10;
+            assert!(transmit_80211_frame(&mut f));
+            assert!(host_test::tx_slot_in_use(1));
+            assert_eq!(host_test::tx_slot_rate(1), 0x1f);
+            assert_ne!(mmio::read32(tx_ht_sig_addr(1)) & (1u32 << 31), 0); // SGI set
+
+            // Expected 3-stage step-down at retries (2, 5, 8):
+            // r1: 0x1f, r2..4: 0x15 (MCS5 LGI), r5..7: 0x13 (MCS3 LGI), r8: 0x11 (MCS1 LGI).
+            let expected = [0x1f, 0x15, 0x15, 0x15, 0x13, 0x13, 0x13, 0x11];
+            for (idx, &exp_rate) in expected.iter().enumerate() {
+                mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << 1);
+                mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 1);
+                process_tx_complete();
+                let rt = (idx + 1) as u8;
+                assert_eq!(host_test::tx_slot_retries_done(1), rt);
+                assert_eq!(host_test::tx_slot_rate(1), exp_rate);
+                assert_ne!(buf[1] & 0x08, 0); // IEEE 802.11 FC.Retry set
+                if rt >= 2 {
+                    assert_eq!((mmio::read32(tx_plcp1_addr(1)) >> 12) & 0x1f, exp_rate);
+                    assert_eq!(mmio::read32(tx_ht_sig_addr(1)) & 0x07, exp_rate & 0x07);
+                    assert_eq!(mmio::read32(tx_ht_sig_addr(1)) & (1u32 << 31), 0);
+                }
+            }
+
+            // Succeeds on Retry 8 -> TX status reports orig_rate (0x1f) and retry_count == 8!
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 1);
+            process_tx_complete();
+            assert!(!host_test::tx_slot_in_use(1));
+            let st = platform::HOST_MOCK.lock().unwrap();
+            assert_eq!(st.tx_statuses.len(), 1);
+            assert!(st.tx_statuses[0].acked);
+            assert_eq!(st.tx_statuses[0].retry_count, 8);
+            assert_eq!(st.tx_statuses[0].rate, 0x1f);
+
+            // Verify floor at 0x10 (MCS0 LGI, never 1 Mbps DSSS).
+            assert_eq!(step_down_ht_retry_rate(0x18), 0x10);
+            assert_eq!(step_down_ht_retry_rate(0x11), 0x10);
+        }
+    }
+
+    #[test]
+    fn rs_recycle_dma_item_never_skips_unread_head_and_respects_tx_paused() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        host_test::set_tx_paused(false);
+        unsafe {
+            assert!(is_rx_dscr_idle(0x0));
+            assert!(is_rx_dscr_idle(0x3fc0_0000));
+            assert!(is_rx_dscr_idle(0x3ff0_0000));
+            assert!(!is_rx_dscr_idle(0x3fc0_0004));
+
+            let mut items: [dma_list_item; 3] = std::mem::zeroed();
+            // items[0]: unread frame at head (owner=0, has_data=1).
+            items[0].set_size(RX_BUFFER_SIZE as u16);
+            items[0].set_owner(0);
+            items[0].set_has_data(1);
+            items[0].next = &mut items[1] as *mut dma_list_item;
+
+            // items[1]: free descriptor behind items[0].
+            items[1].set_size(RX_BUFFER_SIZE as u16);
+            items[1].set_owner(1);
+            items[1].set_has_data(0);
+            items[1].next = ptr::null_mut();
+
+            items[2].set_size(RX_BUFFER_SIZE as u16);
+
+            host_test::set_rx_chain_bounds(
+                &mut items[0] as *mut dma_list_item,
+                &mut items[1] as *mut dma_list_item,
+            );
+            mmio::mock_set_reg(WIFI_NEXT_RX_DSCR, 0x3fc0_0000);
+            mmio::mock_set_reg(WIFI_BASE_RX_DSCR, 0);
+            mmio::mock_set_reg(WIFI_MAC_BITMASK_084, 0);
+
+            // Must NOT skip past unread head items[0]!
+            rs_recycle_dma_item(&mut items[2] as *mut dma_list_item);
+            assert_eq!(mmio::read32(WIFI_BASE_RX_DSCR), 0);
+
+            // While S_TX_PAUSED is true, recycling onto an empty chain links descriptors
+            // without touching WIFI_BASE_RX_DSCR or WIFI_MAC_BITMASK_084.
+            host_test::set_rx_chain_bounds(ptr::null_mut(), ptr::null_mut());
+            host_test::set_tx_paused(true);
+            rs_recycle_dma_item(&mut items[1] as *mut dma_list_item);
+            assert_eq!(mmio::read32(WIFI_BASE_RX_DSCR), 0);
+            assert_eq!(mmio::read32(WIFI_MAC_BITMASK_084) & 0x8000_0000, 0);
+
+            // Once unpaused and head is free (owner=1, has_data=0), recycling restarts DMA at head!
+            host_test::set_tx_paused(false);
+            rs_recycle_dma_item(&mut items[2] as *mut dma_list_item);
+            assert_eq!(
+                mmio::read32(WIFI_BASE_RX_DSCR),
+                (&items[1] as *const dma_list_item as usize) as u32
+            );
+            assert_ne!(mmio::read32(WIFI_MAC_BITMASK_084) & 0x8000_0000, 0);
+
+            host_test::set_rx_chain_bounds(ptr::null_mut(), ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn handle_rx_messages_drains_aborted_head_descriptor_and_watchdog_recovers() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(16, 100_000);
+        host_test::set_tx_paused(false);
+        unsafe {
+            host_test::reset_ba_state();
+            iface_1_mac_addr = [0x02, 0x10, 0x20, 0x30, 0x40, 0x08];
+            openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH_AP);
+
+            let mut pkt0_buf = [0u8; std::mem::size_of::<wifi_promiscuous_pkt_openmac_t>() + 48];
+            let mut pkt1_buf = [0u8; std::mem::size_of::<wifi_promiscuous_pkt_openmac_t>() + 48];
+            let pkt1 = pkt1_buf.as_mut_ptr() as *mut wifi_promiscuous_pkt_openmac_t;
+            (*pkt1).rx_ctrl.set_sig_len(40);
+            let pl1 = (*pkt1).payload.as_mut_ptr();
+            *pl1.add(0) = 0x80; // Beacon mgmt frame
+            *pl1.add(1) = 0x00;
+            ptr::copy_nonoverlapping([0xffu8; 6].as_ptr(), pl1.add(4), 6);
+
+            let mut items: [dma_list_item; 2] = std::mem::zeroed();
+            // items[0]: aborted by HW (owner=0, has_data=0) — previously wedged the entire ring!
+            items[0].set_size(RX_BUFFER_SIZE as u16);
+            items[0].set_owner(0);
+            items[0].set_has_data(0);
+            items[0].packet = pkt0_buf.as_mut_ptr() as *mut wifi_promiscuous_pkt_openmac_t;
+            items[0].next = &mut items[1] as *mut dma_list_item;
+
+            // items[1]: valid received frame behind items[0] (owner=0, has_data=1).
+            items[1].set_size(RX_BUFFER_SIZE as u16);
+            items[1].set_owner(0);
+            items[1].set_has_data(1);
+            items[1].packet = pkt1;
+            items[1].next = ptr::null_mut();
+
+            host_test::set_rx_chain_bounds(
+                &mut items[0] as *mut dma_list_item,
+                &mut items[1] as *mut dma_list_item,
+            );
+            mmio::mock_set_reg(WIFI_NEXT_RX_DSCR, 0x3fc0_0000);
+
+            handle_rx_messages();
+
+            // items[0] was recycled back onto the chain (owner=1, has_data=0), and items[1] was delivered to MAC!
+            assert_eq!(platform::HOST_MOCK.lock().unwrap().rx_handed_to_mac, 1);
+            assert_eq!(items[0].owner(), 1);
+            assert_eq!(items[0].has_data(), 0);
+            assert_eq!(host_test::rx_watchdog_threshold_us(), 4_000_000);
+
+            // At +2.1s (< 4.0s initial stepped threshold), watchdog does not fire yet.
+            platform::HOST_MOCK.lock().unwrap().time_us = 2_200_000;
+            assert!(!check_rx_idle_watchdog(2_200_000));
+
+            // At +4.1s with 0 active BA sessions and stale bit 27 set in WIFI_MAC_RX_AGG_CTRL,
+            // watchdog fires, clears bit 27, re-arms descriptors, steps threshold to 8s, and re-enables RX!
+            items[0].set_owner(0);
+            mmio::mock_set_reg(WIFI_MAC_RX_AGG_CTRL, 1 << 27);
+            mmio::mock_set_reg(WIFI_MAC_BITMASK_084, 0);
+            platform::HOST_MOCK.lock().unwrap().time_us = 4_200_000;
+            assert!(check_rx_idle_watchdog(4_200_000));
+            assert_eq!(items[0].owner(), 1);
+            assert_eq!(mmio::read32(WIFI_MAC_RX_AGG_CTRL) & (1 << 27), 0);
+            assert_ne!(mmio::read32(WIFI_MAC_BITMASK_084) & 0x8000_0000, 0);
+            assert_eq!(host_test::rx_watchdog_threshold_us(), 8_000_000);
+
+            // Next consecutive idle trigger requires 8s and steps up to 16s cap.
+            platform::HOST_MOCK.lock().unwrap().time_us = 10_000_000;
+            assert!(!check_rx_idle_watchdog(10_000_000));
+            platform::HOST_MOCK.lock().unwrap().time_us = 12_300_000;
+            assert!(check_rx_idle_watchdog(12_300_000));
+            assert_eq!(host_test::rx_watchdog_threshold_us(), 16_000_000);
+
+            host_test::set_rx_chain_bounds(ptr::null_mut(), ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn event_queue_batch_drain_and_ba_teardown_clears_agg_ctrl_bit27() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(48, 100_000);
+        unsafe {
+            host_test::init_event_queue(48);
+            host_test::reset_ba_state();
+
+            // Push 20 RX queue events and verify a single drain_hardware_event_queue_once call drains all 20.
+            for i in 0..20u32 {
+                mmio::mock_set_reg(WIFI_DMA_INT_STATUS, 0x24 | ((i & 1) << 14));
+                wifi_interrupt_handler(ptr::null_mut());
+            }
+            let mut cause = 0u32;
+            let drained = drain_hardware_event_queue_once(&mut cause, 0);
+            assert_eq!(drained, 20);
+            assert_ne!(cause & 0x24, 0);
+            assert!(host_test::pop_event_queue().is_none());
+
+            // Verify openmac_hw_ba_rx_teardown clears WIFI_MAC_RX_AGG_CTRL bit 27 when last session closes.
+            let p1 = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
+            let p2 = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+            assert!(openmac_hw_ba_rx_setup_vif(p1.as_ptr(), 0, 1, 8, 0));
+            assert!(openmac_hw_ba_rx_setup_vif(p2.as_ptr(), 0, 1, 8, 1));
+            assert_ne!(mmio::read32(WIFI_MAC_RX_AGG_CTRL) & (1 << 27), 0);
+            openmac_hw_ba_rx_teardown(p1.as_ptr(), 0);
+            assert_ne!(mmio::read32(WIFI_MAC_RX_AGG_CTRL) & (1 << 27), 0);
+            openmac_hw_ba_rx_teardown(p2.as_ptr(), 0);
+            assert_eq!(mmio::read32(WIFI_MAC_RX_AGG_CTRL) & (1 << 27), 0);
+
+            // Verify S_RX_POOL records allocated descriptors during setup_rx_chain().
+            let n = host_test::call_setup_rx_chain_and_count();
+            assert_eq!(n, RX_BUFFER_AMOUNT);
+            for i in 0..n {
+                assert!(!host_test::rx_pool_item(i).is_null());
+            }
+            host_test::set_rx_chain_bounds(ptr::null_mut(), ptr::null_mut());
+        }
     }
 }

@@ -164,6 +164,7 @@ typedef enum {
     RS_MODE_STA = 1,
     RS_MODE_AP = 2,
     RS_MODE_APSTA = 3,
+    RS_MODE_MESH_AP = 4,
 } rs_operating_mode_t;
 
 typedef enum {
@@ -296,6 +297,7 @@ void rs_filters_set_mesh_mode(uint8_t interface, const uint8_t* own_addr);
 bool rs_hw_crypto_set_key(uint8_t slot, const uint8_t mac[6], rs_key_cipher_t cipher, const uint8_t key[16], bool is_pairwise);
 void rs_hw_crypto_clear_key(uint8_t slot);
 bool rs_hw_ba_rx_setup(const uint8_t peer_mac[6], uint8_t tid, uint16_t ssn, uint8_t win_size);
+bool rs_hw_ba_rx_setup_vif(const uint8_t *peer_mac, uint8_t tid, uint16_t ssn, uint8_t win_size, uint8_t if_idx);
 void rs_hw_ba_rx_teardown(const uint8_t peer_mac[6], uint8_t tid);
 
 /* Operating mode, runtime configuration, commands, events, & logging */

@@ -291,7 +291,7 @@ fn test_ba_rx_setup_and_teardown() {
             openmac_hw_ba_rx_teardown(p.as_ptr(), i & 7);
         }
         assert_eq!(host_test::ba_rx_active_count(), 0);
-        assert_ne!(mmio::read32(WIFI_MAC_RX_AGG_CTRL) & (1 << 27), 0);
+        assert_eq!(mmio::read32(WIFI_MAC_RX_AGG_CTRL) & (1 << 27), 0);
         assert_eq!(mmio::read32(WIFI_MAC_BA_WIN_CFG), (63 << 8) | 126);
     }
 }

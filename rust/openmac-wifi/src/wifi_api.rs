@@ -290,7 +290,10 @@ unsafe fn load_kconfig_defaults_locked(state: &mut OpenmacWifiState) {
     state.runtime_cfg = zero_runtime_cfg();
     let c = &mut state.runtime_cfg;
 
-    if sdkconfig::CONFIG_OPENMAC_MODE_APSTA {
+    if sdkconfig::CONFIG_OPENMAC_MODE_MESH_AP {
+        c.mode = bindings::rs_operating_mode_t_RS_MODE_MESH_AP;
+        state.mode = bindings::wifi_mode_t_WIFI_MODE_APSTA;
+    } else if sdkconfig::CONFIG_OPENMAC_MODE_APSTA {
         c.mode = bindings::rs_operating_mode_t_RS_MODE_APSTA;
         state.mode = bindings::wifi_mode_t_WIFI_MODE_APSTA;
     } else if sdkconfig::CONFIG_OPENMAC_MODE_AP {
@@ -634,8 +637,10 @@ pub unsafe extern "C" fn esp_wifi_set_mode(mode: bindings::wifi_mode_t) -> bindi
     }
     load_kconfig_defaults_locked(state);
     if state.mesh_locked && mode != bindings::wifi_mode_t_WIFI_MODE_NULL {
-        state.mode = bindings::wifi_mode_t_WIFI_MODE_STA;
-        state.runtime_cfg.mode = bindings::rs_operating_mode_t_RS_MODE_MESH;
+        if state.runtime_cfg.mode != bindings::rs_operating_mode_t_RS_MODE_MESH_AP {
+            state.mode = bindings::wifi_mode_t_WIFI_MODE_STA;
+            state.runtime_cfg.mode = bindings::rs_operating_mode_t_RS_MODE_MESH;
+        }
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_OK;
     }
@@ -705,6 +710,67 @@ pub unsafe extern "C" fn openmac_wifi_set_mesh_mode(
     if already_started {
         let mut cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SET_MODE);
         cmd.mode = bindings::rs_operating_mode_t_RS_MODE_MESH;
+        let _ = platform::push_mac_command(&cmd);
+    }
+    bindings::OPENMAC_ESP_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openmac_wifi_set_mesh_ap_mode(
+    mesh_id: *const c_char,
+    mesh_passphrase: *const c_char,
+    is_root: bool,
+    ap_ssid: *const c_char,
+    ap_passphrase: *const c_char,
+) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &mut *S_WIFI.0.get();
+    load_kconfig_defaults_locked(state);
+    state.mode = bindings::wifi_mode_t_WIFI_MODE_APSTA;
+    state.runtime_cfg.mode = bindings::rs_operating_mode_t_RS_MODE_MESH_AP;
+    state.mesh_locked = true;
+    if !mesh_id.is_null() {
+        copy_cstr_to_cfg(
+            &mut state.runtime_cfg.mesh_id,
+            &mut state.runtime_cfg.mesh_id_len,
+            mesh_id,
+        );
+    }
+    if !mesh_passphrase.is_null() {
+        copy_cstr_to_cfg(
+            &mut state.runtime_cfg.mesh_passphrase,
+            &mut state.runtime_cfg.mesh_passphrase_len,
+            mesh_passphrase,
+        );
+        state.runtime_cfg.mesh_sae_enable = *mesh_passphrase != 0;
+    }
+    if !ap_ssid.is_null() {
+        copy_cstr_to_cfg(
+            &mut state.runtime_cfg.ap_ssid,
+            &mut state.runtime_cfg.ap_ssid_len,
+            ap_ssid,
+        );
+    }
+    if !ap_passphrase.is_null() {
+        copy_cstr_to_cfg(
+            &mut state.runtime_cfg.ap_passphrase,
+            &mut state.runtime_cfg.ap_passphrase_len,
+            ap_passphrase,
+        );
+        state.runtime_cfg.ap_auth_mode = if state.runtime_cfg.ap_passphrase_len < 8 {
+            bindings::rs_auth_mode_t_RS_AUTH_OPEN
+        } else {
+            bindings::rs_auth_mode_t_RS_AUTH_WPA2_PSK
+        };
+    }
+    state.runtime_cfg.mesh_is_root = is_root;
+    let already_started = state.started;
+    S_WIFI_MUX.exit();
+
+    push_update_cfg();
+    if already_started {
+        let mut cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SET_MODE);
+        cmd.mode = bindings::rs_operating_mode_t_RS_MODE_MESH_AP;
         let _ = platform::push_mac_command(&cmd);
     }
     bindings::OPENMAC_ESP_OK
@@ -971,7 +1037,10 @@ pub unsafe extern "C" fn esp_wifi_stop() -> bindings::esp_err_t {
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
     }
-    if !state.started && state.runtime_cfg.mode != bindings::rs_operating_mode_t_RS_MODE_MESH {
+    if !state.started
+        && state.runtime_cfg.mode != bindings::rs_operating_mode_t_RS_MODE_MESH
+        && state.runtime_cfg.mode != bindings::rs_operating_mode_t_RS_MODE_MESH_AP
+    {
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_OK;
     }
@@ -2301,7 +2370,9 @@ pub unsafe extern "C" fn esp_wifi_internal_tx(
         S_WIFI_MUX.enter();
         let mode = (*S_WIFI.0.get()).runtime_cfg.mode;
         S_WIFI_MUX.exit();
-        if mode == bindings::rs_operating_mode_t_RS_MODE_MESH {
+        if mode == bindings::rs_operating_mode_t_RS_MODE_MESH
+            || mode == bindings::rs_operating_mode_t_RS_MODE_MESH_AP
+        {
             bindings::rs_mac_interface_type_t_MESH_1_MAC_INTERFACE_TYPE
         } else {
             bindings::rs_mac_interface_type_t_STA_1_MAC_INTERFACE_TYPE

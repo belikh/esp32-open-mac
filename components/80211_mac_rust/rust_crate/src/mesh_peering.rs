@@ -47,6 +47,7 @@ pub const MESH_MPM_RETRY_US: i64 = 500_000;
 pub const MESH_MPM_HOLDING_US: i64 = 2_000_000;
 pub const MESH_PEER_IDLE_TIMEOUT_US: i64 = 60_000_000;
 pub const MESH_PEER_MAX_RETRIES: u8 = 5;
+pub const MESH_SAE_REAUTH_TIMEOUT_US: i64 = MESH_SAE_RETRY_US * (MESH_PEER_MAX_RETRIES as i64);
 pub const MESH_ANTI_CLOGGING_THRESHOLD: u8 = 5;
 
 const SUPP_RATES: [u8; 8] = [0x82, 0x84, 0x8B, 0x96, 0x8C, 0x12, 0x98, 0x24];
@@ -186,6 +187,7 @@ pub struct MeshPeer {
     pub sae: SaeContext,
     pub reauth_sae: SaeContext,
     pub has_reauth_sae: bool,
+    pub reauth_last_tx_us: i64,
     pub mpm_state: MpmState,
     pub local_link_id: u16,
     pub peer_link_id: u16,
@@ -237,6 +239,7 @@ impl MeshPeer {
             sae: SaeContext::new(),
             reauth_sae: SaeContext::new(),
             has_reauth_sae: false,
+            reauth_last_tx_us: 0,
             mpm_state: MpmState::Idle,
             local_link_id: 0,
             peer_link_id: 0,
@@ -1964,11 +1967,46 @@ impl MeshPeering {
                             return;
                         }
                         if self.peers[idx].has_reauth_sae {
-                            return;
+                            let re_own_scalar = self.peers[idx].reauth_sae.own_scalar;
+                            let re_own_elem = self.peers[idx].reauth_sae.own_element;
+                            if ct_eq(&commit.scalar, &re_own_scalar)
+                                && ct_eq(&commit.element, &re_own_elem)
+                            {
+                                return;
+                            }
+                            let re_peer_scalar = self.peers[idx].reauth_sae.peer_scalar;
+                            let re_peer_elem = self.peers[idx].reauth_sae.peer_element;
+                            if ct_eq(&commit.scalar, &re_peer_scalar)
+                                && ct_eq(&commit.element, &re_peer_elem)
+                            {
+                                // Peer retransmitted its Commit for the active re-auth attempt.
+                                if self.peers[idx].reauth_sae.sync >= MESH_SAE_MAX_SYNC {
+                                    self.peers[idx].reauth_sae.clear();
+                                    self.peers[idx].has_reauth_sae = false;
+                                    self.peers[idx].reauth_last_tx_us = 0;
+                                    return;
+                                }
+                                self.peers[idx].reauth_sae.sync =
+                                    self.peers[idx].reauth_sae.sync.saturating_add(1);
+                                self.peers[idx].reauth_last_tx_us = now_us;
+                                if let Ok(re_cmt) = self.peers[idx].reauth_sae.export_commit(None) {
+                                    self.send_sae_commit(peer_mac, &re_cmt, io);
+                                }
+                                if let Ok(cfm) = self.peers[idx].reauth_sae.build_confirm(false) {
+                                    self.send_sae_confirm(peer_mac, &cfm, io);
+                                }
+                                return;
+                            }
+                            // Brand-new Commit already passed anti-clogging verification:
+                            // replace the stale pending reauth_sae so the peer cannot deadlock.
+                            self.peers[idx].reauth_sae.clear();
+                            self.peers[idx].has_reauth_sae = false;
+                            self.peers[idx].reauth_last_tx_us = 0;
                         }
 
                         self.peers[idx].reauth_sae.clear();
                         self.peers[idx].has_reauth_sae = false;
+                        self.peers[idx].reauth_last_tx_us = 0;
 
                         let use_h2e = commit.is_h2e && self.cfg.h2e_enabled;
                         let own_cmt = {
@@ -1996,6 +2034,7 @@ impl MeshPeering {
                         self.peers[idx].reauth_sae.state = SaeState::Confirmed;
                         self.peers[idx].reauth_sae.sync = 0;
                         self.peers[idx].has_reauth_sae = true;
+                        self.peers[idx].reauth_last_tx_us = now_us;
                         self.send_sae_commit(peer_mac, &own_cmt, io);
                         if let Ok(cfm) = self.peers[idx].reauth_sae.build_confirm(false) {
                             self.send_sae_confirm(peer_mac, &cfm, io);
@@ -2168,6 +2207,7 @@ impl MeshPeering {
                             self.peers[idx].sae.sync = 0;
                             self.peers[idx].sae_retries = 0;
                             self.peers[idx].has_reauth_sae = false;
+                            self.peers[idx].reauth_last_tx_us = 0;
 
                             if self.peers[idx].mpm_state != MpmState::Idle {
                                 self.enter_mpm_state(idx, MpmState::Idle, now_us);
@@ -2187,8 +2227,12 @@ impl MeshPeering {
                             p.peer_mgtk_rx_mgmt_replay.reset();
                             p.has_peer_igtk = false;
                             p.peer_igtk_rx_replay.reset();
+                            p.has_anti_clogging_token = false;
+                            p.anti_clogging_token_len = 0;
                             zeroize(p.aek.as_mut_bytes());
                             zeroize(p.mtk.as_mut_bytes());
+                            zeroize(p.peer_mgtk.as_mut_bytes());
+                            zeroize(p.peer_igtk.as_mut_bytes());
 
                             if let Ok(aek) =
                                 ampe_derive_aek(&self.peers[idx].sae.pmk, &own_mac, &peer_mac)
@@ -2202,6 +2246,7 @@ impl MeshPeering {
                                 self.stats.sae_auth_failures.saturating_add(1);
                             self.peers[idx].reauth_sae.clear();
                             self.peers[idx].has_reauth_sae = false;
+                            self.peers[idx].reauth_last_tx_us = 0;
                         }
                         return;
                     }
@@ -2398,6 +2443,9 @@ impl MeshPeering {
                         || self.peers[idx].local_link_id == 0
                 });
                 if link_ok {
+                    self.peers[idx].reauth_sae.clear();
+                    self.peers[idx].has_reauth_sae = false;
+                    self.peers[idx].reauth_last_tx_us = 0;
                     self.enter_mpm_state(idx, MpmState::Holding, now_us);
                 }
             }
@@ -2640,6 +2688,9 @@ impl MeshPeering {
             self.enter_mpm_state(idx, MpmState::Holding, now_us);
         }
         self.peers[idx].sae.clear();
+        self.peers[idx].reauth_sae.clear();
+        self.peers[idx].has_reauth_sae = false;
+        self.peers[idx].reauth_last_tx_us = 0;
     }
 
     pub fn handle_csa_action<IO: MacBackendIo>(
@@ -2810,6 +2861,14 @@ impl MeshPeering {
         for idx in 0..MESH_MAX_PEERS {
             if !self.peers[idx].in_use {
                 continue;
+            }
+            if self.peers[idx].has_reauth_sae
+                && now_us.saturating_sub(self.peers[idx].reauth_last_tx_us)
+                    >= MESH_SAE_REAUTH_TIMEOUT_US
+            {
+                self.peers[idx].reauth_sae.clear();
+                self.peers[idx].has_reauth_sae = false;
+                self.peers[idx].reauth_last_tx_us = 0;
             }
             let state = self.peers[idx].mpm_state;
 
@@ -3063,5 +3122,173 @@ mod tests {
         assert_eq!(io.channel, 6);
         assert_eq!(io.bw, ChannelBandwidth::Bw40Below);
         assert_eq!(a.stats.csa_executed, 1);
+    }
+
+    #[test]
+    fn reauth_sae_timeout_and_new_commit_replacement_unblock_repeering() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let mut a = MeshPeering::empty();
+        let mut b = MeshPeering::empty();
+        let mut io_a = TestIo::new(401);
+        let mut io_b = TestIo::new(402);
+
+        assert!(a.init(make_cfg(mac_a, true), 0, &mut io_a));
+        assert!(b.init(make_cfg(mac_b, true), 0, &mut io_b));
+        assert!(b.send_beacon(1_000, &mut io_b));
+
+        let rx_meta = RxFrameMeta {
+            rssi: -45,
+            rate: PHY_RATE_MCS0_LGI as u8,
+            mcs: 4,
+            sig_mode: 1,
+            cwb: true,
+            sgi: true,
+            channel: 1,
+            secondary_channel: 1,
+            filter_match: 0,
+            timestamp_us: 1_000,
+            hw_crypto: crate::types::RxCryptoStatus::None,
+        };
+
+        let mut t = 2_000i64;
+        for _ in 0..8 {
+            for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_a);
+            }
+            for f in io_a.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                b.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_b);
+            }
+            t += 10_000;
+        }
+        assert!(a.is_estab(&mac_b));
+        assert!(b.is_estab(&mac_a));
+
+        // Simulate peer B resetting (e.g. radio bounce) while A remains ESTAB/Accepted.
+        assert!(b.init(make_cfg(mac_b, true), t, &mut io_b));
+        b.initiate(&mac_a, t, &mut io_b);
+        // Pump Commit #1 (challenged with token 76) -> Commit #1 with token (creates reauth_sae on A).
+        for _ in 0..2 {
+            for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_a);
+            }
+            for f in io_a.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                if matches!(AuthFrame::parse_body(&f[hlen..]), Ok(AuthFrame::SaeCommit(c)) if c.status_code == STATUS_ANTI_CLOGGING_TOKEN_REQ) {
+                    b.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_b);
+                }
+            }
+            t += 10_000;
+        }
+        assert!(a.find_peer(&mac_b).unwrap().has_reauth_sae);
+        assert!(a.is_estab(&mac_b));
+
+        // 1) Stale pending reauth_sae must expire in tick().
+        let t_expire = t + MESH_SAE_REAUTH_TIMEOUT_US + 1;
+        a.tick(t_expire, &mut io_a);
+        assert!(!a.find_peer(&mac_b).unwrap().has_reauth_sae);
+
+        // 2) Create another pending reauth_sae, then immediately start a brand-new B attempt
+        // without waiting for timeout — A must replace the stale reauth_sae and re-establish.
+        t = t_expire + 10_000;
+        assert!(b.init(make_cfg(mac_b, true), t, &mut io_b));
+        b.initiate(&mac_a, t, &mut io_b);
+        for _ in 0..2 {
+            for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_a);
+            }
+            for f in io_a.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                if matches!(AuthFrame::parse_body(&f[hlen..]), Ok(AuthFrame::SaeCommit(c)) if c.status_code == STATUS_ANTI_CLOGGING_TOKEN_REQ) {
+                    b.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_b);
+                }
+            }
+            t += 10_000;
+        }
+        assert!(a.find_peer(&mac_b).unwrap().has_reauth_sae);
+
+        // Brand-new peer B SAE session completes against A while A's previous reauth_sae is still pending.
+        assert!(b.init(make_cfg(mac_b, true), t, &mut io_b));
+        b.initiate(&mac_a, t, &mut io_b);
+        for _ in 0..10 {
+            for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_a);
+            }
+            for f in io_a.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                b.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_b);
+            }
+            t += 10_000;
+        }
+        assert!(a.is_estab(&mac_b));
+        assert!(b.is_estab(&mac_a));
+        assert!(!a.find_peer(&mac_b).unwrap().has_reauth_sae);
+    }
+
+    #[test]
+    fn peering_close_reason_55_clears_reauth_and_resets_after_holding() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let mut a = MeshPeering::empty();
+        let mut b = MeshPeering::empty();
+        let mut io_a = TestIo::new(501);
+        let mut io_b = TestIo::new(502);
+
+        assert!(a.init(make_cfg(mac_a, true), 0, &mut io_a));
+        assert!(b.init(make_cfg(mac_b, true), 0, &mut io_b));
+        assert!(b.send_beacon(1_000, &mut io_b));
+
+        let rx_meta = RxFrameMeta {
+            rssi: -45,
+            rate: PHY_RATE_MCS0_LGI as u8,
+            mcs: 4,
+            sig_mode: 1,
+            cwb: true,
+            sgi: true,
+            channel: 1,
+            secondary_channel: 1,
+            filter_match: 0,
+            timestamp_us: 1_000,
+            hw_crypto: crate::types::RxCryptoStatus::None,
+        };
+
+        let mut t = 2_000i64;
+        for _ in 0..8 {
+            for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_a);
+            }
+            for f in io_a.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                b.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_b);
+            }
+            t += 10_000;
+        }
+        assert!(a.is_estab(&mac_b));
+        assert!(b.is_estab(&mac_a));
+
+        // Mark a pending reauth_sae on A, then deliver a valid AMPE-protected PEERING_CLOSE (reason 55).
+        {
+            let p = a.find_peer_mut(&mac_b).unwrap();
+            p.has_reauth_sae = true;
+            p.reauth_last_tx_us = t;
+        }
+        assert!(b.close_peer(&mac_a, 55, t, &mut io_b));
+        for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+            let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+            a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t + 1_000, &mut io_a);
+        }
+        let pa = a.find_peer(&mac_b).unwrap();
+        assert_eq!(pa.mpm_state, MpmState::Holding);
+        assert!(!pa.has_reauth_sae);
+        assert_eq!(pa.reauth_last_tx_us, 0);
+
+        a.tick(t + 1_000 + MESH_MPM_HOLDING_US + 1, &mut io_a);
+        assert!(a.find_peer(&mac_b).is_none());
     }
 }

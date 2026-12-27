@@ -56,8 +56,8 @@ pub const SEQ_MASK: u16 = 0x0FFF;
 /// Default timeout waiting for an ADDBA Response (500 ms).
 pub const DEFAULT_ADDBA_TIMEOUT_US: i64 = 500_000;
 
-/// Default aging timeout before flushing an incomplete RX reorder gap (100 ms).
-pub const DEFAULT_REORDER_TIMEOUT_US: i64 = 100_000;
+/// Default ageing timeout before flushing an incomplete RX reorder gap (15 ms).
+pub const DEFAULT_REORDER_TIMEOUT_US: i64 = 15_000;
 
 /// Maximum flush retry attempts before dropping a stalled TX A-MPDU batch.
 pub const MAX_AMPDU_FLUSH_RETRIES: u8 = 4;
@@ -618,6 +618,56 @@ impl RxReorderBuffer {
         } else {
             ReorderOutcome::Buffered
         }
+    }
+
+    /// Advances the RX reorder window past a non-data `QoS Null` frame carrying a
+    /// sequence number from the shared per-`(RA, TID)` QoS counter.
+    ///
+    /// When `seq == win_start` and the head slot is empty, steps `win_start` by one
+    /// and flushes any contiguous buffered MPDUs so subsequent data frames do not
+    /// stall behind a phantom gap.
+    pub fn note_qos_null_seq<const N: usize, F: FnMut(u16, &[u8])>(
+        &mut self,
+        pool: &mut RxReorderPool<N>,
+        seq: u16,
+        now_us: i64,
+        mut deliver: F,
+    ) -> usize {
+        let seq = seq & SEQ_MASK;
+        let diff = seq_sub(seq, self.win_start);
+        if diff >= (SEQ_MOD / 2) {
+            return 0;
+        }
+        if diff == 0 && self.slots[self.head as usize] == EMPTY_SLOT {
+            self.head = ((self.head as usize + 1) % MAX_BA_WIN_SIZE) as u8;
+            self.win_start = seq_add(self.win_start, 1);
+            let flushed = self.flush_contiguous(pool, &mut deliver);
+            self.refresh_gap_timer(now_us, true);
+            return flushed;
+        }
+        if diff >= self.win_size as u16 {
+            let mut delivered_count = 0usize;
+            let advance = (diff as usize).saturating_sub(self.win_size as usize - 1);
+            let steps_to_flush = advance.min(self.win_size as usize);
+            let mut s = 0;
+            while s < steps_to_flush {
+                if self.advance_one(pool, &mut deliver) {
+                    delivered_count += 1;
+                }
+                s += 1;
+            }
+            if advance > steps_to_flush {
+                self.win_start = seq_add(self.win_start, (advance - steps_to_flush) as u16);
+            }
+            if seq_sub(seq, self.win_start) == 0 && self.slots[self.head as usize] == EMPTY_SLOT {
+                self.head = ((self.head as usize + 1) % MAX_BA_WIN_SIZE) as u8;
+                self.win_start = seq_add(self.win_start, 1);
+            }
+            delivered_count += self.flush_contiguous(pool, &mut deliver);
+            self.refresh_gap_timer(now_us, true);
+            return delivered_count;
+        }
+        0
     }
 
     /// Processes a Compressed Block Ack Request (`bar_ssn`), advancing `win_start`
@@ -1289,6 +1339,29 @@ impl BaSessionTable {
         self.rx_sessions[idx]
             .reorder
             .insert(&mut self.rx_pool, seq, payload, now_us, deliver)
+    }
+
+    /// Records a `QoS Null` sequence number on an established RX Block Ack session,
+    /// advancing `win_start` when `seq == win_start` (and slot 0 is empty) and
+    /// delivering any newly contiguous buffered MPDUs.
+    pub fn note_qos_null_seq<F: FnMut(u16, &[u8])>(
+        &mut self,
+        peer_mac: &MacAddr,
+        tid: u8,
+        seq: u16,
+        now_us: i64,
+        deliver: F,
+    ) -> usize {
+        let Some(idx) = self.find_rx_idx(peer_mac, tid) else {
+            return 0;
+        };
+        if self.rx_sessions[idx].state != RxBaState::Established {
+            return 0;
+        }
+        self.rx_sessions[idx].last_activity_us = now_us;
+        self.rx_sessions[idx]
+            .reorder
+            .note_qos_null_seq(&mut self.rx_pool, seq, now_us, deliver)
     }
 
     /// Processes an incoming Compressed Block Ack Request (`BAR`), advancing the RX
@@ -2533,5 +2606,85 @@ mod tests {
         let ctrl = ControlFrame::parse(&io.last_single_payload[..io.last_single_len]).unwrap();
         assert_eq!(ctrl.tid(), 0);
         assert_eq!(ctrl.starting_seq_num(), 2);
+    }
+
+    #[test]
+    fn default_reorder_timeout_is_15ms_and_ages_gaps_promptly() {
+        assert_eq!(DEFAULT_REORDER_TIMEOUT_US, 15_000);
+        let mut ba = BaSessionTable::new();
+        ba.handle_addba_request(PEER_1, 0, 1, 100, 8, 0, 1_000);
+
+        // Missing seq 100; seq 101 arrives at t = 2_000 us.
+        assert_eq!(
+            ba.receive_mpdu(&PEER_1, 0, 101, b"p101", 2_000, |_, _| {}),
+            ReorderOutcome::Buffered
+        );
+
+        // At t = 16_999 us (14.999 ms elapsed) -> still buffered.
+        let mut delivered = [0u16; 4];
+        let mut n = 0usize;
+        assert_eq!(
+            ba.ampdu_tick(
+                16_999,
+                |_, _, s, _| {
+                    delivered[n] = s;
+                    n += 1;
+                },
+                |_| {},
+            ),
+            0
+        );
+        assert_eq!(ba.rx_pool_used(), 1);
+
+        // At t = 17_000 us (15.000 ms elapsed) -> gap aged out and seq 101 delivered.
+        assert_eq!(
+            ba.ampdu_tick(
+                17_000,
+                |_, _, s, _| {
+                    delivered[n] = s;
+                    n += 1;
+                },
+                |_| {},
+            ),
+            1
+        );
+        assert_eq!(&delivered[..n], &[101]);
+        assert_eq!(ba.rx_win_start(&PEER_1, 0), Some(102));
+        assert_eq!(ba.rx_pool_used(), 0);
+    }
+
+    #[test]
+    fn note_qos_null_seq_advances_win_start_without_reorder_stall() {
+        let mut ba = BaSessionTable::new();
+        ba.handle_addba_request(PEER_1, 0, 2, 10, 8, 0, 1_000);
+
+        // QoS Null consumes seq 10 at win_start -> advances win_start to 11.
+        assert_eq!(ba.note_qos_null_seq(&PEER_1, 0, 10, 1_500, |_, _| {}), 0);
+        assert_eq!(ba.rx_win_start(&PEER_1, 0), Some(11));
+
+        // Subsequent data MPDU at seq 11 delivers immediately without buffering.
+        let mut out = [0u16; 4];
+        let mut n = 0usize;
+        let res = ba.receive_mpdu(&PEER_1, 0, 11, b"d11", 1_600, |seq, _| {
+            out[n] = seq;
+            n += 1;
+        });
+        assert_eq!(res, ReorderOutcome::Delivered { count: 1 });
+        assert_eq!(&out[..n], &[11]);
+        assert_eq!(ba.rx_pool_used(), 0);
+
+        // Out-of-order case: data seq 13 arrives before QoS Null seq 12 -> QoS Null flushes 13.
+        assert_eq!(
+            ba.receive_mpdu(&PEER_1, 0, 13, b"d13", 2_000, |_, _| {}),
+            ReorderOutcome::Buffered
+        );
+        let flushed = ba.note_qos_null_seq(&PEER_1, 0, 12, 2_100, |seq, _| {
+            out[n] = seq;
+            n += 1;
+        });
+        assert_eq!(flushed, 1);
+        assert_eq!(&out[..n], &[11, 13]);
+        assert_eq!(ba.rx_win_start(&PEER_1, 0), Some(14));
+        assert_eq!(ba.rx_pool_used(), 0);
     }
 }

@@ -476,10 +476,41 @@ impl PeerRateState {
         slot_index_for_rate(phy_rate).map(|idx| &self.stats[idx])
     }
 
+    /// Minimum allowed ladder index based on negotiated HT capability and observed RSSI,
+    /// preventing strong-signal peers from collapsing to `1 Mbps` DSSS (`12+ ms`/frame)
+    /// during transient single-channel collisions or client power-save transitions.
+    #[inline]
+    fn min_ladder_idx(&self) -> usize {
+        if self.caps.ht_capable {
+            // HT ladder indices: 0=1M, 1=6M, 2=MCS0 LGI, 3=MCS1, 4=MCS2, ..., 9=MCS7
+            if self.last_rssi >= -65 {
+                4 // MCS2 (19.5 / 21.7 Mbps)
+            } else if self.last_rssi >= -76 {
+                2 // MCS0 LGI (6.5 Mbps)
+            } else if self.last_rssi >= -83 {
+                1 // 6 Mbps OFDM
+            } else {
+                0 // 1 Mbps DSSS
+            }
+        } else {
+            // Legacy ladder indices: 0=1M, 1=2M, 2=5.5M, 3=6M, 4=11M, 5=12M, 6=24M, 7=48M, 8=54M
+            if self.last_rssi >= -65 {
+                5 // 12 Mbps OFDM
+            } else if self.last_rssi >= -75 {
+                3 // 6 Mbps OFDM
+            } else {
+                0 // 1 Mbps DSSS
+            }
+        }
+    }
+
     /// Returns the current best non-probe rate decision for this peer.
     pub fn current_rate(&self) -> RateDecision {
         let ladder = self.ladder();
-        let idx = (self.current_ladder_idx as usize).min(ladder.len() - 1);
+        let min_idx = self.min_ladder_idx().min(ladder.len() - 1);
+        let idx = (self.current_ladder_idx as usize)
+            .max(min_idx)
+            .min(ladder.len() - 1);
         let slot = ladder[idx] as usize;
         rate_decision_from_code(RATE_SLOT_CODES[slot], self.ht40_active)
     }
@@ -487,7 +518,10 @@ impl PeerRateState {
     fn recompute_best_idx(&mut self) {
         let ladder = self.ladder();
         let ht40 = self.ht40_active;
-        let cur_idx = (self.current_ladder_idx as usize).min(ladder.len() - 1);
+        let min_idx = self.min_ladder_idx().min(ladder.len() - 1);
+        let cur_idx = (self.current_ladder_idx as usize)
+            .max(min_idx)
+            .min(ladder.len() - 1);
         let max_idx = if self.consec_failures > 0 {
             cur_idx
         } else {
@@ -496,10 +530,13 @@ impl PeerRateState {
 
         let mut best_idx = cur_idx;
         let best_slot = ladder[best_idx] as usize;
+        if self.stats[best_slot].attempts == 0 && self.stats[best_slot].ewma_prob < 5_000 {
+            self.stats[best_slot].ewma_prob = 5_000;
+        }
         let mut best_tp = self.stats[best_slot]
             .expected_throughput_kbps(RATE_SLOT_CODES[best_slot], ht40);
 
-        let mut i = 0;
+        let mut i = min_idx;
         while i <= max_idx {
             let slot = ladder[i] as usize;
             let tp = self.stats[slot].expected_throughput_kbps(RATE_SLOT_CODES[slot], ht40);
@@ -512,31 +549,41 @@ impl PeerRateState {
         self.current_ladder_idx = best_idx as u8;
     }
 
-    /// Selects the TX rate for the next unicast data frame, scheduling a 10% probe
-    /// of adjacent higher or lower rates when the link is not currently failing.
+    /// Selects the TX rate for the next unicast data frame, scheduling an adjacent-rate
+    /// probe (20% when recovering below MCS5 at strong RSSI, 10% otherwise) when healthy.
     pub fn select_rate(&mut self, now_us: i64) -> RateDecision {
         self.last_seen_us = now_us;
         self.recompute_best_idx();
 
         let ladder = self.ladder();
-        let cur_idx = (self.current_ladder_idx as usize).min(ladder.len() - 1);
+        let min_idx = self.min_ladder_idx().min(ladder.len() - 1);
+        let cur_idx = (self.current_ladder_idx as usize)
+            .max(min_idx)
+            .min(ladder.len() - 1);
         let tx_num = self.tx_counter;
         self.tx_counter = self.tx_counter.wrapping_add(1);
 
-        // 10% probing (every 10th frame), suppressed during active consecutive losses.
-        let chosen_idx = if tx_num % 10 == 9 && self.consec_failures == 0 && ladder.len() > 1 {
+        // Probe every 5th frame when a strong-RSSI peer (>= -65 dBm) is below MCS5 (idx 7)
+        // so recovery takes ~20 packets instead of ~140; otherwise probe every 10th frame.
+        let probe_period = if cur_idx < 7 && self.last_rssi >= -65 {
+            5
+        } else {
+            10
+        };
+        let should_probe =
+            tx_num % probe_period == (probe_period - 1) && self.consec_failures == 0 && ladder.len() > 1;
+
+        let chosen_idx = if should_probe {
             let p = self.probe_counter;
             self.probe_counter = self.probe_counter.wrapping_add(1);
 
-            let min_probe_down_idx = if self.caps.ht_capable { 2 } else { 0 };
+            let min_probe_down_idx = min_idx;
             let can_probe_up = cur_idx + 1 < ladder.len();
             let can_probe_down = cur_idx > min_probe_down_idx;
 
             if can_probe_up && (!can_probe_down || (p % 5) != 4) {
                 cur_idx + 1
             } else if can_probe_down {
-                cur_idx - 1
-            } else if cur_idx > 0 {
                 cur_idx - 1
             } else {
                 cur_idx
@@ -568,7 +615,10 @@ impl PeerRateState {
         let was_failed = self.link_failed;
 
         let ladder = self.ladder();
-        let cur_idx = (self.current_ladder_idx as usize).min(ladder.len() - 1);
+        let min_idx = self.min_ladder_idx().min(ladder.len() - 1);
+        let cur_idx = (self.current_ladder_idx as usize)
+            .max(min_idx)
+            .min(ladder.len() - 1);
         let cur_slot = ladder[cur_idx] as usize;
 
         let is_probe_result = self.probe_active && self.probe_rate == phy_rate;
@@ -622,20 +672,17 @@ impl PeerRateState {
                 st.ewma_prob = (((st.ewma_prob as u32) * 3 + sample_prob) / 4) as u16;
             }
 
-            // Immediate step-down when the active rate suffers consecutive losses
-            // or exhausts multiple hardware retries without an ACK.
+            // Step down only on genuine consecutive packet losses (`>= 2`), never on a
+            // single collision/PS-race packet loss, and clamp at the RSSI floor `min_idx`.
             if !acked && !is_probe_result && (slot == cur_slot || self.consec_failures >= 2) {
-                let is_cur_loss = slot == cur_slot
-                    && (st.consec_failures >= 2 || retry_count >= 2);
+                let is_cur_loss = slot == cur_slot && st.consec_failures >= 2;
                 let multi_loss = self.consec_failures >= 2;
 
                 if is_cur_loss || multi_loss {
-                    // Cap the failed slot below 5% so any healthy lower step
-                    // (including 6M -> 1M) wins immediately on throughput score.
-                    st.ewma_prob = st.ewma_prob.min(500);
-                    if cur_idx > 0 {
+                    st.ewma_prob = (st.ewma_prob / 2).max(1_500);
+                    if cur_idx > min_idx {
                         let step = if self.consec_failures >= 4 { 2 } else { 1 };
-                        let next_idx = cur_idx.saturating_sub(step);
+                        let next_idx = cur_idx.saturating_sub(step).max(min_idx);
                         self.current_ladder_idx = next_idx as u8;
                         let next_slot = ladder[next_idx] as usize;
                         if self.stats[next_slot].attempts == 0
@@ -1106,5 +1153,66 @@ mod tests {
         assert_eq!(fb.consec_failures, 0);
         assert!(!fb.link_failed);
         assert_eq!(fb.current_rate.phy_rate, base_rate);
+    }
+
+    #[test]
+    fn strong_rssi_ht_peer_never_drops_below_mcs2_floor_and_recovers_fast() {
+        let mut table = PeerRateTable::new();
+        assert!(table.upsert_peer(&PEER_A, ht_caps(false, true), -46, false, 0));
+        assert_eq!(
+            table.get_peer(&PEER_A).unwrap().current_rate().phy_rate,
+            PHY_RATE_MCS5_SGI
+        );
+
+        // A single failed packet with high hardware retry_count must NOT step down.
+        let fb1 = table.record_tx_status(&PEER_A, PHY_RATE_MCS5_SGI, false, 5, 1_000);
+        assert_eq!(fb1.current_rate.phy_rate, PHY_RATE_MCS5_SGI);
+
+        // Even 10 consecutive failed bursts at -46 dBm must floor at MCS2 SGI (never 1 Mbps).
+        let mut cur_rate = fb1.current_rate.phy_rate;
+        for i in 0..10 {
+            let fb = table.record_tx_status(&PEER_A, cur_rate, false, 5, 2_000 + i * 1_000);
+            cur_rate = fb.current_rate.phy_rate;
+            assert!(
+                fb.current_rate.mcs.unwrap_or(0) >= 2,
+                "strong-RSSI HT peer dropped below MCS2 floor: {:?}",
+                fb.current_rate
+            );
+        }
+        assert_eq!(cur_rate, PHY_RATE_MCS2_SGI);
+
+        // Fast 20% probing below MCS5 climbs back to >= MCS5 within 25 clean transmissions.
+        let mut t = 20_000i64;
+        for _ in 0..25 {
+            let dec = table.select_rate(&PEER_A, t);
+            table.record_tx_status(&PEER_A, dec.phy_rate, true, 0, t + 200);
+            t += 1_000;
+        }
+        let recovered = table.get_peer(&PEER_A).unwrap().current_rate();
+        assert!(
+            recovered.mcs.unwrap_or(0) >= 5,
+            "expected fast recovery to >= MCS5, got {:?}",
+            recovered
+        );
+    }
+
+    #[test]
+    fn legacy_peer_rssi_floor_keeps_ofdm_at_strong_signal_and_allows_1m_at_weak_signal() {
+        let mut table = PeerRateTable::new();
+        assert!(table.upsert_peer(&PEER_A, legacy_caps(), -50, false, 0));
+        let mut cur = table.get_peer(&PEER_A).unwrap().current_rate().phy_rate;
+        for i in 0..10 {
+            let fb = table.record_tx_status(&PEER_A, cur, false, 5, 1_000 + i * 1_000);
+            cur = fb.current_rate.phy_rate;
+        }
+        assert_eq!(cur, PHY_RATE_12M);
+
+        assert!(table.upsert_peer(&PEER_B, legacy_caps(), -85, false, 0));
+        let mut weak = table.get_peer(&PEER_B).unwrap().current_rate().phy_rate;
+        for i in 0..10 {
+            let fb = table.record_tx_status(&PEER_B, weak, false, 5, 1_000 + i * 1_000);
+            weak = fb.current_rate.phy_rate;
+        }
+        assert_eq!(weak, PHY_RATE_1M_L);
     }
 }

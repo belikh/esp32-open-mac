@@ -73,6 +73,13 @@ pub mod device {
             passphrase: *const c_char,
             is_root: bool,
         ) -> bindings::esp_err_t;
+        fn openmac_wifi_set_mesh_ap_mode(
+            mesh_id: *const c_char,
+            mesh_passphrase: *const c_char,
+            is_root: bool,
+            ap_ssid: *const c_char,
+            ap_passphrase: *const c_char,
+        ) -> bindings::esp_err_t;
 
         fn aquila_stream_start(udp_ip: *const c_char, udp_port: u16) -> bindings::esp_err_t;
         fn aquila_stream_stop() -> bindings::esp_err_t;
@@ -1588,7 +1595,7 @@ pub mod device {
         wifi_cfg.magic = openmac_wifi::bindings::OPENMAC_WIFI_INIT_CONFIG_MAGIC;
         esp_error_check(esp_wifi_init(&wifi_cfg), c"esp_wifi_init(&wifi_cfg)".as_ptr());
 
-        if !sdkconfig::CONFIG_OPENMAC_MODE_MESH {
+        if !sdkconfig::CONFIG_OPENMAC_MODE_MESH && !sdkconfig::CONFIG_OPENMAC_MODE_MESH_AP {
             esp_error_check(esp_wifi_start(), c"esp_wifi_start()".as_ptr());
             if (sdkconfig::CONFIG_OPENMAC_MODE_STA || sdkconfig::CONFIG_OPENMAC_MODE_APSTA)
                 && sdkconfig::CONFIG_OPENMAC_STA_AUTO_CONNECT
@@ -1597,7 +1604,7 @@ pub mod device {
                 esp_error_check(esp_wifi_connect(), c"esp_wifi_connect()".as_ptr());
             }
         } else {
-            // Auto-start mesh on boot using sdkconfig mesh ID and passphrase
+            // Auto-start mesh (or mesh+AP bridge) on boot using sdkconfig values
             openmac_netif_set_mesh_active(true);
             let mesh_sec = if sdkconfig::CONFIG_OPENMAC_HT40_ENABLE {
                 if sdkconfig::CONFIG_OPENMAC_MESH_CHANNEL <= 9 {
@@ -1608,8 +1615,18 @@ pub mod device {
             } else {
                 bindings::wifi_second_chan_t_WIFI_SECOND_CHAN_NONE
             };
-            let _ = esp_wifi_set_channel(sdkconfig::CONFIG_OPENMAC_MESH_CHANNEL as u8, mesh_sec);
-            let _ = openmac_wifi_set_mesh_mode(ptr::null(), ptr::null(), false);
+            if sdkconfig::CONFIG_OPENMAC_MODE_MESH_AP {
+                let _ = openmac_wifi_set_mesh_ap_mode(
+                    ptr::null(),
+                    ptr::null(),
+                    false,
+                    ptr::null(),
+                    ptr::null(),
+                );
+            } else {
+                let _ = esp_wifi_set_channel(sdkconfig::CONFIG_OPENMAC_MESH_CHANNEL as u8, mesh_sec);
+                let _ = openmac_wifi_set_mesh_mode(ptr::null(), ptr::null(), false);
+            }
             let _ = esp_wifi_start();
         }
 

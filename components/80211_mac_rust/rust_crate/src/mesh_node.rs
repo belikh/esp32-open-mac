@@ -240,6 +240,31 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         node
     }
 
+    pub fn own_mac(&self) -> MacAddr {
+        self.own_mac
+    }
+
+    pub fn channel(&self) -> u8 {
+        self.peering.cfg.channel
+    }
+
+    pub fn bandwidth(&self) -> ChannelBandwidth {
+        self.peering.cfg.bandwidth
+    }
+
+    pub fn announce_local_proxy<B: MacBackendIo>(
+        &mut self,
+        ext_mac: &MacAddr,
+        now_us: i64,
+        io: &mut B,
+    ) {
+        if self.fwd.learn_local_proxy(ext_mac, now_us) {
+            let _ = self
+                .fwd
+                .send_pxu(&mut self.peering, ext_mac, false, io);
+        }
+    }
+
     pub fn init(
         &mut self,
         cfg: MeshConfig,
@@ -298,11 +323,11 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         true
     }
 
-    fn send_protected_or_open_mgmt(
+    fn send_protected_or_open_mgmt<B: MacBackendIo>(
         &mut self,
         peer_mac: MacAddr,
         plain_frame: &[u8],
-        io: &mut IO,
+        io: &mut B,
     ) -> bool {
         if plain_frame.len() < 24 {
             return false;
@@ -356,12 +381,12 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         }
     }
 
-    fn handle_ba_action(
+    fn handle_ba_action<B: MacBackendIo>(
         &mut self,
         hdr: &MacHeader,
         body: &[u8],
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
     ) {
         if !self.peering.is_estab(&hdr.addr2) {
             return;
@@ -376,7 +401,31 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                 timeout,
                 starting_seq_ctrl,
             } => {
-                let (_, _, tid, win_size) = decode_ba_param_set(ba_param_set);
+                let (_, immediate_ba, tid, win_size) = decode_ba_param_set(ba_param_set);
+                if !self.cfg.ampdu_enabled {
+                    // Decline incoming ADDBA when A-MPDU aggregation is disabled so the
+                    // mesh peer uses HT single-MPDU SIFS Auto-ACK without arming HW RX BA.
+                    let seq = self.peering.next_seq_num();
+                    let resp_act = BlockAckAction::AddbaResp {
+                        dialog_token,
+                        status_code: crate::ampdu::BA_STATUS_DECLINED,
+                        ba_param_set: encode_ba_param_set(false, immediate_ba, tid, 0),
+                        timeout: 0,
+                    };
+                    let mut plain = [0u8; 64];
+                    let len = {
+                        let mut w = BufWriter::new(&mut plain);
+                        if resp_act
+                            .build(&mut w, hdr.addr2, self.own_mac, self.own_mac, seq)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        w.len()
+                    };
+                    let _ = self.send_protected_or_open_mgmt(hdr.addr2, &plain[..len], io);
+                    return;
+                }
                 let ssn = decode_ssc(starting_seq_ctrl);
                 let resp = self.ba.handle_addba_request(
                     hdr.addr2,
@@ -423,6 +472,9 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                 ba_param_set,
                 timeout,
             } => {
+                if !self.cfg.ampdu_enabled {
+                    return;
+                }
                 let (_, _, tid, win_size) = decode_ba_param_set(ba_param_set);
                 let _ = self.ba.handle_addba_response(
                     &hdr.addr2,
@@ -445,7 +497,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         }
     }
 
-    fn process_peering_events(&mut self, now_us: i64, io: &mut IO) {
+    fn process_peering_events<B: MacBackendIo>(&mut self, now_us: i64, io: &mut B) {
         let local_ht40 = self.cfg.ht_enabled && self.cfg.bandwidth != ChannelBandwidth::Bw20;
         while let Some(ev) = self.peering.events.pop() {
             match ev {
@@ -456,6 +508,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                 } => {
                     self.rates
                         .upsert_peer(&peer_mac, rate_caps, rssi, local_ht40, now_us);
+                    self.hwmp.on_peer_estab(&peer_mac);
                     self.fwd
                         .on_peer_estab(&self.peering, &peer_mac, self.cfg.hw_crypto_enabled, io);
 
@@ -519,7 +572,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         self.prev_estab_count = estab;
     }
 
-    fn drain_hwmp_pending(&mut self, now_us: i64, io: &mut IO) {
+    fn drain_hwmp_pending<B: MacBackendIo>(&mut self, now_us: i64, io: &mut B) {
         let peering = &mut self.peering;
         let hwmp = &mut self.hwmp;
         let fwd = &mut self.fwd;
@@ -543,7 +596,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn rx_data_ba_reorder(
+    fn rx_data_ba_reorder<B: MacBackendIo>(
         &mut self,
         ta: &MacAddr,
         tid: u8,
@@ -551,7 +604,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         frame: &[u8],
         hw_crypto_status: RxCryptoStatus,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
     ) {
         self.ba_scratch.tagged[0] = match hw_crypto_status {
             RxCryptoStatus::HwOk => 1,
@@ -602,13 +655,13 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         }
     }
 
-    pub fn on_rx_frame(
+    pub fn on_rx_frame<B: MacBackendIo>(
         &mut self,
         frame: &[u8],
         rx_ctrl: &RxFrameMeta,
         hw_crypto_status: RxCryptoStatus,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
     ) {
         if frame.len() < 16 {
             return;
@@ -929,7 +982,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         }
     }
 
-    pub fn tick(&mut self, now_us: i64, io: &mut IO) {
+    pub fn tick<B: MacBackendIo>(&mut self, now_us: i64, io: &mut B) {
         if !self.peering.is_data_tx_muted() {
             let _ = self
                 .ampdu_tx
@@ -1685,5 +1738,71 @@ mod tests {
         node.on_rx_frame(w.written(), &meta, RxCryptoStatus::None, 2_000, &mut io);
         assert_eq!(node.hwmp.stats.pmf_errors, pmf_before + 1);
         assert!(!node.peering.csa.active);
+    }
+
+    #[test]
+    fn mesh_ampdu_disabled_declines_addba_without_installing_ba_or_hw_rx_ba() {
+        let mac0 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x31];
+        let mac1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x32];
+        let mut cfg0 = make_mesh_cfg(false, MeshRootMode::NonRoot);
+        cfg0.ht_enabled = true;
+        cfg0.ampdu_enabled = false;
+        let mut cfg1 = make_mesh_cfg(false, MeshRootMode::NonRoot);
+        cfg1.ht_enabled = true;
+        cfg1.ampdu_enabled = false;
+
+        let mut nodes = [MeshNode::empty(), MeshNode::empty()];
+        let mut ios = [SimIo::new(mac0, 101), SimIo::new(mac1, 102)];
+        assert!(nodes[0].init(cfg0, mac0, 1_000, &mut ios[0]));
+        assert!(nodes[1].init(cfg1, mac1, 1_000, &mut ios[1]));
+
+        let mut t = 2_000i64;
+        for _ in 0..8 {
+            nodes[0].tick(t, &mut ios[0]);
+            nodes[1].tick(t, &mut ios[1]);
+            step_sim(&mut nodes, &mut ios, &[(0, 1)], t + 500);
+            t += 120_000;
+        }
+        assert!(nodes[0].peering.is_estab(&mac1));
+        assert_eq!(nodes[0].stats().addba_tx, 0);
+        assert!(ios[0].ba_rx_active.is_empty());
+        ios[0].tx_queue.clear();
+
+        // Peer sends an incoming AddbaReq to node 0 -> must decline (status 37) and leave ba_rx_active empty.
+        let mut addba_buf = [0u8; 64];
+        let addba_len = {
+            let mut w = BufWriter::new(&mut addba_buf);
+            BlockAckAction::AddbaReq {
+                dialog_token: 5,
+                ba_param_set: encode_ba_param_set(false, true, 0, 8),
+                timeout: 0,
+                starting_seq_ctrl: encode_ssc(0),
+            }
+            .build(&mut w, mac0, mac1, mac1, 1)
+            .unwrap();
+            w.len()
+        };
+        nodes[0].on_rx_frame(
+            &addba_buf[..addba_len],
+            &default_rx_meta(1),
+            RxCryptoStatus::None,
+            t + 1_000,
+            &mut ios[0],
+        );
+        assert!(ios[0].ba_rx_active.is_empty());
+        assert_eq!(nodes[0].ba.rx_state(&mac1, 0), RxBaState::Idle);
+        assert_eq!(ios[0].tx_queue.len(), 1);
+        let (_, hlen) = MacHeader::parse(&ios[0].tx_queue[0].payload).unwrap();
+        match BlockAckAction::parse_body(&ios[0].tx_queue[0].payload[hlen..]).unwrap() {
+            BlockAckAction::AddbaResp {
+                dialog_token,
+                status_code,
+                ..
+            } => {
+                assert_eq!(dialog_token, 5);
+                assert_eq!(status_code, crate::ampdu::BA_STATUS_DECLINED);
+            }
+            other => panic!("expected AddbaResp, got {:?}", other),
+        }
     }
 }

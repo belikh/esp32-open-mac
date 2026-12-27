@@ -2,7 +2,7 @@
 
 use openmac_idf_sys::IS_ESP32S3;
 
-pub const RX_BUFFER_SIZE: usize = if IS_ESP32S3 { 2304 } else { 1800 };
+pub const RX_BUFFER_SIZE: usize = if IS_ESP32S3 { 3968 } else { 1800 };
 pub const RX_BUFFER_AMOUNT: usize = if IS_ESP32S3 { 10 } else { 24 };
 pub const TX_SLOT_CNT: usize = if IS_ESP32S3 { 4 } else { 5 };
 pub const TX_SLOT_MASK: u32 = if IS_ESP32S3 { 0x0f } else { 0x1f };
@@ -57,7 +57,7 @@ pub const WIFI_BASE_RX_DSCR: u32 = if IS_ESP32S3 { 0x6003_3088 } else { 0x3ff7_3
 pub const WIFI_NEXT_RX_DSCR: u32 = if IS_ESP32S3 { 0x6003_308c } else { 0x3ff7_308c };
 pub const WIFI_LAST_RX_DSCR: u32 = if IS_ESP32S3 { 0x6003_3090 } else { 0x3ff7_3090 };
 pub const WIFI_RX_DSCR_UPPER_BITS: u32 = 0x6003_3c64;
-pub const WIFI_NEXT_RX_DSCR_IDLE: u32 = if IS_ESP32S3 { 0x0 } else { 0x3ff0_0000 };
+pub const WIFI_NEXT_RX_DSCR_IDLE: u32 = if IS_ESP32S3 { 0x3fc0_0000 } else { 0x3ff0_0000 };
 
 pub const WIFI_MAC_RX_AGG_CTRL: u32 = if IS_ESP32S3 { 0x6003_309c } else { 0x3ff7_309c };
 pub const WIFI_RX_POLICY_SLOT_0: u32 = if IS_ESP32S3 { 0x6003_30d8 } else { 0x3ff7_30d8 };

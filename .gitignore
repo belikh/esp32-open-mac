@@ -11,6 +11,7 @@ logs/
 target/
 secrets.yaml
 esphome/secrets.yaml
+*-password.txt
 __pycache__/
 *.pyc
 .DS_Store

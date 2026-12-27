@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod ffi;
 pub mod frame;
 pub mod interface;
+pub mod mesh_ap;
 pub mod mesh_fwd;
 pub mod mesh_hwmp;
 pub mod mesh_node;
@@ -35,18 +36,306 @@ use frame::{
     FC_STYPE_PROBE_RESP, FC_STYPE_REASSOC_REQ, FC_STYPE_REASSOC_RESP, FC_TYPE_CTRL, FC_TYPE_DATA,
     FC_TYPE_MGMT,
 };
+use mesh_ap::MeshApStack;
 use mesh_node::{MeshConfig, MeshNode};
 use mesh_peering::MESH_MAX_PEERS;
 use rate::PeerRateTable;
 use sta::{auth_mode_to_idf, BaRxScratch, StaConfig, StaCore, StaState, STA_MAX_SCAN_RESULTS};
 use types::{
-    ChannelBandwidth, HardwareBackendIo, MacAddr, MacBackendIo, MacCommand, MacCommandKind,
-    OpenMacConfig, OperatingMode, RxCryptoStatus, RxFrameMeta, TxOutcome, BROADCAST_MAC, ZERO_MAC,
+    ChannelBandwidth, HardwareBackendIo, KeyCipher, MacAddr, MacBackendIo, MacCommand,
+    MacCommandKind, OpenMacConfig, OperatingMode, RxCryptoStatus, RxFrameMeta, TxFrameRequest,
+    TxOutcome, BROADCAST_MAC, ZERO_MAC,
 };
 
 const PWCTRL_INTERVAL_US: i64 = 1_000_000;
 const STATS_LOG_INTERVAL_US: i64 = 10_000_000;
 const AMPDU_FLUSH_AGE_US: i64 = 2_000;
+
+#[cfg(openmac_target_esp32s3)]
+const TX_SW_QUEUE_SLOTS: usize = 48;
+#[cfg(not(openmac_target_esp32s3))]
+const TX_SW_QUEUE_SLOTS: usize = 16;
+const TX_SW_MAX_FRAME_LEN: usize = 1632;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TxSwSlot {
+    buf: [u8; TX_SW_MAX_FRAME_LEN],
+    len: u16,
+    flags: u8,
+    crypto_key_slot: u8,
+    tid: u8,
+    tx_retries_limit: u8,
+    rate: u32,
+    tx_ctx: usize,
+}
+
+impl TxSwSlot {
+    const fn zeroed() -> Self {
+        Self {
+            buf: [0u8; TX_SW_MAX_FRAME_LEN],
+            len: 0,
+            flags: 0,
+            crypto_key_slot: 0,
+            tid: 0,
+            tx_retries_limit: 0,
+            rate: 0,
+            tx_ctx: 0,
+        }
+    }
+}
+
+/// Drop-free, zero-init-valid software FIFO buffering 802.11 Data frames ahead of
+/// ESP32-S3's 3 hardware data TX slots (`slots 1..=3`) so TCP window bursts > 3
+/// segments are queued in PSRAM and drained in strict FIFO sequence/PN order as
+/// `PHY_TX_STATUS` completions arrive instead of tail-dropping at slot 4.
+#[repr(C)]
+pub struct TxSwQueue {
+    slots: [TxSwSlot; TX_SW_QUEUE_SLOTS],
+    head: usize,
+    tail: usize,
+    count: usize,
+    dropped: u32,
+}
+
+impl TxSwQueue {
+    pub const fn empty() -> Self {
+        Self {
+            slots: [TxSwSlot::zeroed(); TX_SW_QUEUE_SLOTS],
+            head: 0,
+            tail: 0,
+            count: 0,
+            dropped: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.count = 0;
+    }
+
+    pub fn reset(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.count = 0;
+        self.dropped = 0;
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn dropped(&self) -> u32 {
+        self.dropped
+    }
+
+    pub fn enqueue(&mut self, req: &TxFrameRequest<'_>) -> Result<(), ()> {
+        if req.payload.is_empty()
+            || req.payload.len() > TX_SW_MAX_FRAME_LEN
+            || self.count >= TX_SW_QUEUE_SLOTS
+        {
+            self.dropped = self.dropped.saturating_add(1);
+            return Err(());
+        }
+        let slot = &mut self.slots[self.tail];
+        slot.buf[..req.payload.len()].copy_from_slice(req.payload);
+        slot.len = req.payload.len() as u16;
+        slot.rate = req.rate;
+        slot.flags = req.flags;
+        slot.crypto_key_slot = req.crypto_key_slot;
+        slot.tid = req.tid;
+        slot.tx_retries_limit = req.tx_retries_limit;
+        slot.tx_ctx = req.tx_ctx;
+        self.tail = (self.tail + 1) % TX_SW_QUEUE_SLOTS;
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn drain<IO: MacBackendIo>(&mut self, io: &mut IO) {
+        while self.count > 0 {
+            let slot = &self.slots[self.head];
+            let len = slot.len as usize;
+            if len == 0 || len > TX_SW_MAX_FRAME_LEN {
+                self.head = (self.head + 1) % TX_SW_QUEUE_SLOTS;
+                self.count -= 1;
+                continue;
+            }
+            let req = TxFrameRequest {
+                payload: &slot.buf[..len],
+                rate: slot.rate,
+                flags: slot.flags,
+                crypto_key_slot: slot.crypto_key_slot,
+                tid: slot.tid,
+                tx_retries_limit: slot.tx_retries_limit,
+                tx_ctx: slot.tx_ctx,
+            };
+            if io.tx_80211(req).is_ok() {
+                self.head = (self.head + 1) % TX_SW_QUEUE_SLOTS;
+                self.count -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Thin `MacBackendIo` adapter that queues 802.11 Data frames into [`TxSwQueue`]
+/// when hardware TX slots are full while letting Management and Control frames
+/// bypass directly to reserved high-priority hardware slot 0.
+struct QueuedBackendIo<'a, IO: MacBackendIo> {
+    inner: &'a mut IO,
+    q: &'a mut TxSwQueue,
+}
+
+impl<'a, IO: MacBackendIo> QueuedBackendIo<'a, IO> {
+    #[inline]
+    fn new(inner: &'a mut IO, q: &'a mut TxSwQueue) -> Self {
+        Self { inner, q }
+    }
+}
+
+impl<'a, IO: MacBackendIo> MacBackendIo for QueuedBackendIo<'a, IO> {
+    #[inline]
+    fn now_us(&self) -> i64 {
+        self.inner.now_us()
+    }
+    #[inline]
+    fn fill_random(&mut self, out: &mut [u8]) -> Result<(), ()> {
+        self.inner.fill_random(out)
+    }
+    #[inline]
+    fn tx_80211(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+        if req.payload.is_empty()
+            || (req.payload[0] & 0x0c) != 0x08
+            || req.payload.len() > TX_SW_MAX_FRAME_LEN
+        {
+            return self.inner.tx_80211(req);
+        }
+        self.q.drain(self.inner);
+        if self.q.is_empty() {
+            if self.inner.tx_80211(req).is_ok() {
+                Ok(())
+            } else {
+                self.q.enqueue(&req)
+            }
+        } else {
+            self.q.enqueue(&req)
+        }
+    }
+    #[inline]
+    fn tx_ampdu_batch(
+        &mut self,
+        requests: &[TxFrameRequest<'_>],
+        tid: u8,
+        flags: u8,
+        crypto_key_slot: u8,
+        rate: u32,
+        tx_ctx: usize,
+    ) -> Result<(), ()> {
+        self.inner
+            .tx_ampdu_batch(requests, tid, flags, crypto_key_slot, rate, tx_ctx)
+    }
+    #[inline]
+    fn rx_to_netif(
+        &mut self,
+        iface: sys::rs_mac_interface_type_t,
+        eth_frame: &[u8],
+    ) -> Result<(), ()> {
+        self.inner.rx_to_netif(iface, eth_frame)
+    }
+    #[inline]
+    fn mark_iface_up(&mut self, iface: sys::rs_mac_interface_type_t) {
+        self.inner.mark_iface_up(iface)
+    }
+    #[inline]
+    fn mark_iface_down(&mut self, iface: sys::rs_mac_interface_type_t) {
+        self.inner.mark_iface_down(iface)
+    }
+    #[inline]
+    fn change_channel_ex(&mut self, primary_channel: u8, bw: ChannelBandwidth) {
+        self.inner.change_channel_ex(primary_channel, bw)
+    }
+    #[inline]
+    fn set_operating_mode(&mut self, mode: OperatingMode) {
+        self.inner.set_operating_mode(mode)
+    }
+    #[inline]
+    fn filters_set_scanning(&mut self, hw_slot: u8, own_addr: &MacAddr) {
+        self.inner.filters_set_scanning(hw_slot, own_addr)
+    }
+    #[inline]
+    fn filters_set_client(&mut self, hw_slot: u8, own_addr: &MacAddr, bssid: &MacAddr) {
+        self.inner.filters_set_client(hw_slot, own_addr, bssid)
+    }
+    #[inline]
+    fn filters_set_ap(&mut self, hw_slot: u8, bssid: &MacAddr) {
+        self.inner.filters_set_ap(hw_slot, bssid)
+    }
+    #[inline]
+    fn filters_set_mesh(&mut self, hw_slot: u8, own_addr: &MacAddr) {
+        self.inner.filters_set_mesh(hw_slot, own_addr)
+    }
+    #[inline]
+    fn hw_crypto_set_key(
+        &mut self,
+        slot: u8,
+        mac: &MacAddr,
+        cipher: KeyCipher,
+        key: &[u8; 16],
+        is_pairwise: bool,
+    ) -> bool {
+        self.inner
+            .hw_crypto_set_key(slot, mac, cipher, key, is_pairwise)
+    }
+    #[inline]
+    fn hw_crypto_clear_key(&mut self, slot: u8) {
+        self.inner.hw_crypto_clear_key(slot)
+    }
+    #[inline]
+    fn hw_ba_rx_setup(&mut self, peer_mac: &MacAddr, tid: u8, ssn: u16, win_size: u8) -> bool {
+        self.inner.hw_ba_rx_setup(peer_mac, tid, ssn, win_size)
+    }
+    #[inline]
+    fn hw_ba_rx_setup_vif(
+        &mut self,
+        if_idx: u8,
+        peer_mac: &MacAddr,
+        tid: u8,
+        ssn: u16,
+        win_size: u8,
+    ) -> bool {
+        self.inner
+            .hw_ba_rx_setup_vif(if_idx, peer_mac, tid, ssn, win_size)
+    }
+    #[inline]
+    fn hw_ba_rx_teardown(&mut self, peer_mac: &MacAddr, tid: u8) {
+        self.inner.hw_ba_rx_teardown(peer_mac, tid)
+    }
+    #[inline]
+    fn get_iface_mac(&self, iface: sys::rs_mac_interface_type_t) -> MacAddr {
+        self.inner.get_iface_mac(iface)
+    }
+    #[inline]
+    fn post_wifi_event(&mut self, event_id: i32, data: &[u8]) {
+        self.inner.post_wifi_event(event_id, data)
+    }
+    #[inline]
+    fn notify_coex_tbtt(&mut self) {
+        self.inner.notify_coex_tbtt()
+    }
+    #[inline]
+    fn log(&self, level: u8, tag: &str, msg: &str) {
+        self.inner.log(level, tag, msg)
+    }
+}
 
 #[cfg(all(feature = "standalone-panic", not(test), any(target_arch = "xtensa", target_os = "none")))]
 #[panic_handler]
@@ -183,7 +472,7 @@ fn publish_snapshot<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
     unsafe {
         let snap = &mut *QUERY_SNAPSHOT.data.get();
         snap.channel = match rt.cfg.mode {
-            OperatingMode::Mesh => rt
+            OperatingMode::Mesh | OperatingMode::MeshAp => rt
                 .mesh()
                 .map_or(rt.cfg.channel, |m| m.peering.cfg.channel),
             OperatingMode::Sta | OperatingMode::ApSta => {
@@ -200,7 +489,7 @@ fn publish_snapshot<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
             OperatingMode::Ap => rt.ap().map_or(rt.cfg.channel, |a| a.cfg.channel),
         };
         let bw = match rt.cfg.mode {
-            OperatingMode::Mesh => rt
+            OperatingMode::Mesh | OperatingMode::MeshAp => rt
                 .mesh()
                 .map_or(rt.cfg.bandwidth, |m| m.peering.cfg.bandwidth),
             OperatingMode::Sta | OperatingMode::ApSta => {
@@ -401,6 +690,7 @@ enum ActiveKind {
     Uninit = 0,
     Mesh = 1,
     Infra = 2,
+    MeshAp = 3,
 }
 
 #[repr(C)]
@@ -438,6 +728,57 @@ union StackStorage<IO: MacBackendIo> {
     uninit: (),
     mesh: ManuallyDrop<MeshNode<IO>>,
     infra: ManuallyDrop<InfraStack<IO>>,
+    mesh_ap: ManuallyDrop<MeshApStack<IO>>,
+}
+
+/// Reinterprets `&mut StackStorage<A>` as `&mut StackStorage<B>` when `A` and `B`
+/// are both `MacBackendIo` implementations. Every stack variant (`MeshNode`, `StaCore`,
+/// `ApCore`, `InfraStack`, `MeshApStack`) depends on `IO` solely via zero-sized
+/// `PhantomData<IO>`, verified at compile time below.
+#[inline(always)]
+unsafe fn cast_storage_io<'s, A: MacBackendIo, B: MacBackendIo>(
+    storage: &'s mut StackStorage<A>,
+) -> &'s mut StackStorage<B> {
+    const {
+        assert!(core::mem::size_of::<StackStorage<A>>() == core::mem::size_of::<StackStorage<B>>());
+        assert!(
+            core::mem::align_of::<StackStorage<A>>() == core::mem::align_of::<StackStorage<B>>()
+        );
+        assert!(
+            core::mem::offset_of!(MeshNode<A>, peering)
+                == core::mem::offset_of!(MeshNode<B>, peering)
+        );
+        assert!(
+            core::mem::offset_of!(MeshNode<A>, hwmp) == core::mem::offset_of!(MeshNode<B>, hwmp)
+        );
+        assert!(core::mem::offset_of!(MeshNode<A>, fwd) == core::mem::offset_of!(MeshNode<B>, fwd));
+        assert!(
+            core::mem::offset_of!(MeshNode<A>, rates) == core::mem::offset_of!(MeshNode<B>, rates)
+        );
+        assert!(core::mem::offset_of!(MeshNode<A>, ba) == core::mem::offset_of!(MeshNode<B>, ba));
+        assert!(
+            core::mem::offset_of!(MeshNode<A>, ampdu_tx)
+                == core::mem::offset_of!(MeshNode<B>, ampdu_tx)
+        );
+        assert!(
+            core::mem::offset_of!(InfraStack<A>, sta) == core::mem::offset_of!(InfraStack<B>, sta)
+        );
+        assert!(
+            core::mem::offset_of!(InfraStack<A>, ap) == core::mem::offset_of!(InfraStack<B>, ap)
+        );
+        assert!(
+            core::mem::offset_of!(MeshApStack<A>, mesh)
+                == core::mem::offset_of!(MeshApStack<B>, mesh)
+        );
+        assert!(
+            core::mem::offset_of!(MeshApStack<A>, ap) == core::mem::offset_of!(MeshApStack<B>, ap)
+        );
+        assert!(
+            core::mem::offset_of!(MeshApStack<A>, cap)
+                == core::mem::offset_of!(MeshApStack<B>, cap)
+        );
+    }
+    &mut *(storage as *mut StackStorage<A> as *mut StackStorage<B>)
 }
 
 /// Top-level multi-mode 802.11 MAC runtime supporting Mesh, STA, AP, and AP+STA concurrency.
@@ -448,6 +789,7 @@ pub struct MacRuntime<IO: MacBackendIo> {
     pub sta_mac: MacAddr,
     pub ap_mac: MacAddr,
     pub mesh_mac: MacAddr,
+    pub tx_sw_q: TxSwQueue,
     last_ap_synced_ch: u8,
     kind: ActiveKind,
     storage: StackStorage<IO>,
@@ -495,54 +837,84 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             sta_mac: ZERO_MAC,
             ap_mac: ZERO_MAC,
             mesh_mac: ZERO_MAC,
+            tx_sw_q: TxSwQueue::empty(),
             last_ap_synced_ch: 1,
             kind: ActiveKind::Uninit,
             storage: StackStorage { uninit: () },
         }
     }
 
-    /// Returns `true` when A-MPDU TX subframes are queued awaiting their aggregation
-    /// deadline, so the MAC task must wake sooner than its idle poll interval.
+    /// Flushes queued A-MPDU TX subframes and drains the software TX FIFO into
+    /// any available hardware TX slots.
     pub fn flush_tx_aggregation(&mut self, io: &mut IO) {
-        match self.kind {
-            ActiveKind::Mesh => {
-                if let Some(m) = self.mesh_mut() {
-                    let _ = m.ampdu_tx.flush_all(io);
-                }
+        self.tx_sw_q.drain(io);
+        {
+            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
+                unsafe { cast_storage_io(&mut self.storage) };
+            match self.kind {
+                ActiveKind::Mesh => unsafe {
+                    let _ = (*st.mesh).ampdu_tx.flush_all(&mut qio);
+                },
+                ActiveKind::Infra => unsafe {
+                    let _ = (*st.infra).ampdu_tx.flush_all(&mut qio);
+                },
+                ActiveKind::MeshAp => unsafe {
+                    let _ = (*st.mesh_ap).mesh.ampdu_tx.flush_all(&mut qio);
+                    let _ = (*st.mesh_ap).ap_ampdu_tx.flush_all(&mut qio);
+                },
+                _ => {}
             }
-            ActiveKind::Infra => {
-                if let Some(i) = self.infra_mut() {
-                    let _ = i.ampdu_tx.flush_all(io);
-                }
-            }
-            _ => {}
         }
+        self.tx_sw_q.drain(io);
     }
 
     #[inline]
     pub fn tx_pending(&self) -> bool {
-        match self.kind {
-            ActiveKind::Mesh => self.mesh().is_some_and(|m| m.ampdu_tx.total_queued() > 0),
-            ActiveKind::Infra => self.infra().is_some_and(|i| i.ampdu_tx.total_queued() > 0),
-            _ => false,
+        !self.tx_sw_q.is_empty()
+            || match self.kind {
+                ActiveKind::Mesh => self.mesh().is_some_and(|m| m.ampdu_tx.total_queued() > 0),
+                ActiveKind::Infra => self.infra().is_some_and(|i| i.ampdu_tx.total_queued() > 0),
+                ActiveKind::MeshAp => self.mesh_ap().is_some_and(|ma| {
+                    ma.mesh.ampdu_tx.total_queued() > 0 || ma.ap_ampdu_tx.total_queued() > 0
+                }),
+                _ => false,
+            }
+    }
+
+    #[inline]
+    pub fn mesh_ap(&self) -> Option<&MeshApStack<IO>> {
+        if self.kind == ActiveKind::MeshAp {
+            Some(unsafe { &*self.storage.mesh_ap })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn mesh_ap_mut(&mut self) -> Option<&mut MeshApStack<IO>> {
+        if self.kind == ActiveKind::MeshAp {
+            Some(unsafe { &mut *self.storage.mesh_ap })
+        } else {
+            None
         }
     }
 
     #[inline]
     pub fn mesh(&self) -> Option<&MeshNode<IO>> {
-        if self.kind == ActiveKind::Mesh {
-            Some(unsafe { &*self.storage.mesh })
-        } else {
-            None
+        match self.kind {
+            ActiveKind::Mesh => Some(unsafe { &*self.storage.mesh }),
+            ActiveKind::MeshAp => Some(unsafe { &(*self.storage.mesh_ap).mesh }),
+            _ => None,
         }
     }
 
     #[inline]
     pub fn mesh_mut(&mut self) -> Option<&mut MeshNode<IO>> {
-        if self.kind == ActiveKind::Mesh {
-            Some(unsafe { &mut *self.storage.mesh })
-        } else {
-            None
+        match self.kind {
+            ActiveKind::Mesh => Some(unsafe { &mut *self.storage.mesh }),
+            ActiveKind::MeshAp => Some(unsafe { &mut (*self.storage.mesh_ap).mesh }),
+            _ => None,
         }
     }
 
@@ -571,7 +943,11 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
 
     #[inline]
     pub fn ap(&self) -> Option<&ApCore<IO>> {
-        self.infra().map(|i| &i.ap)
+        match self.kind {
+            ActiveKind::Infra => Some(unsafe { &(*self.storage.infra).ap }),
+            ActiveKind::MeshAp => Some(unsafe { &(*self.storage.mesh_ap).ap }),
+            _ => None,
+        }
     }
 
     #[inline(never)]
@@ -581,6 +957,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
         self.sta_mac = io.get_iface_mac(sys::rs_mac_interface_type_t::STA_1_MAC_INTERFACE_TYPE);
         self.ap_mac = io.get_iface_mac(sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE);
         self.mesh_mac = io.get_iface_mac(sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE);
+        self.tx_sw_q.reset();
         self.last_ap_synced_ch = self.cfg.channel.clamp(1, 13);
 
         io.set_operating_mode(self.cfg.mode);
@@ -596,6 +973,17 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             core::ptr::write_bytes(&mut self.storage as *mut StackStorage<IO>, 0, 1);
             self.kind = ActiveKind::Mesh;
             &mut *self.storage.mesh
+        }
+    }
+
+    fn zero_storage_as_mesh_ap(&mut self) -> &mut MeshApStack<IO> {
+        unsafe {
+            // SAFETY: see the `StackStorage` invariant contract — `MeshApStack`
+            // is a Drop-free POD valid from zeroed bytes, and `kind` is set
+            // immediately after zero-init.
+            core::ptr::write_bytes(&mut self.storage as *mut StackStorage<IO>, 0, 1);
+            self.kind = ActiveKind::MeshAp;
+            &mut *self.storage.mesh_ap
         }
     }
 
@@ -640,6 +1028,11 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                 let mesh = self.zero_storage_as_mesh();
                 let _ = mesh.init(mcfg, mesh_mac, now_us, io);
             }
+            OperatingMode::MeshAp => {
+                let cfg_copy = self.cfg.clone();
+                let ma = self.zero_storage_as_mesh_ap();
+                ma.init(&cfg_copy, mesh_mac, ap_mac, now_us, io);
+            }
             OperatingMode::Sta | OperatingMode::Ap | OperatingMode::ApSta => {
                 let scfg = StaConfig::from_runtime(&self.cfg, sta_mac);
                 let acfg = ApConfig::from_runtime(&self.cfg, ap_mac, mode == OperatingMode::ApSta);
@@ -652,7 +1045,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                         infra.sta.init(scfg, now_us, &mut infra.rates);
                         infra.ap.init(acfg, now_us, &mut infra.rates);
                     }
-                    OperatingMode::Mesh => {}
+                    OperatingMode::Mesh | OperatingMode::MeshAp => {}
                 }
             }
         }
@@ -674,6 +1067,18 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                     self.zero_storage_as_mesh()
                 };
                 let _ = mesh.init(mcfg, mesh_mac, now_us, io);
+            }
+            OperatingMode::MeshAp => {
+                let cfg_copy = self.cfg.clone();
+                let mesh_mac = self.mesh_mac;
+                let ap_mac = self.ap_mac;
+                if self.kind != ActiveKind::MeshAp {
+                    let ma = self.zero_storage_as_mesh_ap();
+                    ma.init(&cfg_copy, mesh_mac, ap_mac, now_us, io);
+                }
+                if let Some(ma) = self.mesh_ap_mut() {
+                    ma.start(&cfg_copy, mesh_mac, now_us, io);
+                }
             }
             OperatingMode::Sta => {
                 let ch = self.cfg.channel;
@@ -726,8 +1131,15 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             return;
         }
         self.started = false;
+        self.tx_sw_q.clear();
         match self.cfg.mode {
             OperatingMode::Mesh => {
+                self.clear_mesh_ba_sessions(io);
+            }
+            OperatingMode::MeshAp => {
+                if let Some(ma) = self.mesh_ap_mut() {
+                    ma.stop(now_us, io);
+                }
                 self.clear_mesh_ba_sessions(io);
             }
             OperatingMode::Sta => {
@@ -859,7 +1271,18 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                 match self.cfg.mode {
                     OperatingMode::Mesh => {
                         if let Some(mesh) = self.mesh_mut() {
-                            let _ = mesh.request_channel_switch(ch, cmd.bw, 5, now_us, io);
+                            // Switch immediately (`count = 0`) when unpeered so CLI/runtime
+                            // channel changes do not wait 5 TBTTs with zero peers listening.
+                            let csa_count = if mesh.peering.estab_count() > 0 { 5 } else { 0 };
+                            let _ = mesh.request_channel_switch(ch, cmd.bw, csa_count, now_us, io);
+                        }
+                    }
+                    OperatingMode::MeshAp => {
+                        if let Some(ma) = self.mesh_ap_mut() {
+                            let csa_count = if ma.mesh.peering.estab_count() > 0 { 5 } else { 0 };
+                            let _ =
+                                ma.mesh.request_channel_switch(ch, cmd.bw, csa_count, now_us, io);
+                            ma.ap.on_channel_changed(ch, cmd.bw, now_us);
                         }
                     }
                     OperatingMode::Sta => {
@@ -897,6 +1320,19 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                             &mut infra.rates,
                             &mut infra.ba,
                             &mut infra.ampdu_tx,
+                        );
+                    }
+                } else if self.cfg.mode == OperatingMode::MeshAp {
+                    let reason = if cmd.reason_code == 0 { 1 } else { cmd.reason_code };
+                    if let Some(ma) = self.mesh_ap_mut() {
+                        let _ = ma.ap.deauth_sta(
+                            &cmd.mac,
+                            reason,
+                            now_us,
+                            io,
+                            &mut ma.ap_rates,
+                            &mut ma.ap_ba,
+                            &mut ma.ap_ampdu_tx,
                         );
                     }
                 }
@@ -947,6 +1383,12 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                                     let _ = mesh.init(mcfg, mesh_mac, now_us, io);
                                 }
                             }
+                            OperatingMode::MeshAp => {
+                                let cfg_copy = self.cfg.clone();
+                                if let Some(ma) = self.mesh_ap_mut() {
+                                    ma.update_config(&cfg_copy, mesh_mac, ap_mac, now_us, io);
+                                }
+                            }
                         }
                     }
                 }
@@ -980,153 +1422,110 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
         io: &mut IO,
     ) {
         if frame.len() < 16 {
+            self.tx_sw_q.drain(io);
             return;
         }
         let mode = self.cfg.mode;
         let sta_mac = self.sta_mac;
         let ap_mac = self.ap_mac;
+        let kind = self.kind;
 
-        match mode {
-            OperatingMode::Mesh => {
-                if let Some(mesh) = self.mesh_mut() {
-                    mesh.on_rx_frame(frame, rx_ctrl, hw_crypto_status, now_us, io);
-                }
-            }
-            OperatingMode::Sta => {
-                if let Some(infra) = self.infra_mut() {
-                    infra.sta.on_rx_frame_tagged(
-                        frame,
-                        rx_ctrl,
-                        hw_crypto_status,
-                        now_us,
-                        io,
-                        &mut infra.rates,
-                        &mut infra.ba,
-                        &mut infra.ampdu_tx,
-                        &mut infra.ba_scratch,
-                        1,
-                    );
-                }
-            }
-            OperatingMode::Ap => {
-                if let Some(infra) = self.infra_mut() {
-                    infra.ap.on_rx_frame_tagged(
-                        frame,
-                        rx_ctrl,
-                        hw_crypto_status,
-                        now_us,
-                        io,
-                        &mut infra.rates,
-                        &mut infra.ba,
-                        &mut infra.ampdu_tx,
-                        &mut infra.ba_scratch,
-                        2,
-                    );
-                }
-            }
-            OperatingMode::ApSta => {
-                let fc = u16::from_le_bytes([frame[0], frame[1]]);
-                let ftype = ((fc >> 2) & 0x03) as u8;
-                if ftype == FC_TYPE_CTRL {
-                    let ra: MacAddr = [
-                        frame[4], frame[5], frame[6], frame[7], frame[8], frame[9],
-                    ];
-                    if let Some(infra) = self.infra_mut() {
-                        if ra == sta_mac {
-                            infra.sta.on_rx_frame_tagged(
+        let mut need_sync_ap_ch = false;
+        {
+            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
+                unsafe { cast_storage_io(&mut self.storage) };
+
+            match mode {
+                OperatingMode::Mesh => {
+                    if kind == ActiveKind::Mesh {
+                        unsafe {
+                            (*st.mesh).on_rx_frame(
                                 frame,
                                 rx_ctrl,
                                 hw_crypto_status,
                                 now_us,
-                                io,
-                                &mut infra.rates,
-                                &mut infra.ba,
-                                &mut infra.ampdu_tx,
-                                &mut infra.ba_scratch,
-                                1,
-                            );
-                        } else if ra == ap_mac {
-                            infra.ap.on_rx_frame_tagged(
-                                frame,
-                                rx_ctrl,
-                                hw_crypto_status,
-                                now_us,
-                                io,
-                                &mut infra.rates,
-                                &mut infra.ba,
-                                &mut infra.ampdu_tx,
-                                &mut infra.ba_scratch,
-                                2,
+                                &mut qio,
                             );
                         }
                     }
-                    return;
                 }
-                if frame.len() < 24 {
-                    return;
-                }
-                let Ok((hdr, _)) = MacHeader::parse(frame) else {
-                    return;
-                };
-                if ftype == FC_TYPE_DATA {
-                    if let Some(infra) = self.infra_mut() {
-                        if !hdr.to_ds && hdr.from_ds {
-                            infra.sta.on_rx_frame_tagged(
+                OperatingMode::MeshAp => {
+                    if kind == ActiveKind::MeshAp {
+                        unsafe {
+                            (*st.mesh_ap).on_rx_frame(
                                 frame,
                                 rx_ctrl,
                                 hw_crypto_status,
                                 now_us,
-                                io,
-                                &mut infra.rates,
-                                &mut infra.ba,
-                                &mut infra.ampdu_tx,
-                                &mut infra.ba_scratch,
-                                1,
-                            );
-                        } else if hdr.to_ds && !hdr.from_ds {
-                            infra.ap.on_rx_frame_tagged(
-                                frame,
-                                rx_ctrl,
-                                hw_crypto_status,
-                                now_us,
-                                io,
-                                &mut infra.rates,
-                                &mut infra.ba,
-                                &mut infra.ampdu_tx,
-                                &mut infra.ba_scratch,
-                                2,
+                                &mut qio,
                             );
                         }
                     }
-                    return;
                 }
-                if ftype == FC_TYPE_MGMT {
-                    if let Some(infra) = self.infra_mut() {
-                        match hdr.subtype {
-                            FC_STYPE_BEACON
-                            | FC_STYPE_PROBE_RESP
-                            | FC_STYPE_ASSOC_RESP
-                            | FC_STYPE_REASSOC_RESP => {
+                OperatingMode::Sta => {
+                    if kind == ActiveKind::Infra {
+                        let infra = unsafe { &mut *st.infra };
+                        infra.sta.on_rx_frame_tagged(
+                            frame,
+                            rx_ctrl,
+                            hw_crypto_status,
+                            now_us,
+                            &mut qio,
+                            &mut infra.rates,
+                            &mut infra.ba,
+                            &mut infra.ampdu_tx,
+                            &mut infra.ba_scratch,
+                            1,
+                        );
+                    }
+                }
+                OperatingMode::Ap => {
+                    if kind == ActiveKind::Infra {
+                        let infra = unsafe { &mut *st.infra };
+                        infra.ap.on_rx_frame_tagged(
+                            frame,
+                            rx_ctrl,
+                            hw_crypto_status,
+                            now_us,
+                            &mut qio,
+                            &mut infra.rates,
+                            &mut infra.ba,
+                            &mut infra.ampdu_tx,
+                            &mut infra.ba_scratch,
+                            2,
+                        );
+                    }
+                }
+                OperatingMode::ApSta => 'apsta: {
+                    let fc = u16::from_le_bytes([frame[0], frame[1]]);
+                    let ftype = ((fc >> 2) & 0x03) as u8;
+                    if ftype == FC_TYPE_CTRL {
+                        let ra: MacAddr = [
+                            frame[4], frame[5], frame[6], frame[7], frame[8], frame[9],
+                        ];
+                        if kind == ActiveKind::Infra {
+                            let infra = unsafe { &mut *st.infra };
+                            if ra == sta_mac {
                                 infra.sta.on_rx_frame_tagged(
                                     frame,
                                     rx_ctrl,
                                     hw_crypto_status,
                                     now_us,
-                                    io,
+                                    &mut qio,
                                     &mut infra.rates,
                                     &mut infra.ba,
                                     &mut infra.ampdu_tx,
                                     &mut infra.ba_scratch,
                                     1,
                                 );
-                            }
-                            FC_STYPE_PROBE_REQ | FC_STYPE_ASSOC_REQ | FC_STYPE_REASSOC_REQ => {
+                            } else if ra == ap_mac {
                                 infra.ap.on_rx_frame_tagged(
                                     frame,
                                     rx_ctrl,
                                     hw_crypto_status,
                                     now_us,
-                                    io,
+                                    &mut qio,
                                     &mut infra.rates,
                                     &mut infra.ba,
                                     &mut infra.ampdu_tx,
@@ -1134,14 +1533,62 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                                     2,
                                 );
                             }
-                            _ => {
-                                if hdr.addr1 == sta_mac || hdr.addr1 == BROADCAST_MAC {
+                        }
+                        break 'apsta;
+                    }
+                    if frame.len() < 24 {
+                        break 'apsta;
+                    }
+                    let Ok((hdr, _)) = MacHeader::parse(frame) else {
+                        break 'apsta;
+                    };
+                    if ftype == FC_TYPE_DATA {
+                        if kind == ActiveKind::Infra {
+                            let infra = unsafe { &mut *st.infra };
+                            if !hdr.to_ds && hdr.from_ds {
+                                infra.sta.on_rx_frame_tagged(
+                                    frame,
+                                    rx_ctrl,
+                                    hw_crypto_status,
+                                    now_us,
+                                    &mut qio,
+                                    &mut infra.rates,
+                                    &mut infra.ba,
+                                    &mut infra.ampdu_tx,
+                                    &mut infra.ba_scratch,
+                                    1,
+                                );
+                            } else if hdr.to_ds && !hdr.from_ds {
+                                infra.ap.on_rx_frame_tagged(
+                                    frame,
+                                    rx_ctrl,
+                                    hw_crypto_status,
+                                    now_us,
+                                    &mut qio,
+                                    &mut infra.rates,
+                                    &mut infra.ba,
+                                    &mut infra.ampdu_tx,
+                                    &mut infra.ba_scratch,
+                                    2,
+                                );
+                            }
+                        }
+                        break 'apsta;
+                    }
+                    if ftype == FC_TYPE_MGMT {
+                        if kind == ActiveKind::Infra {
+                            let infra = unsafe { &mut *st.infra };
+                            match hdr.subtype {
+                                FC_STYPE_BEACON
+                                | FC_STYPE_PROBE_RESP
+                                | FC_STYPE_ASSOC_RESP
+                                | FC_STYPE_REASSOC_RESP => {
                                     infra.sta.on_rx_frame_tagged(
                                         frame,
                                         rx_ctrl,
                                         hw_crypto_status,
                                         now_us,
-                                        io,
+                                        &mut qio,
                                         &mut infra.rates,
                                         &mut infra.ba,
                                         &mut infra.ampdu_tx,
@@ -1149,13 +1596,13 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                                         1,
                                     );
                                 }
-                                if hdr.addr1 == ap_mac {
+                                FC_STYPE_PROBE_REQ | FC_STYPE_ASSOC_REQ | FC_STYPE_REASSOC_REQ => {
                                     infra.ap.on_rx_frame_tagged(
                                         frame,
                                         rx_ctrl,
                                         hw_crypto_status,
                                         now_us,
-                                        io,
+                                        &mut qio,
                                         &mut infra.rates,
                                         &mut infra.ba,
                                         &mut infra.ampdu_tx,
@@ -1163,13 +1610,47 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                                         2,
                                     );
                                 }
+                                _ => {
+                                    if hdr.addr1 == sta_mac || hdr.addr1 == BROADCAST_MAC {
+                                        infra.sta.on_rx_frame_tagged(
+                                            frame,
+                                            rx_ctrl,
+                                            hw_crypto_status,
+                                            now_us,
+                                            &mut qio,
+                                            &mut infra.rates,
+                                            &mut infra.ba,
+                                            &mut infra.ampdu_tx,
+                                            &mut infra.ba_scratch,
+                                            1,
+                                        );
+                                    }
+                                    if hdr.addr1 == ap_mac {
+                                        infra.ap.on_rx_frame_tagged(
+                                            frame,
+                                            rx_ctrl,
+                                            hw_crypto_status,
+                                            now_us,
+                                            &mut qio,
+                                            &mut infra.rates,
+                                            &mut infra.ba,
+                                            &mut infra.ampdu_tx,
+                                            &mut infra.ba_scratch,
+                                            2,
+                                        );
+                                    }
+                                }
                             }
                         }
+                        need_sync_ap_ch = true;
                     }
-                    self.sync_ap_channel_to_sta();
                 }
             }
         }
+        if need_sync_ap_ch {
+            self.sync_ap_channel_to_sta();
+        }
+        self.tx_sw_q.drain(io);
     }
 
     #[inline(never)]
@@ -1181,102 +1662,155 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
         io: &mut IO,
     ) -> bool {
         let mode = self.cfg.mode;
-        match iface {
-            sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE => {
-                if mode == OperatingMode::Mesh {
-                    self.mesh_mut()
-                        .is_some_and(|m| m.on_tx_ethernet(eth_frame, now_us, io))
-                } else {
-                    false
+        let kind = self.kind;
+        let ok = {
+            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
+                unsafe { cast_storage_io(&mut self.storage) };
+            match iface {
+                sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE => {
+                    if mode == OperatingMode::Mesh && kind == ActiveKind::Mesh {
+                        unsafe { (*st.mesh).on_tx_ethernet(eth_frame, now_us, &mut qio) }
+                    } else if mode == OperatingMode::MeshAp && kind == ActiveKind::MeshAp {
+                        unsafe { (*st.mesh_ap).on_tx_netif(eth_frame, now_us, &mut qio) }
+                    } else {
+                        false
+                    }
                 }
-            }
-            sys::rs_mac_interface_type_t::STA_1_MAC_INTERFACE_TYPE
-            | sys::rs_mac_interface_type_t::STA_2_MAC_INTERFACE_TYPE => {
-                if matches!(mode, OperatingMode::Sta | OperatingMode::ApSta) {
-                    self.infra_mut().is_some_and(|infra| {
+                sys::rs_mac_interface_type_t::STA_1_MAC_INTERFACE_TYPE
+                | sys::rs_mac_interface_type_t::STA_2_MAC_INTERFACE_TYPE => {
+                    if matches!(mode, OperatingMode::Sta | OperatingMode::ApSta)
+                        && kind == ActiveKind::Infra
+                    {
+                        let infra = unsafe { &mut *st.infra };
                         infra.sta.on_tx_ethernet(
                             eth_frame,
                             now_us,
-                            io,
+                            &mut qio,
                             &mut infra.rates,
                             &mut infra.ba,
                             &mut infra.ampdu_tx,
                         )
-                    })
-                } else {
-                    false
+                    } else {
+                        false
+                    }
                 }
-            }
-            sys::rs_mac_interface_type_t::AP_1_MAC_INTERFACE_TYPE
-            | sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE => {
-                if matches!(mode, OperatingMode::Ap | OperatingMode::ApSta) {
-                    self.infra_mut().is_some_and(|infra| {
+                sys::rs_mac_interface_type_t::AP_1_MAC_INTERFACE_TYPE
+                | sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE => {
+                    if matches!(mode, OperatingMode::Ap | OperatingMode::ApSta)
+                        && kind == ActiveKind::Infra
+                    {
+                        let infra = unsafe { &mut *st.infra };
                         infra.ap.on_tx_ethernet(
                             eth_frame,
                             now_us,
-                            io,
+                            &mut qio,
                             &mut infra.rates,
                             &mut infra.ba,
                             &mut infra.ampdu_tx,
                         )
-                    })
-                } else {
-                    false
+                    } else if mode == OperatingMode::MeshAp && kind == ActiveKind::MeshAp {
+                        unsafe { (*st.mesh_ap).on_tx_netif(eth_frame, now_us, &mut qio) }
+                    } else {
+                        false
+                    }
                 }
             }
-        }
+        };
+        self.tx_sw_q.drain(io);
+        ok
     }
 
     #[inline(never)]
     pub fn on_tx_status(&mut self, status: &TxOutcome, now_us: i64, io: &mut IO) {
+        // Immediately refill the hardware TX slot freed by this completion before
+        // processing link-metric / Minstrel updates.
+        self.tx_sw_q.drain(io);
         let mode = self.cfg.mode;
-        match mode {
-            OperatingMode::Mesh => {
-                if let Some(mesh) = self.mesh_mut() {
-                    mesh.on_tx_status(status, now_us, io);
+        let kind = self.kind;
+        {
+            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
+                unsafe { cast_storage_io(&mut self.storage) };
+            match mode {
+                OperatingMode::Mesh => {
+                    if kind == ActiveKind::Mesh {
+                        unsafe { (*st.mesh).on_tx_status(status, now_us, &mut qio) };
+                    }
                 }
-            }
-            OperatingMode::Sta => {
-                if let Some(infra) = self.infra_mut() {
-                    infra.sta.on_tx_status(status, now_us, &mut infra.rates);
+                OperatingMode::MeshAp => {
+                    if kind == ActiveKind::MeshAp {
+                        unsafe { (*st.mesh_ap).on_tx_status(status, now_us, &mut qio) };
+                    }
                 }
-            }
-            OperatingMode::Ap => {
-                if let Some(infra) = self.infra_mut() {
-                    infra.ap.on_tx_status(status, now_us, &mut infra.rates);
-                }
-            }
-            OperatingMode::ApSta => {
-                if let Some(infra) = self.infra_mut() {
-                    if infra.sta.has_target_ap && status.peer_mac == infra.sta.target_ap.bssid {
+                OperatingMode::Sta => {
+                    if kind == ActiveKind::Infra {
+                        let infra = unsafe { &mut *st.infra };
                         infra.sta.on_tx_status(status, now_us, &mut infra.rates);
-                    } else {
+                    }
+                }
+                OperatingMode::Ap => {
+                    if kind == ActiveKind::Infra {
+                        let infra = unsafe { &mut *st.infra };
                         infra.ap.on_tx_status(status, now_us, &mut infra.rates);
+                    }
+                }
+                OperatingMode::ApSta => {
+                    if kind == ActiveKind::Infra {
+                        let infra = unsafe { &mut *st.infra };
+                        if infra.sta.has_target_ap && status.peer_mac == infra.sta.target_ap.bssid {
+                            infra.sta.on_tx_status(status, now_us, &mut infra.rates);
+                        } else {
+                            infra.ap.on_tx_status(status, now_us, &mut infra.rates);
+                        }
                     }
                 }
             }
         }
+        self.tx_sw_q.drain(io);
     }
 
     #[inline(never)]
     pub fn tick(&mut self, now_us: i64, io: &mut IO) {
+        self.tx_sw_q.drain(io);
         let mode = self.cfg.mode;
+        let kind = self.kind;
         if mode == OperatingMode::Mesh {
-            if let Some(mesh) = self.mesh_mut() {
-                mesh.tick(now_us, io);
+            if kind == ActiveKind::Mesh {
+                let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+                let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
+                    unsafe { cast_storage_io(&mut self.storage) };
+                unsafe { (*st.mesh).tick(now_us, &mut qio) };
             }
+            self.tx_sw_q.drain(io);
+            return;
+        }
+        if mode == OperatingMode::MeshAp {
+            if kind == ActiveKind::MeshAp {
+                let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+                let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
+                    unsafe { cast_storage_io(&mut self.storage) };
+                unsafe { (*st.mesh_ap).tick(now_us, &mut qio) };
+            }
+            self.tx_sw_q.drain(io);
             return;
         }
 
-        if let Some(infra) = self.infra_mut() {
-            let _ = infra.ampdu_tx.flush_expired(now_us, AMPDU_FLUSH_AGE_US, io);
+        if kind == ActiveKind::Infra {
+            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
+                unsafe { cast_storage_io(&mut self.storage) };
+            let infra = unsafe { &mut *st.infra };
+            let _ = infra
+                .ampdu_tx
+                .flush_expired(now_us, AMPDU_FLUSH_AGE_US, &mut qio);
             while let Some((peer, tid)) = infra.ampdu_tx.pop_pending_bar() {
                 let ta = if infra.sta.has_target_ap && infra.sta.target_ap.bssid == peer {
                     infra.sta.cfg.own_mac
                 } else {
                     infra.ap.cfg.own_mac
                 };
-                let _ = ampdu::send_compressed_bar(&infra.ba, peer, ta, tid, io);
+                let _ = ampdu::send_compressed_bar(&infra.ba, peer, ta, tid, &mut qio);
             }
 
             let mut out_cnt = 0usize;
@@ -1311,7 +1845,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                 if mlen > 1 {
                     let hdr_byte = infra.ba_scratch.mpdus[idx].0[0];
                     let tag = hdr_byte >> 4;
-                    let st = match hdr_byte & 0x03 {
+                    let st_crypto = match hdr_byte & 0x03 {
                         1 => RxCryptoStatus::HwOk,
                         2 => RxCryptoStatus::HwKeyMiss,
                         _ => RxCryptoStatus::None,
@@ -1319,9 +1853,9 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                     if tag == 1 {
                         infra.sta.deliver_data_mpdu(
                             &infra.ba_scratch.mpdus[idx].0[1..mlen],
-                            st,
+                            st_crypto,
                             now_us,
-                            io,
+                            &mut qio,
                             &mut infra.rates,
                             &mut infra.ba,
                             &mut infra.ampdu_tx,
@@ -1329,9 +1863,9 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                     } else if tag == 2 {
                         infra.ap.deliver_data_mpdu(
                             &infra.ba_scratch.mpdus[idx].0[1..mlen],
-                            st,
+                            st_crypto,
                             now_us,
-                            io,
+                            &mut qio,
                             &mut infra.rates,
                             &mut infra.ba,
                             &mut infra.ampdu_tx,
@@ -1340,13 +1874,13 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                 }
             }
             for &(peer_mac, tid) in expired.iter().take(exp_cnt) {
-                io.hw_ba_rx_teardown(&peer_mac, tid);
+                qio.hw_ba_rx_teardown(&peer_mac, tid);
             }
 
             if matches!(mode, OperatingMode::Sta | OperatingMode::ApSta) {
                 infra.sta.tick(
                     now_us,
-                    io,
+                    &mut qio,
                     &mut infra.rates,
                     &mut infra.ba,
                     &mut infra.ampdu_tx,
@@ -1355,7 +1889,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             if matches!(mode, OperatingMode::Ap | OperatingMode::ApSta) {
                 infra.ap.tick(
                     now_us,
-                    io,
+                    &mut qio,
                     &mut infra.rates,
                     &mut infra.ba,
                     &mut infra.ampdu_tx,
@@ -1363,6 +1897,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             }
         }
         self.sync_ap_channel_to_sta();
+        self.tx_sw_q.drain(io);
     }
 }
 
@@ -1491,6 +2026,51 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                 }
             }
         }
+        OperatingMode::MeshAp => {
+            if let Some(ma) = rt.mesh_ap() {
+                let st = ma.mesh.stats();
+                write_str(&mut line, &mut p, "mode=mesh+ap peers=");
+                write_u32_dec(&mut line, &mut p, st.estab_peers as u32);
+                write_str(&mut line, &mut p, " ap_stas=");
+                write_u32_dec(&mut line, &mut p, ma.ap.authorized_count() as u32);
+                write_str(&mut line, &mut p, " ch=");
+                write_u32_dec(&mut line, &mut p, st.channel as u32);
+                write_str(&mut line, &mut p, " ap2m=");
+                write_u32_dec(&mut line, &mut p, ma.bridge_ap_to_mesh);
+                write_str(&mut line, &mut p, " m2ap=");
+                write_u32_dec(&mut line, &mut p, ma.bridge_mesh_to_ap);
+                write_str(&mut line, &mut p, " tx=");
+                write_u32_dec(&mut line, &mut p, st.fwd.tx_unicast + st.fwd.tx_multicast);
+                write_str(&mut line, &mut p, " rx=");
+                write_u32_dec(&mut line, &mut p, st.fwd.rx_delivered);
+                write_str(&mut line, &mut p, " m_dec_err=");
+                write_u32_dec(&mut line, &mut p, st.fwd.rx_decrypt_errors);
+                write_str(&mut line, &mut p, " ap_dec_err=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.rx_decrypt_errors);
+                write_str(&mut line, &mut p, " m_tx_fail=");
+                write_u32_dec(&mut line, &mut p, ma.mesh_tx_fail);
+                write_str(&mut line, &mut p, " ap_tx_fail=");
+                write_u32_dec(&mut line, &mut p, ma.ap_tx_fail);
+                if let Some((_, rd, _, _)) = ma.mesh.rates.active_peer_info(0) {
+                    write_str(&mut line, &mut p, " m_rate=");
+                    write_hex_u8(&mut line, &mut p, rd.phy_rate as u8);
+                }
+                if let Some((_, rd, _, _)) = ma.ap_rates.active_peer_info(0) {
+                    write_str(&mut line, &mut p, " ap_rate=");
+                    write_hex_u8(&mut line, &mut p, rd.phy_rate as u8);
+                }
+                let drops = ma.cap_dropped();
+                if drops > 0 {
+                    write_str(&mut line, &mut p, " cap_drop=");
+                    write_u32_dec(&mut line, &mut p, drops);
+                }
+                let txq_drops = rt.tx_sw_q.dropped();
+                if txq_drops > 0 {
+                    write_str(&mut line, &mut p, " txq_drop=");
+                    write_u32_dec(&mut line, &mut p, txq_drops);
+                }
+            }
+        }
         OperatingMode::Sta => {
             if let Some(sta) = rt.sta() {
                 write_str(&mut line, &mut p, "mode=sta state=");
@@ -1570,7 +2150,7 @@ fn init_runtime_from_c(rt: &mut MacRuntime<HardwareBackendIo>, io: &mut Hardware
     let initial_cfg = OpenMacConfig::from(&raw_cfg);
     let now_us = io.now_us();
     rt.init(initial_cfg, now_us, io);
-    if rt.cfg.mode == OperatingMode::Mesh || rt.cfg.sta_auto_connect {
+    if matches!(rt.cfg.mode, OperatingMode::Mesh | OperatingMode::MeshAp) || rt.cfg.sta_auto_connect {
         rt.start(now_us, io);
     }
     publish_snapshot(rt);
@@ -1601,11 +2181,7 @@ fn poll_commands_from_c(rt: &mut MacRuntime<HardwareBackendIo>, io: &mut Hardwar
 #[no_mangle]
 pub extern "C" fn rust_mac_task() {
     use core::ffi::c_void;
-    use ffi::sys::{
-        dma_list_item, rs_dma_get_hw_crypto_status, rs_event_type_t, rs_get_next_mac_event_raw,
-        rs_recycle_dma_item, rs_recycle_mac_tx_data, rs_recycle_tx_status,
-        rs_request_tx_pwctrl_background, rs_tx_status_t,
-    };
+    use ffi::sys::{rs_event_type_t, rs_get_next_mac_event_raw, rs_request_tx_pwctrl_background};
 
     ffi::log_msg(3, "rust_mac", "Rust 802.11 MAC task started");
 
@@ -1655,6 +2231,82 @@ pub extern "C" fn rust_mac_task() {
     let mut consecutive_events: u32 = 0;
     let mut rx_err_count: u32 = 0;
 
+    #[inline(always)]
+    unsafe fn dispatch_raw_mac_event(
+        rt: &mut MacRuntime<HardwareBackendIo>,
+        io: &mut HardwareBackendIo,
+        event_type: ffi::sys::rs_event_type_t,
+        ptr: *mut core::ffi::c_void,
+        len: usize,
+        now_us: i64,
+        rx_err_count: &mut u32,
+    ) {
+        use ffi::sys::{
+            dma_list_item, rs_dma_get_hw_crypto_status, rs_event_type_t, rs_recycle_dma_item,
+            rs_recycle_mac_tx_data, rs_recycle_tx_status, rs_tx_status_t,
+        };
+        match event_type {
+            rs_event_type_t::EVENT_TYPE_PHY_RX_DATA if !ptr.is_null() => {
+                let item = ptr as *mut dma_list_item;
+                let pkt = (*item).packet;
+                if !pkt.is_null() {
+                    let rx_ctrl = &(*pkt).rx_ctrl;
+                    let sig_len = rx_ctrl.sig_len() as usize;
+                    let rx_state = rx_ctrl.rx_state() as u8;
+                    let rx_state_ok = rx_state == 0
+                        || rx_state == 0x40
+                        || rx_state == 0x44
+                        || rx_state == 0x05
+                        || rx_state == 0x10;
+                    // Accept up to full IEEE 802.11n 3839-byte A-MSDUs (`sig_len <= 3964`,
+                    // matching ESP32-S3 `RX_BUFFER_SIZE = 3968`; `hardware.rs` already
+                    // enforces `sig_len <= RX_BUFFER_SIZE` per target before queueing).
+                    if rx_state_ok && sig_len >= 20 && sig_len <= 3964 {
+                        let frame_len = sig_len - 4;
+                        let frame =
+                            core::slice::from_raw_parts((*pkt).payload.as_ptr(), frame_len);
+                        let hw_st = RxCryptoStatus::from(rs_dma_get_hw_crypto_status(item));
+                        let meta = rx_meta_from_hw(rx_ctrl, hw_st);
+                        rt.on_rx_frame(frame, &meta, hw_st, now_us, io);
+                    } else if !rx_state_ok {
+                        *rx_err_count = rx_err_count.wrapping_add(1);
+                        if *rx_err_count <= 10 || (*rx_err_count % 500) == 0 {
+                            let (fc0, fc1) = if sig_len >= 2 {
+                                let pl = (*pkt).payload.as_ptr();
+                                (*pl, *pl.add(1))
+                            } else {
+                                (0, 0)
+                            };
+                            log_bad_rx_state(*rx_err_count, rx_state, sig_len, fc0, fc1);
+                        }
+                    }
+                }
+                rs_recycle_dma_item(item);
+            }
+            rs_event_type_t::EVENT_TYPE_MAC_TX_DATA_FRAME if !ptr.is_null() => {
+                if len >= 15 {
+                    let raw = core::slice::from_raw_parts(ptr as *const u8, len);
+                    let iface = match raw[0] {
+                        0 => sys::rs_mac_interface_type_t::STA_1_MAC_INTERFACE_TYPE,
+                        1 => sys::rs_mac_interface_type_t::STA_2_MAC_INTERFACE_TYPE,
+                        2 => sys::rs_mac_interface_type_t::AP_1_MAC_INTERFACE_TYPE,
+                        3 => sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE,
+                        _ => sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
+                    };
+                    let _ = rt.on_tx_netif(iface, &raw[1..], now_us, io);
+                }
+                rs_recycle_mac_tx_data(ptr as *mut u8);
+            }
+            rs_event_type_t::EVENT_TYPE_PHY_TX_STATUS if !ptr.is_null() => {
+                let status_ptr = ptr as *mut rs_tx_status_t;
+                let outcome = TxOutcome::from(&*status_ptr);
+                rt.on_tx_status(&outcome, now_us, io);
+                rs_recycle_tx_status(status_ptr);
+            }
+            _ => {}
+        }
+    }
+
     loop {
         let had_cmd = poll_commands_from_c(rt, &mut io);
 
@@ -1662,66 +2314,39 @@ pub extern "C" fn rust_mac_task() {
         let mut ptr: *mut c_void = core::ptr::null_mut();
         let mut len: usize = 0;
 
-        let wait_ms: u32 = 20;
+        let wait_ms: u32 = if rt.tx_pending() { 1 } else { 20 };
         if unsafe { rs_get_next_mac_event_raw(wait_ms, &mut event_type, &mut ptr, &mut len) } {
             consecutive_events = consecutive_events.saturating_add(1);
             now_us = io.now_us();
-            match event_type {
-                rs_event_type_t::EVENT_TYPE_PHY_RX_DATA if !ptr.is_null() => unsafe {
-                    let item = ptr as *mut dma_list_item;
-                    let pkt = (*item).packet;
-                    if !pkt.is_null() {
-                        let rx_ctrl = &(*pkt).rx_ctrl;
-                        let sig_len = rx_ctrl.sig_len() as usize;
-                        let rx_state = rx_ctrl.rx_state() as u8;
-                        let rx_state_ok = rx_state == 0
-                            || rx_state == 0x40
-                            || rx_state == 0x44
-                            || rx_state == 0x05
-                            || rx_state == 0x10;
-                        if rx_state_ok && sig_len >= 20 && sig_len <= 1796 {
-                            let frame_len = sig_len - 4;
-                            let frame =
-                                core::slice::from_raw_parts((*pkt).payload.as_ptr(), frame_len);
-                            let hw_st = RxCryptoStatus::from(rs_dma_get_hw_crypto_status(item));
-                            let meta = rx_meta_from_hw(rx_ctrl, hw_st);
-                            rt.on_rx_frame(frame, &meta, hw_st, now_us, &mut io);
-                        } else if !rx_state_ok {
-                            rx_err_count = rx_err_count.wrapping_add(1);
-                            if rx_err_count <= 10 || (rx_err_count % 500) == 0 {
-                                let (fc0, fc1) = if sig_len >= 2 {
-                                    let pl = (*pkt).payload.as_ptr();
-                                    (*pl, *pl.add(1))
-                                } else {
-                                    (0, 0)
-                                };
-                                log_bad_rx_state(rx_err_count, rx_state, sig_len, fc0, fc1);
-                            }
-                        }
+            unsafe {
+                dispatch_raw_mac_event(
+                    rt,
+                    &mut io,
+                    event_type,
+                    ptr,
+                    len,
+                    now_us,
+                    &mut rx_err_count,
+                );
+                // Batch-drain up to 15 additional ready events non-blockingly (up to 16
+                // events per `rt.tick()`) so 2-subframe A-MSDU unpacks and TX status
+                // completions drain smoothly in one batch while amortising PSRAM overhead.
+                for _ in 0..15 {
+                    if !rs_get_next_mac_event_raw(0, &mut event_type, &mut ptr, &mut len) {
+                        break;
                     }
-                    rs_recycle_dma_item(item);
-                },
-                rs_event_type_t::EVENT_TYPE_MAC_TX_DATA_FRAME if !ptr.is_null() => unsafe {
-                    if len >= 15 {
-                        let raw = core::slice::from_raw_parts(ptr as *const u8, len);
-                        let iface = match raw[0] {
-                            0 => sys::rs_mac_interface_type_t::STA_1_MAC_INTERFACE_TYPE,
-                            1 => sys::rs_mac_interface_type_t::STA_2_MAC_INTERFACE_TYPE,
-                            2 => sys::rs_mac_interface_type_t::AP_1_MAC_INTERFACE_TYPE,
-                            3 => sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE,
-                            _ => sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
-                        };
-                        let _ = rt.on_tx_netif(iface, &raw[1..], now_us, &mut io);
-                    }
-                    rs_recycle_mac_tx_data(ptr as *mut u8);
-                },
-                rs_event_type_t::EVENT_TYPE_PHY_TX_STATUS if !ptr.is_null() => unsafe {
-                    let status_ptr = ptr as *mut rs_tx_status_t;
-                    let outcome = TxOutcome::from(&*status_ptr);
-                    rt.on_tx_status(&outcome, now_us, &mut io);
-                    rs_recycle_tx_status(status_ptr);
-                },
-                _ => {}
+                    consecutive_events = consecutive_events.saturating_add(1);
+                    now_us = io.now_us();
+                    dispatch_raw_mac_event(
+                        rt,
+                        &mut io,
+                        event_type,
+                        ptr,
+                        len,
+                        now_us,
+                        &mut rx_err_count,
+                    );
+                }
             }
         } else {
             now_us = io.now_us();
@@ -2349,5 +2974,302 @@ mod tests {
         assert_eq!(io2.rx_eth.len(), 1);
         assert_eq!(io2.rx_eth[0].0, sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE);
         assert_eq!(io2.rx_eth[0].1, eth);
+    }
+
+    #[test]
+    fn set_channel_switches_immediately_when_unpeered_in_mesh_and_mesh_ap() {
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0xBB, 0x01];
+        let ap_mac = [0x02, 0x00, 0x00, 0x00, 0xBB, 0x02];
+
+        for mode in [OperatingMode::Mesh, OperatingMode::MeshAp] {
+            let mut cfg = OpenMacConfig::default();
+            cfg.mode = mode;
+            cfg.channel = 11;
+            cfg.mesh_id[..8].copy_from_slice(b"testmesh");
+            cfg.mesh_id_len = 8;
+            cfg.mesh_sae_enable = false;
+            cfg.mesh_pmf_enable = false;
+            cfg.ap_ssid[..6].copy_from_slice(b"testap");
+            cfg.ap_ssid_len = 6;
+
+            let mut rt = std::boxed::Box::new(MacRuntime::empty());
+            let mut io = SimIo::new(sta_mac, ap_mac, 77);
+            rt.init(cfg, 1_000, &mut io);
+            rt.start(1_000, &mut io);
+            assert_eq!(io.channel, 11);
+
+            rt.handle_command(
+                &MacCommand {
+                    kind: MacCommandKind::SetChannel,
+                    mode,
+                    channel: 6,
+                    bw: ChannelBandwidth::Bw20,
+                    mac: ZERO_MAC,
+                    reason_code: 0,
+                    active_scan: false,
+                },
+                None,
+                2_000,
+                &mut io,
+            );
+            assert_eq!(io.channel, 6);
+            assert_eq!(rt.mesh().unwrap().channel(), 6);
+            if let Some(ap) = rt.ap() {
+                assert_eq!(ap.cfg.channel, 6);
+            }
+        }
+    }
+
+    #[test]
+    fn tx_sw_queue_buffers_burst_under_3_slot_backpressure_and_mgmt_bypasses() {
+        struct SlotLimitedIo {
+            inner: SimIo,
+            inflight_data: usize,
+            max_data_slots: usize,
+            mgmt_tx_count: usize,
+        }
+
+        impl MacBackendIo for SlotLimitedIo {
+            fn now_us(&self) -> i64 {
+                self.inner.now_us()
+            }
+            fn fill_random(&mut self, out: &mut [u8]) -> Result<(), ()> {
+                self.inner.fill_random(out)
+            }
+            fn tx_80211(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+                let is_data = !req.payload.is_empty() && (req.payload[0] & 0x0c) == 0x08;
+                if is_data {
+                    if self.inflight_data >= self.max_data_slots {
+                        return Err(());
+                    }
+                    self.inflight_data += 1;
+                } else {
+                    self.mgmt_tx_count += 1;
+                }
+                self.inner.tx_80211(req)
+            }
+            fn tx_ampdu_batch(
+                &mut self,
+                requests: &[TxFrameRequest<'_>],
+                tid: u8,
+                flags: u8,
+                crypto_key_slot: u8,
+                rate: u32,
+                tx_ctx: usize,
+            ) -> Result<(), ()> {
+                self.inner
+                    .tx_ampdu_batch(requests, tid, flags, crypto_key_slot, rate, tx_ctx)
+            }
+            fn rx_to_netif(
+                &mut self,
+                iface: sys::rs_mac_interface_type_t,
+                eth: &[u8],
+            ) -> Result<(), ()> {
+                self.inner.rx_to_netif(iface, eth)
+            }
+            fn mark_iface_up(&mut self, i: sys::rs_mac_interface_type_t) {
+                self.inner.mark_iface_up(i);
+            }
+            fn mark_iface_down(&mut self, i: sys::rs_mac_interface_type_t) {
+                self.inner.mark_iface_down(i);
+            }
+            fn change_channel_ex(&mut self, ch: u8, bw: ChannelBandwidth) {
+                self.inner.change_channel_ex(ch, bw);
+            }
+            fn set_operating_mode(&mut self, m: OperatingMode) {
+                self.inner.set_operating_mode(m);
+            }
+            fn filters_set_scanning(&mut self, s: u8, a: &MacAddr) {
+                self.inner.filters_set_scanning(s, a);
+            }
+            fn filters_set_client(&mut self, s: u8, a: &MacAddr, b: &MacAddr) {
+                self.inner.filters_set_client(s, a, b);
+            }
+            fn filters_set_ap(&mut self, s: u8, b: &MacAddr) {
+                self.inner.filters_set_ap(s, b);
+            }
+            fn filters_set_mesh(&mut self, s: u8, a: &MacAddr) {
+                self.inner.filters_set_mesh(s, a);
+            }
+            fn hw_crypto_set_key(
+                &mut self,
+                slot: u8,
+                mac: &MacAddr,
+                c: KeyCipher,
+                key: &[u8; 16],
+                p: bool,
+            ) -> bool {
+                self.inner.hw_crypto_set_key(slot, mac, c, key, p)
+            }
+            fn hw_crypto_clear_key(&mut self, slot: u8) {
+                self.inner.hw_crypto_clear_key(slot);
+            }
+            fn hw_ba_rx_setup(&mut self, p: &MacAddr, t: u8, s: u16, w: u8) -> bool {
+                self.inner.hw_ba_rx_setup(p, t, s, w)
+            }
+            fn hw_ba_rx_teardown(&mut self, p: &MacAddr, t: u8) {
+                self.inner.hw_ba_rx_teardown(p, t);
+            }
+            fn get_iface_mac(&self, i: sys::rs_mac_interface_type_t) -> MacAddr {
+                self.inner.get_iface_mac(i)
+            }
+            fn post_wifi_event(&mut self, id: i32, d: &[u8]) {
+                self.inner.post_wifi_event(id, d);
+            }
+            fn notify_coex_tbtt(&mut self) {
+                self.inner.notify_coex_tbtt();
+            }
+            fn log(&self, l: u8, t: &str, m: &str) {
+                self.inner.log(l, t, m);
+            }
+        }
+
+        let mac1 = [0x02, 0x00, 0x00, 0x00, 0xCC, 0x01];
+        let ap1 = [0x02, 0x00, 0x00, 0x00, 0xCC, 0x02];
+        let mac2 = [0x02, 0x00, 0x00, 0x00, 0xCC, 0x03];
+
+        let mut cfg1 = OpenMacConfig::default();
+        cfg1.mode = OperatingMode::MeshAp;
+        cfg1.channel = 11;
+        cfg1.mesh_id[..8].copy_from_slice(b"txq-mesh");
+        cfg1.mesh_id_len = 8;
+        cfg1.mesh_passphrase[..12].copy_from_slice(b"txq-pass-123");
+        cfg1.mesh_passphrase_len = 12;
+        cfg1.ap_ssid[..6].copy_from_slice(b"txq-ap");
+        cfg1.ap_ssid_len = 6;
+
+        let mut cfg2 = cfg1.clone();
+        cfg2.mode = OperatingMode::Mesh;
+        cfg2.ampdu_enabled = false;
+
+        let mut rt1 = std::boxed::Box::new(MacRuntime::empty());
+        let mut rt2 = std::boxed::Box::new(MacRuntime::empty());
+        let mut io1 = SlotLimitedIo {
+            inner: SimIo::new(mac1, ap1, 101),
+            inflight_data: 0,
+            max_data_slots: 3,
+            mgmt_tx_count: 0,
+        };
+        let mut io2 = SimIo::new(mac2, mac2, 202);
+        rt1.init(cfg1, 1_000, &mut io1);
+        rt2.init(cfg2, 1_000, &mut io2);
+        rt1.start(1_000, &mut io1);
+        rt2.start(1_000, &mut io2);
+
+        let mut t = 50_000i64;
+        for _ in 0..12 {
+            rt1.tick(t, &mut io1);
+            rt2.tick(t, &mut io2);
+            for tx in io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let (f, st) = encode_tx(&tx, &io1.inner);
+                rt2.on_rx_frame(&f, &rx_meta(11), st, t + 500, &mut io2);
+            }
+            for tx in io2.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let (f, st) = encode_tx(&tx, &io2);
+                rt1.on_rx_frame(&f, &rx_meta(11), st, t + 500, &mut io1);
+            }
+            t += 120_000;
+        }
+        assert_eq!(rt1.mesh().unwrap().stats().estab_peers, 1);
+
+        // Warm up the HWMP path (`PREQ` -> `PREP`) with 1 probe frame so subsequent
+        // unicast frames emit 802.11 Data frames synchronously on `on_tx_netif`.
+        let warmup_eth = [
+            mac2[0], mac2[1], mac2[2], mac2[3], mac2[4], mac2[5],
+            mac1[0], mac1[1], mac1[2], mac1[3], mac1[4], mac1[5],
+            0x08, 0x00, 0x00, 0x00, 0xFF, 0x00,
+        ];
+        assert!(rt1.on_tx_netif(
+            sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
+            &warmup_eth,
+            t,
+            &mut io1,
+        ));
+        for _ in 0..4 {
+            t += 5_000;
+            rt1.tick(t, &mut io1);
+            rt2.tick(t, &mut io2);
+            for tx in io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let (f, st) = encode_tx(&tx, &io1.inner);
+                rt2.on_rx_frame(&f, &rx_meta(11), st, t + 500, &mut io2);
+            }
+            for tx in io2.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let (f, st) = encode_tx(&tx, &io2);
+                rt1.on_rx_frame(&f, &rx_meta(11), st, t + 500, &mut io1);
+            }
+        }
+        assert_eq!(io2.rx_eth.len(), 1);
+        io1.inner.tx_queue.clear();
+        io1.inflight_data = 0;
+        io2.rx_eth.clear();
+
+        // Burst 12 unicast Ethernet frames while only 3 HW data TX slots exist.
+        for seq_tag in 0u8..12 {
+            let eth = [
+                mac2[0], mac2[1], mac2[2], mac2[3], mac2[4], mac2[5],
+                mac1[0], mac1[1], mac1[2], mac1[3], mac1[4], mac1[5],
+                0x08, 0x00, 0xAA, 0x55, seq_tag, seq_tag ^ 0xFF,
+            ];
+            assert!(rt1.on_tx_netif(
+                sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
+                &eth,
+                t,
+                &mut io1,
+            ));
+        }
+
+        // First 3 frames entered the 3 HW slots; frames 4..12 queued in `tx_sw_q` with 0 drops.
+        assert_eq!(io1.inflight_data, 3);
+        assert_eq!(io1.inner.tx_queue.len(), 3);
+        assert_eq!(rt1.tx_sw_q.len(), 9);
+        assert_eq!(rt1.tx_sw_q.dropped(), 0);
+        assert!(rt1.tx_pending());
+
+        // Management frames (e.g. scheduled beacons on tick) bypass `tx_sw_q` even while
+        // all 3 data slots are occupied and 9 data frames are queued.
+        let mgmt_before = io1.mgmt_tx_count;
+        t += 120_000;
+        rt1.tick(t, &mut io1);
+        assert!(
+            io1.mgmt_tx_count > mgmt_before,
+            "management frames must bypass full data queue"
+        );
+        assert_eq!(rt1.tx_sw_q.len(), 9);
+
+        // Drain all 12 data frames one completion at a time and verify strict FIFO delivery
+        // (both sequence order and CCMP PN monotonicity accepted cleanly by `rt2`).
+        let mut delivered_tags = std::vec::Vec::new();
+        while io1.inflight_data > 0 || !rt1.tx_sw_q.is_empty() {
+            // Deliver all currently emitted frames from `io1.inner.tx_queue` to `rt2`.
+            let pending = io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>();
+            for tx in pending {
+                let is_data = !tx.payload.is_empty() && (tx.payload[0] & 0x0c) == 0x08;
+                let (f, st) = encode_tx(&tx, &io1.inner);
+                rt2.on_rx_frame(&f, &rx_meta(11), st, t + 100, &mut io2);
+                if is_data {
+                    io1.inflight_data -= 1;
+                    let status = TxOutcome {
+                        peer_mac: mac2,
+                        rate: tx.rate,
+                        flags: tx.flags,
+                        retry_count: 0,
+                        acked: true,
+                        tx_ctx: 0,
+                    };
+                    t += 200;
+                    rt1.on_tx_status(&status, t, &mut io1);
+                }
+            }
+        }
+
+        assert_eq!(rt1.tx_sw_q.len(), 0);
+        assert_eq!(rt1.tx_sw_q.dropped(), 0);
+        assert!(!rt1.tx_pending());
+        assert_eq!(rt2.mesh().unwrap().stats().fwd.rx_decrypt_errors, 0);
+        assert_eq!(io2.rx_eth.len(), 12);
+        for (_, eth) in &io2.rx_eth {
+            delivered_tags.push(eth[16]);
+        }
+        assert_eq!(delivered_tags, (0u8..12).collect::<std::vec::Vec<u8>>());
     }
 }

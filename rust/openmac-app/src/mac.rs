@@ -889,6 +889,11 @@ pub mod device {
         {
             let mut base_cfg_ap = bindings::_g_esp_netif_inherent_ap_config;
             base_cfg_ap.if_desc = c"openmac_ap".as_ptr();
+            if sdkconfig::CONFIG_OPENMAC_MODE_MESH_AP {
+                // In MeshAp mode, AP_2 is L2-bridged into the mesh/OpenWrt br-lan,
+                // so roaming clients must receive DHCP leases from the upstream router.
+                base_cfg_ap.flags &= !(1 << 1); // ESP_NETIF_DHCP_SERVER
+            }
             let cfg_ap = RawEspNetifConfig {
                 base: &base_cfg_ap,
                 driver: ptr::null(),
@@ -1038,7 +1043,7 @@ pub mod device {
             c"esp_event_handler_register(WIFI_EVENT)".as_ptr(),
         );
 
-        if sdkconfig::CONFIG_OPENMAC_MODE_MESH {
+        if sdkconfig::CONFIG_OPENMAC_MODE_MESH || sdkconfig::CONFIG_OPENMAC_MODE_MESH_AP {
             openmac_netif_set_mesh_active(true);
         }
         *S_NETIFS_STARTED.get() = true;

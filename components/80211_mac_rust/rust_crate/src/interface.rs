@@ -13,10 +13,12 @@ pub mod device {
     use openmac_idf_sys::rtos::{self, Spinlock};
     use openmac_idf_sys::sdkconfig;
 
-    const IEEE80211_MAX_FRAME_LEN: usize = 2352;
-    const IEEE80211_MAX_PAYLOAD_LEN: usize = 2304;
-    const NUM_TX_SMART_FRAME_BUFFERS: usize = 12;
-    const NUM_TX_STATUS_BUFFERS: usize = 16;
+    const IEEE80211_MAX_FRAME_LEN: usize = 1856;
+    const IEEE80211_MAX_PAYLOAD_LEN: usize = 1800;
+    const MIN_TX_SMART_FRAME_BUFFERS: usize = 12;
+    const NUM_TX_SMART_FRAME_BUFFERS: usize = 18;
+    const SMART_FRAME_DMA_HEADROOM_BYTES: usize = 16 * 1024;
+    const NUM_TX_STATUS_BUFFERS: usize = 32;
     const NUM_RX_BUFFERS: usize = 4;
     const MAC_EVENT_QUEUE_DEPTH: u32 = 64;
     const MAC_EVENT_QUEUE_TX_RESERVE: u32 = 16;
@@ -129,6 +131,13 @@ pub mod device {
         ) -> bool;
         fn openmac_hw_crypto_clear_key(slot: u8);
         fn openmac_hw_ba_rx_setup(peer_mac: *const u8, tid: u8, ssn: u16, win_size: u8) -> bool;
+        fn openmac_hw_ba_rx_setup_vif(
+            peer_mac: *const u8,
+            tid: u8,
+            ssn: u16,
+            win_size: u8,
+            if_idx: u8,
+        ) -> bool;
         fn openmac_hw_ba_rx_teardown(peer_mac: *const u8, tid: u8);
         fn openmac_hw_set_operating_mode(mode: rs_operating_mode_t);
         fn request_tx_pwctrl_background();
@@ -189,19 +198,12 @@ pub mod device {
         *MAC_CMD_QUEUE.get() = cmd_q;
 
         let dma_caps = idf::MALLOC_CAP_DMA | idf::MALLOC_CAP_INTERNAL;
-        let smart_list = &mut *SMART_FRAME_LIST.get();
-        for slot in smart_list.iter_mut() {
-            let payload = idf::heap_caps_malloc(IEEE80211_MAX_FRAME_LEN, dma_caps) as *mut u8;
-            assert_internal_dma_ptr(payload as *const c_void);
-            let smart_frame = idf::heap_caps_malloc(
-                core::mem::size_of::<rs_smart_frame_t>(),
-                dma_caps,
-            ) as *mut rs_smart_frame_t;
-            assert!(!smart_frame.is_null());
-            (*smart_frame).payload = payload;
-            (*smart_frame).payload_size = IEEE80211_MAX_FRAME_LEN;
-            reset_smart_frame_metadata(smart_frame);
-            slot.frame = smart_frame;
+        let rx_list = &mut *MAC_RX_FRAME_LIST.get();
+        for slot in rx_list.iter_mut() {
+            let buffer = idf::heap_caps_malloc(IEEE80211_MAX_PAYLOAD_LEN, dma_caps) as *mut u8;
+            assert_internal_dma_ptr(buffer as *const c_void);
+            slot.buffer = buffer;
+            slot.buffersize = IEEE80211_MAX_PAYLOAD_LEN;
             slot.in_use = false;
         }
 
@@ -210,12 +212,43 @@ pub mod device {
             s.in_use = false;
         }
 
-        let rx_list = &mut *MAC_RX_FRAME_LIST.get();
-        for slot in rx_list.iter_mut() {
-            let buffer = idf::heap_caps_malloc(IEEE80211_MAX_PAYLOAD_LEN, dma_caps) as *mut u8;
-            assert_internal_dma_ptr(buffer as *const c_void);
-            slot.buffer = buffer;
-            slot.buffersize = IEEE80211_MAX_PAYLOAD_LEN;
+        let smart_list = &mut *SMART_FRAME_LIST.get();
+        let per_slot_bytes =
+            IEEE80211_MAX_FRAME_LEN + core::mem::size_of::<rs_smart_frame_t>() + 64;
+        for (idx, slot) in smart_list.iter_mut().enumerate() {
+            slot.frame = ptr::null_mut();
+            slot.in_use = false;
+            if idx >= MIN_TX_SMART_FRAME_BUFFERS
+                && idf::heap_caps_get_free_size(dma_caps)
+                    < SMART_FRAME_DMA_HEADROOM_BYTES + per_slot_bytes
+            {
+                break;
+            }
+            let payload = idf::heap_caps_malloc(IEEE80211_MAX_FRAME_LEN, dma_caps) as *mut u8;
+            if payload.is_null() {
+                assert!(
+                    idx >= MIN_TX_SMART_FRAME_BUFFERS,
+                    "interface_init: baseline smart frame payload OOM"
+                );
+                break;
+            }
+            assert_internal_dma_ptr(payload as *const c_void);
+            let smart_frame = idf::heap_caps_malloc(
+                core::mem::size_of::<rs_smart_frame_t>(),
+                dma_caps,
+            ) as *mut rs_smart_frame_t;
+            if smart_frame.is_null() {
+                idf::heap_caps_free(payload as *mut c_void);
+                assert!(
+                    idx >= MIN_TX_SMART_FRAME_BUFFERS,
+                    "interface_init: baseline smart frame struct OOM"
+                );
+                break;
+            }
+            (*smart_frame).payload = payload;
+            (*smart_frame).payload_size = IEEE80211_MAX_FRAME_LEN;
+            reset_smart_frame_metadata(smart_frame);
+            slot.frame = smart_frame;
             slot.in_use = false;
         }
 
@@ -536,6 +569,17 @@ pub mod device {
     }
 
     #[no_mangle]
+    pub unsafe extern "C" fn rs_hw_ba_rx_setup_vif(
+        peer_mac: *const u8,
+        tid: u8,
+        ssn: u16,
+        win_size: u8,
+        if_idx: u8,
+    ) -> bool {
+        openmac_hw_ba_rx_setup_vif(peer_mac, tid, ssn, win_size, if_idx)
+    }
+
+    #[no_mangle]
     pub unsafe extern "C" fn rs_hw_ba_rx_teardown(peer_mac: *const u8, tid: u8) {
         openmac_hw_ba_rx_teardown(peer_mac, tid);
     }
@@ -577,7 +621,9 @@ pub mod device {
             return;
         }
         let cfg = &mut *out_cfg;
-        cfg.mode = if sdkconfig::CONFIG_OPENMAC_MODE_MESH {
+        cfg.mode = if sdkconfig::CONFIG_OPENMAC_MODE_MESH_AP {
+            rs_operating_mode_t::RS_MODE_MESH_AP
+        } else if sdkconfig::CONFIG_OPENMAC_MODE_MESH {
             rs_operating_mode_t::RS_MODE_MESH
         } else if sdkconfig::CONFIG_OPENMAC_MODE_AP {
             rs_operating_mode_t::RS_MODE_AP
@@ -802,6 +848,16 @@ pub mod host_stubs {
     pub extern "C" fn rs_hw_crypto_clear_key(_slot: u8) {}
     #[no_mangle]
     pub extern "C" fn rs_hw_ba_rx_setup(_peer_mac: *const u8, _tid: u8, _ssn: u16, _win_size: u8) -> bool {
+        false
+    }
+    #[no_mangle]
+    pub extern "C" fn rs_hw_ba_rx_setup_vif(
+        _peer_mac: *const u8,
+        _tid: u8,
+        _ssn: u16,
+        _win_size: u8,
+        _if_idx: u8,
+    ) -> bool {
         false
     }
     #[no_mangle]

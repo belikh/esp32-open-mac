@@ -31,6 +31,7 @@ void openmac_hw_crypto_clear_key(uint8_t slot);
 rs_rx_hw_crypto_status_t openmac_hw_dma_get_hw_crypto_status(const dma_list_item *item);
 
 bool openmac_hw_ba_rx_setup(const uint8_t peer_mac[6], uint8_t tid, uint16_t ssn, uint8_t win_size);
+bool openmac_hw_ba_rx_setup_vif(const uint8_t *peer_mac, uint8_t tid, uint16_t ssn, uint8_t win_size, uint8_t if_idx);
 void openmac_hw_ba_rx_teardown(const uint8_t peer_mac[6], uint8_t tid);
 
 void filters_set_scanning_mode(uint8_t interface, const uint8_t *own_mac);

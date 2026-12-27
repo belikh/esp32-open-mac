@@ -18,6 +18,9 @@ menu "OpenMAC Network & Mesh Configuration"
 
         config OPENMAC_MODE_APSTA
             bool "Station + SoftAP (AP+STA)"
+
+        config OPENMAC_MODE_MESH_AP
+            bool "IEEE 802.11s Mesh + SoftAP (bridged)"
     endchoice
 
     config OPENMAC_MESH_CHANNEL

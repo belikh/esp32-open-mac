@@ -26,11 +26,13 @@ use crate::frame::{
     HtCapIe, HtOpIe, LlcSnap, MacHeader, ProbeReqFrame, RsnIe, SecondaryChanOffset, SsidIe,
     SuppRatesIe, TimIe, ACTION_CAT_BLOCK_ACK, AKM_PSK, CAP_ESS, CAP_PRIVACY, CAP_SHORT_PREAMBLE,
     CAP_SHORT_SLOT_TIME, CIPHER_CCMP_128, ETHERTYPE_PAE, FC_STYPE_ACTION, FC_STYPE_ASSOC_REQ,
-    FC_STYPE_AUTH, FC_STYPE_DATA, FC_STYPE_DEAUTH, FC_STYPE_DISASSOC, FC_STYPE_PROBE_REQ,
-    FC_STYPE_QOS_DATA, FC_STYPE_REASSOC_REQ, FC_TYPE_CTRL, FC_TYPE_DATA, FC_TYPE_MGMT,
-    QOS_TID_MASK, REASON_CLASS2_FRAME_FROM_NONAUTH, REASON_CLASS3_FRAME_FROM_NONASSOC,
-    REASON_DEAUTH_LEAVING, REASON_DISASSOC_INACTIVITY, REASON_INVALID_IE, REASON_MIC_FAILURE,
-    REASON_UNSPECIFIED, STATUS_SUCCESS, STATUS_UNSPECIFIED_FAILURE,
+    FC_STYPE_AUTH, FC_STYPE_DATA, FC_STYPE_DEAUTH, FC_STYPE_DISASSOC, FC_STYPE_NULLFUNC,
+    FC_STYPE_PROBE_REQ, FC_STYPE_QOS_DATA, FC_STYPE_QOS_NULL, FC_STYPE_REASSOC_REQ, FC_TYPE_CTRL,
+    FC_TYPE_DATA, FC_TYPE_MGMT,
+    QOS_AMSDU_PRESENT, QOS_TID_MASK, REASON_CLASS2_FRAME_FROM_NONAUTH,
+    REASON_CLASS3_FRAME_FROM_NONASSOC, REASON_DEAUTH_LEAVING, REASON_DISASSOC_INACTIVITY,
+    REASON_INVALID_IE, REASON_MIC_FAILURE, REASON_UNSPECIFIED, STATUS_SUCCESS,
+    STATUS_UNSPECIFIED_FAILURE,
 };
 use crate::rate::{bcast_rate, mgmt_rate, PeerRateCaps, PeerRateTable, DEFAULT_LINK_FAIL_THRESHOLD};
 use crate::rsna::{
@@ -44,11 +46,18 @@ use crate::types::{
 
 pub const MAX_AP_CLIENTS: usize = 8;
 pub const AP_MAX_PAYLOAD_LEN: usize = 1520;
+pub const PS_POOL_SIZE: usize = 64;
+const PS_DRAIN_BATCH_LIMIT: usize = 6;
+const PS_RACE_GUARD_US: i64 = 30_000;
+const AP_UNICAST_DATA_TX_RETRIES: u8 = 10;
+const AP_RX_PLAIN_BUF_LEN: usize = 3904;
+const FRAGATTACKS_RFC1042_DA: MacAddr = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00];
 
 const CLIENT_IDLE_TIMEOUT_US: i64 = 60_000_000;
 const HANDSHAKE_RETRY_US: i64 = 500_000;
 const HANDSHAKE_MAX_RETRIES: u8 = 5;
 const AMPDU_FLUSH_AGE_US: i64 = 2_000;
+const PS_QUEUE_EXPIRE_US: i64 = 500_000;
 
 const SUPP_RATES_B: [u8; 4] = [0x82, 0x84, 0x8B, 0x96];
 const EXT_RATES_G: [u8; 8] = [0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C];
@@ -192,6 +201,66 @@ pub enum ApClientState {
     Authorized,
 }
 
+/// 64-PN sliding replay window for CCMP-128 RX data frames.
+///
+/// Allows out-of-order QoS / A-MPDU delivery within 64 packet numbers behind
+/// the highest verified PN while rejecting duplicates and stale frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReplayWindow {
+    max_pn: Option<u64>,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    pub const fn new() -> Self {
+        Self {
+            max_pn: None,
+            bitmap: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.max_pn = None;
+        self.bitmap = 0;
+    }
+
+    pub fn check(&self, pn: u64) -> Result<(), CryptoError> {
+        let Some(max) = self.max_pn else {
+            return Ok(());
+        };
+        if pn > max {
+            return Ok(());
+        }
+        let diff = max - pn;
+        if diff >= 64 || (self.bitmap & (1u64 << diff)) != 0 {
+            return Err(CryptoError::Replay);
+        }
+        Ok(())
+    }
+
+    pub fn commit(&mut self, pn: u64) {
+        let Some(max) = self.max_pn else {
+            self.max_pn = Some(pn);
+            self.bitmap = 1;
+            return;
+        };
+        if pn > max {
+            let shift = pn - max;
+            if shift >= 64 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.max_pn = Some(pn);
+        } else {
+            let diff = max - pn;
+            if diff < 64 {
+                self.bitmap |= 1u64 << diff;
+            }
+        }
+    }
+}
+
 pub struct ApClient {
     pub in_use: bool,
     pub mac: MacAddr,
@@ -202,10 +271,12 @@ pub struct ApClient {
     pub ptk: Option<Ptk>,
     pub hw_key_slot: Option<u8>,
     pub tx_pn: u64,
-    pub rx_replay: [ReplayCounter; 16],
+    pub rx_replay: [ReplayWindow; 16],
     pub mgmt_tx_pn: u64,
     pub mgmt_rx_replay: ReplayCounter,
     pub pmf_active: bool,
+    pub ps_mode: bool,
+    pub last_ps_enter_us: i64,
     pub rate_caps: PeerRateCaps,
     pub last_seen_us: i64,
     pub last_rssi: i8,
@@ -225,10 +296,12 @@ impl ApClient {
             ptk: None,
             hw_key_slot: None,
             tx_pn: 0,
-            rx_replay: [ReplayCounter::new(); 16],
+            rx_replay: [ReplayWindow::new(); 16],
             mgmt_tx_pn: 0,
             mgmt_rx_replay: ReplayCounter::new(),
             pmf_active: false,
+            ps_mode: false,
+            last_ps_enter_us: 0,
             rate_caps: PeerRateCaps {
                 ht_capable: false,
                 ht40_capable: false,
@@ -271,12 +344,50 @@ pub struct ApStats {
     pub ba_rx_reordered: u32,
 }
 
+/// Drop-free, zero-initialisable buffered unicast frame for a sleeping (`PM=1`) client.
+#[derive(Clone, Copy)]
+struct PsBufferedFrame {
+    in_use: bool,
+    client_idx: u8,
+    ethertype: u16,
+    len: u16,
+    da: MacAddr,
+    sa: MacAddr,
+    order: u32,
+    queued_us: i64,
+    data: [u8; AP_MAX_PAYLOAD_LEN],
+}
+
+impl PsBufferedFrame {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            client_idx: 0,
+            ethertype: 0,
+            len: 0,
+            da: ZERO_MAC,
+            sa: ZERO_MAC,
+            order: 0,
+            queued_us: 0,
+            data: [0u8; AP_MAX_PAYLOAD_LEN],
+        }
+    }
+}
+
+#[inline]
+const fn ps_order_older(a: u32, b: u32) -> bool {
+    a != b && b.wrapping_sub(a) < 0x8000_0000
+}
+
 /// Compact SoftAP MLME & data engine (shares `PeerRateTable`, `BaSessionTable`,
 /// and `TxAmpduCollector` when hosted inside `MacRuntime`, or owned by `ApNode`).
 pub struct ApCore<IO: MacBackendIo> {
     pub cfg: ApConfig,
     pub active: bool,
     pub clients: [ApClient; MAX_AP_CLIENTS],
+    ps_pool: [PsBufferedFrame; PS_POOL_SIZE],
+    ps_order_seq: u32,
+    rx_plain_buf: [u8; AP_RX_PLAIN_BUF_LEN],
     pmk: Option<Key32>,
     gtk: GtkKey,
     gtk_tx_pn: u64,
@@ -295,6 +406,7 @@ pub struct ApCore<IO: MacBackendIo> {
 impl<IO: MacBackendIo> ApCore<IO> {
     pub const fn empty() -> Self {
         const EMPTY_CLIENT: ApClient = ApClient::empty();
+        const EMPTY_PS: PsBufferedFrame = PsBufferedFrame::empty();
         Self {
             cfg: ApConfig {
                 own_mac: ZERO_MAC,
@@ -319,6 +431,9 @@ impl<IO: MacBackendIo> ApCore<IO> {
             },
             active: false,
             clients: [EMPTY_CLIENT; MAX_AP_CLIENTS],
+            ps_pool: [EMPTY_PS; PS_POOL_SIZE],
+            ps_order_seq: 0,
+            rx_plain_buf: [0u8; AP_RX_PLAIN_BUF_LEN],
             pmk: None,
             gtk: GtkKey {
                 key_id: 1,
@@ -364,6 +479,11 @@ impl<IO: MacBackendIo> ApCore<IO> {
         for c in &mut self.clients {
             c.reset();
         }
+        for slot in &mut self.ps_pool {
+            slot.in_use = false;
+            slot.len = 0;
+        }
+        self.ps_order_seq = 0;
         self.pmk = None;
         self.gtk = GtkKey {
             key_id: 1,
@@ -422,7 +542,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         true
     }
 
-    pub fn start(&mut self, now_us: i64, io: &mut IO, set_channel: bool) -> bool {
+    pub fn start<B: MacBackendIo>(&mut self, now_us: i64, io: &mut B, set_channel: bool) -> bool {
         if !self.prepare_security_material_only() {
             return false;
         }
@@ -460,10 +580,10 @@ impl<IO: MacBackendIo> ApCore<IO> {
         true
     }
 
-    pub fn stop(
+    pub fn stop<B: MacBackendIo>(
         &mut self,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
@@ -480,6 +600,10 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
         self.active = false;
         self.pmk = None;
+        for slot in &mut self.ps_pool {
+            slot.in_use = false;
+            slot.len = 0;
+        }
         io.mark_iface_down(self.cfg.netif_iface);
         io.post_wifi_event(WIFI_EVENT_AP_STOP, &[]);
     }
@@ -530,17 +654,149 @@ impl<IO: MacBackendIo> ApCore<IO> {
         s
     }
 
+    fn ps_free_client(&mut self, client_idx: usize) {
+        for slot in &mut self.ps_pool {
+            if slot.in_use && slot.client_idx as usize == client_idx {
+                slot.in_use = false;
+                slot.len = 0;
+            }
+        }
+    }
+
+    fn ps_queued_count(&self, client_idx: usize) -> usize {
+        self.ps_pool
+            .iter()
+            .filter(|s| s.in_use && s.client_idx as usize == client_idx)
+            .count()
+    }
+
+    fn ps_enqueue(
+        &mut self,
+        client_idx: usize,
+        da: MacAddr,
+        sa: MacAddr,
+        ethertype: u16,
+        payload: &[u8],
+        now_us: i64,
+    ) -> bool {
+        if payload.len() > AP_MAX_PAYLOAD_LEN {
+            return false;
+        }
+        let Some(slot_idx) = self.ps_pool.iter().position(|s| !s.in_use) else {
+            // Tail-drop when all 64 PS slots are occupied rather than overwriting
+            // the oldest queued segment at the head of an in-order TCP window.
+            return false;
+        };
+
+        self.ps_order_seq = self.ps_order_seq.wrapping_add(1);
+        let slot = &mut self.ps_pool[slot_idx];
+        slot.in_use = true;
+        slot.client_idx = client_idx as u8;
+        slot.ethertype = ethertype;
+        slot.len = payload.len() as u16;
+        slot.da = da;
+        slot.sa = sa;
+        slot.order = self.ps_order_seq;
+        slot.queued_us = now_us;
+        slot.data[..payload.len()].copy_from_slice(payload);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ps_pop_and_send_one<B: MacBackendIo>(
+        &mut self,
+        client_idx: usize,
+        now_us: i64,
+        io: &mut B,
+        rates: &mut PeerRateTable,
+        ba: &mut BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) -> bool {
+        let mut oldest_slot: Option<usize> = None;
+        let mut oldest_order = 0u32;
+        let mut total_for_client = 0usize;
+
+        for (i, slot) in self.ps_pool.iter().enumerate() {
+            if slot.in_use && slot.client_idx as usize == client_idx {
+                total_for_client += 1;
+                if oldest_slot.is_none() || ps_order_older(slot.order, oldest_order) {
+                    oldest_slot = Some(i);
+                    oldest_order = slot.order;
+                }
+            }
+        }
+
+        let Some(slot_idx) = oldest_slot else {
+            return false;
+        };
+        let remaining = total_for_client.saturating_sub(1);
+        let sent = self.transmit_ps_slot_to_client(
+            client_idx,
+            slot_idx,
+            remaining > 0,
+            now_us,
+            io,
+            rates,
+            ba,
+            ampdu_tx,
+        );
+        if sent {
+            // Free the slot only after TX submission succeeds so transient HW TX
+            // slot / smart-frame backpressure never deletes buffered packets.
+            self.ps_pool[slot_idx].in_use = false;
+            self.ps_pool[slot_idx].len = 0;
+        }
+        sent
+    }
+
+    fn ps_drain_all_for_client<B: MacBackendIo>(
+        &mut self,
+        client_idx: usize,
+        now_us: i64,
+        io: &mut B,
+        rates: &mut PeerRateTable,
+        ba: &mut BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) {
+        let mut sent_count = 0usize;
+        while sent_count < PS_DRAIN_BATCH_LIMIT
+            && self.ps_pop_and_send_one(client_idx, now_us, io, rates, ba, ampdu_tx)
+        {
+            sent_count += 1;
+        }
+        if sent_count > 0 {
+            let sta_mac = self.clients[client_idx].mac;
+            let _ = ampdu_tx.flush_queue(&sta_mac, 0, io);
+            while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
+                let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
+            }
+        }
+    }
+
     fn build_tim_ie(&self) -> TimIe {
-        TimIe {
+        let mut tim = TimIe {
             dtim_count: self.dtim_count,
             dtim_period: self.dtim_period,
             bitmap_control: 0,
             bitmap_len: 1,
             partial_virtual_bitmap: [0u8; crate::frame::TIM_MAX_BITMAP_LEN],
+        };
+        for slot in &self.ps_pool {
+            if !slot.in_use {
+                continue;
+            }
+            let idx = slot.client_idx as usize;
+            if idx < MAX_AP_CLIENTS
+                && self.clients[idx].in_use
+                && self.clients[idx].state == ApClientState::Authorized
+            {
+                tim.set_aid(self.clients[idx].aid);
+            }
         }
+        tim
     }
 
-    fn send_beacon_or_probe_resp(&mut self, is_probe_resp: bool, ra: MacAddr, now_us: i64, io: &mut IO) -> bool {
+    fn send_beacon_or_probe_resp<B: MacBackendIo>(&mut self, is_probe_resp: bool, ra: MacAddr, now_us: i64, io: &mut B) -> bool {
         let ssid_slice = if !is_probe_resp && self.cfg.ssid_hidden {
             &[][..]
         } else {
@@ -614,7 +870,15 @@ impl<IO: MacBackendIo> ApCore<IO> {
         let len = {
             let mut w = BufWriter::new(&mut buf);
             if frame_body
-                .build(&mut w, is_probe_resp, ra, self.cfg.own_mac, self.cfg.own_mac, seq)
+                .build_with_wmm(
+                    &mut w,
+                    is_probe_resp,
+                    ra,
+                    self.cfg.own_mac,
+                    self.cfg.own_mac,
+                    seq,
+                    true,
+                )
                 .is_err()
             {
                 return false;
@@ -664,7 +928,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         s
     }
 
-    fn send_mgmt_to_client(&mut self, idx: usize, plain_frame: &[u8], io: &mut IO) -> bool {
+    fn send_mgmt_to_client<B: MacBackendIo>(&mut self, idx: usize, plain_frame: &[u8], io: &mut B) -> bool {
         if !self.clients[idx].in_use || plain_frame.len() < 24 {
             return false;
         }
@@ -710,7 +974,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         .is_ok()
     }
 
-    fn send_deauth_raw(&mut self, sta_mac: MacAddr, seq: u16, reason_code: u16, io: &mut IO) {
+    fn send_deauth_raw<B: MacBackendIo>(&mut self, sta_mac: MacAddr, seq: u16, reason_code: u16, io: &mut B) {
         let mut buf = [0u8; 64];
         let len = {
             let mut w = BufWriter::new(&mut buf);
@@ -741,13 +1005,13 @@ impl<IO: MacBackendIo> ApCore<IO> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn remove_client_idx(
+    fn remove_client_idx<B: MacBackendIo>(
         &mut self,
         idx: usize,
         reason: u16,
         send_deauth: bool,
         _now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
@@ -782,6 +1046,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         ba.remove_peer(&mac);
         ampdu_tx.remove_peer(&mac);
         io.hw_ba_rx_teardown(&mac, 0);
+        self.ps_free_client(idx);
 
         self.clients[idx].reset();
 
@@ -796,12 +1061,31 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
     }
 
-    pub fn deauth_sta(
+    /// Quietly drop a client entry that has roamed to another AP on the mesh
+    /// without emitting a Deauth frame that could disrupt its new association.
+    pub fn evict_roamed_client<B: MacBackendIo>(
+        &mut self,
+        sta_mac: &MacAddr,
+        now_us: i64,
+        io: &mut B,
+        rates: &mut PeerRateTable,
+        ba: &mut BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) -> bool {
+        if let Some(idx) = self.find_client_idx(sta_mac) {
+            self.remove_client_idx(idx, REASON_DEAUTH_LEAVING, false, now_us, io, rates, ba, ampdu_tx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn deauth_sta<B: MacBackendIo>(
         &mut self,
         sta_mac: &MacAddr,
         reason: u16,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
@@ -824,7 +1108,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
     }
 
-    fn send_eapol_to_client(&mut self, idx: usize, eapol: &[u8], io: &mut IO) -> bool {
+    fn send_eapol_to_client<B: MacBackendIo>(&mut self, idx: usize, eapol: &[u8], io: &mut B) -> bool {
         if !self.clients[idx].in_use || eapol.len() + 8 > AP_MAX_PAYLOAD_LEN {
             return false;
         }
@@ -865,11 +1149,11 @@ impl<IO: MacBackendIo> ApCore<IO> {
         ok
     }
 
-    fn authorize_client(
+    fn authorize_client<B: MacBackendIo>(
         &mut self,
         idx: usize,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
     ) {
@@ -918,13 +1202,13 @@ impl<IO: MacBackendIo> ApCore<IO> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_auth(
+    fn handle_auth<B: MacBackendIo>(
         &mut self,
         hdr: &MacHeader,
         body: &[u8],
         rx_ctrl: &RxFrameMeta,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
@@ -985,23 +1269,26 @@ impl<IO: MacBackendIo> ApCore<IO> {
         };
 
         if was_existing {
-            // Tear down stale BA, A-MPDU, rate, and HW RX BA state on re-authentication.
+            // Tear down stale BA, A-MPDU, rate, PS pool, and HW RX BA state on re-authentication.
             ba.remove_peer(&hdr.addr2);
             ampdu_tx.remove_peer(&hdr.addr2);
             rates.remove_peer(&hdr.addr2);
+            self.ps_free_client(idx);
             for tid in 0..8u8 {
                 io.hw_ba_rx_teardown(&hdr.addr2, tid);
             }
         }
 
         self.clients[idx].state = ApClientState::Authenticated;
+        self.clients[idx].ps_mode = false;
+        self.clients[idx].last_ps_enter_us = 0;
         self.clients[idx].last_seen_us = now_us;
         self.clients[idx].last_rssi = rx_ctrl.rssi;
         self.clients[idx].rsna = None;
         self.clients[idx].ptk = None;
         self.clients[idx].tx_pn = 0;
         self.clients[idx].mgmt_tx_pn = 0;
-        self.clients[idx].rx_replay = [ReplayCounter::new(); 16];
+        self.clients[idx].rx_replay = [ReplayWindow::new(); 16];
         self.clients[idx].mgmt_rx_replay.reset();
         if let Some(slot) = self.clients[idx].hw_key_slot.take() {
             io.hw_crypto_clear_key(slot);
@@ -1030,7 +1317,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
     }
 
-    fn send_assoc_resp(&mut self, sta_mac: MacAddr, is_reassoc: bool, status_code: u16, aid: u16, seq: u16, io: &mut IO) {
+    fn send_assoc_resp<B: MacBackendIo>(&mut self, sta_mac: MacAddr, is_reassoc: bool, status_code: u16, aid: u16, seq: u16, io: &mut B) {
         let mut supp = SuppRatesIe::default();
         supp.len = SUPP_RATES_B.len() as u8;
         supp.rates[..SUPP_RATES_B.len()].copy_from_slice(&SUPP_RATES_B);
@@ -1071,8 +1358,15 @@ impl<IO: MacBackendIo> ApCore<IO> {
         let mut buf = [0u8; 256];
         if let Ok(len) = {
             let mut w = BufWriter::new(&mut buf);
-            resp.build(&mut w, sta_mac, self.cfg.own_mac, self.cfg.own_mac, seq)
-                .map(|()| w.len())
+            resp.build_with_wmm(
+                &mut w,
+                sta_mac,
+                self.cfg.own_mac,
+                self.cfg.own_mac,
+                seq,
+                status_code == STATUS_SUCCESS,
+            )
+            .map(|()| w.len())
         } {
             let _ = io.tx_80211(TxFrameRequest {
                 payload: &buf[..len],
@@ -1086,14 +1380,14 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
     }
 
-    fn handle_assoc_req(
+    fn handle_assoc_req<B: MacBackendIo>(
         &mut self,
         hdr: &MacHeader,
         is_reassoc: bool,
         body: &[u8],
         rx_ctrl: &RxFrameMeta,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
     ) {
@@ -1178,12 +1472,12 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
     }
 
-    fn handle_eapol_from_client(
+    fn handle_eapol_from_client<B: MacBackendIo>(
         &mut self,
         idx: usize,
         eapol: &[u8],
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
@@ -1210,7 +1504,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 }
                 self.clients[idx].ptk = Some(ptk);
                 self.clients[idx].tx_pn = 0;
-                self.clients[idx].rx_replay = [ReplayCounter::new(); 16];
+                self.clients[idx].rx_replay = [ReplayWindow::new(); 16];
                 self.authorize_client(idx, now_us, io, rates, ba);
             }
             Err(RsnaError::MicMismatch) => {
@@ -1235,7 +1529,8 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
     }
 
-    fn send_unicast_to_client(
+    #[allow(clippy::too_many_arguments)]
+    fn send_unicast_to_client<B: MacBackendIo>(
         &mut self,
         idx: usize,
         da: MacAddr,
@@ -1243,7 +1538,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         ethertype: u16,
         payload: &[u8],
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
@@ -1254,6 +1549,128 @@ impl<IO: MacBackendIo> ApCore<IO> {
         {
             return false;
         }
+        if self.clients[idx].ps_mode {
+            return self.ps_enqueue(idx, da, sa, ethertype, payload, now_us);
+        }
+        self.transmit_unicast_to_client(
+            idx,
+            da,
+            sa,
+            ethertype,
+            payload,
+            false,
+            now_us,
+            io,
+            rates,
+            ba,
+            ampdu_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transmit_ps_slot_to_client<B: MacBackendIo>(
+        &mut self,
+        idx: usize,
+        slot_idx: usize,
+        more_data: bool,
+        now_us: i64,
+        io: &mut B,
+        rates: &mut PeerRateTable,
+        ba: &mut BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) -> bool {
+        let da = self.ps_pool[slot_idx].da;
+        let sa = self.ps_pool[slot_idx].sa;
+        let ethertype = self.ps_pool[slot_idx].ethertype;
+        let plen = (self.ps_pool[slot_idx].len as usize).min(AP_MAX_PAYLOAD_LEN);
+        let mut plain_body = [0u8; 8 + AP_MAX_PAYLOAD_LEN];
+        let plain_len = {
+            let mut pw = BufWriter::new(&mut plain_body);
+            if (LlcSnap { ethertype }).write(&mut pw).is_err()
+                || pw.write_bytes(&self.ps_pool[slot_idx].data[..plen]).is_err()
+            {
+                return false;
+            }
+            pw.len()
+        };
+        self.emit_unicast_llc_body_to_client(
+            idx,
+            da,
+            sa,
+            &plain_body[..plain_len],
+            more_data,
+            now_us,
+            io,
+            rates,
+            ba,
+            ampdu_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transmit_unicast_to_client<B: MacBackendIo>(
+        &mut self,
+        idx: usize,
+        da: MacAddr,
+        sa: MacAddr,
+        ethertype: u16,
+        payload: &[u8],
+        more_data: bool,
+        now_us: i64,
+        io: &mut B,
+        rates: &mut PeerRateTable,
+        ba: &mut BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) -> bool {
+        if !self.clients[idx].in_use
+            || self.clients[idx].state != ApClientState::Authorized
+            || payload.len() > AP_MAX_PAYLOAD_LEN
+        {
+            return false;
+        }
+        let mut plain_body = [0u8; 8 + AP_MAX_PAYLOAD_LEN];
+        let plain_len = {
+            let mut pw = BufWriter::new(&mut plain_body);
+            if (LlcSnap { ethertype }).write(&mut pw).is_err() || pw.write_bytes(payload).is_err() {
+                return false;
+            }
+            pw.len()
+        };
+        self.emit_unicast_llc_body_to_client(
+            idx,
+            da,
+            sa,
+            &plain_body[..plain_len],
+            more_data,
+            now_us,
+            io,
+            rates,
+            ba,
+            ampdu_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_unicast_llc_body_to_client<B: MacBackendIo>(
+        &mut self,
+        idx: usize,
+        da: MacAddr,
+        sa: MacAddr,
+        plain_body: &[u8],
+        more_data: bool,
+        now_us: i64,
+        io: &mut B,
+        rates: &mut PeerRateTable,
+        ba: &mut BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) -> bool {
+        if !self.clients[idx].in_use
+            || self.clients[idx].state != ApClientState::Authorized
+            || plain_body.len() > 8 + AP_MAX_PAYLOAD_LEN
+        {
+            return false;
+        }
+        let plain_len = plain_body.len();
         let sta_mac = self.clients[idx].mac;
         let tid: u8 = 0;
         let seq_num = ba.assign_tx_seq_at(&sta_mac, tid, now_us);
@@ -1266,6 +1683,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
             sa,
             seq_num,
         );
+        hdr.more_data = more_data;
         hdr.protected_frame = self.cfg.auth_mode != AuthMode::Open;
 
         let mut hdr_buf = [0u8; 32];
@@ -1275,14 +1693,6 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 return false;
             }
             hw.len()
-        };
-        let mut plain_body = [0u8; 8 + AP_MAX_PAYLOAD_LEN];
-        let plain_len = {
-            let mut pw = BufWriter::new(&mut plain_body);
-            if (LlcSnap { ethertype }).write(&mut pw).is_err() || pw.write_bytes(payload).is_err() {
-                return false;
-            }
-            pw.len()
         };
 
         let rate_dec = rates.select_rate(&sta_mac, now_us);
@@ -1294,14 +1704,14 @@ impl<IO: MacBackendIo> ApCore<IO> {
         let ok = if self.cfg.auth_mode == AuthMode::Open {
             let mut frame = [0u8; 32 + 8 + AP_MAX_PAYLOAD_LEN];
             frame[..hdr_len].copy_from_slice(&hdr_buf[..hdr_len]);
-            frame[hdr_len..hdr_len + plain_len].copy_from_slice(&plain_body[..plain_len]);
+            frame[hdr_len..hdr_len + plain_len].copy_from_slice(plain_body);
             let req = TxFrameRequest {
                 payload: &frame[..hdr_len + plain_len],
                 rate: rate_dec.phy_rate,
                 flags,
                 crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
                 tid,
-                tx_retries_limit: 7,
+                tx_retries_limit: AP_UNICAST_DATA_TX_RETRIES,
                 tx_ctx: 0,
             };
             ampdu_tx
@@ -1312,9 +1722,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 return false;
             };
             let mut hw_frame = [0u8; 32 + 8 + 8 + AP_MAX_PAYLOAD_LEN + 8];
-            let Ok(hw_len) =
-                write_hw_ccmp_tx_frame(&mut hw_frame, &hdr, pn, 0, &plain_body[..plain_len])
-            else {
+            let Ok(hw_len) = write_hw_ccmp_tx_frame(&mut hw_frame, &hdr, pn, 0, plain_body) else {
                 return false;
             };
             flags |= sys::RS_TX_FLAG_HW_ENCRYPT as u8;
@@ -1324,7 +1732,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 flags,
                 crypto_key_slot: slot,
                 tid,
-                tx_retries_limit: 7,
+                tx_retries_limit: AP_UNICAST_DATA_TX_RETRIES,
                 tx_ctx: 0,
             };
             ampdu_tx
@@ -1339,14 +1747,9 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 return false;
             };
             let mut enc = [0u8; 32 + 8 + 8 + AP_MAX_PAYLOAD_LEN + 8];
-            let Ok(enc_len) = ccmp_encrypt_frame(
-                &tk,
-                pn,
-                0,
-                &hdr_buf[..hdr_len],
-                &plain_body[..plain_len],
-                &mut enc,
-            ) else {
+            let Ok(enc_len) =
+                ccmp_encrypt_frame(&tk, pn, 0, &hdr_buf[..hdr_len], plain_body, &mut enc)
+            else {
                 return false;
             };
             let req = TxFrameRequest {
@@ -1355,7 +1758,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 flags,
                 crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
                 tid,
-                tx_retries_limit: 7,
+                tx_retries_limit: AP_UNICAST_DATA_TX_RETRIES,
                 tx_ctx: 0,
             };
             ampdu_tx
@@ -1373,13 +1776,13 @@ impl<IO: MacBackendIo> ApCore<IO> {
         ok
     }
 
-    fn send_broadcast_data(
+    fn send_broadcast_data<B: MacBackendIo>(
         &mut self,
         da: MacAddr,
         sa: MacAddr,
         ethertype: u16,
         payload: &[u8],
-        io: &mut IO,
+        io: &mut B,
     ) -> bool {
         if self.authorized_count() == 0 || payload.len() > AP_MAX_PAYLOAD_LEN {
             return false;
@@ -1455,18 +1858,67 @@ impl<IO: MacBackendIo> ApCore<IO> {
         ok
     }
 
-    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn deliver_data_mpdu(
+    fn forward_delivered_eth<B: MacBackendIo>(
         &mut self,
-        frame: &[u8],
-        hw_crypto_status: RxCryptoStatus,
+        src_idx: usize,
+        da: MacAddr,
+        sa: MacAddr,
+        ethertype: u16,
+        eth_frame: &[u8],
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
     ) {
+        let payload = &eth_frame[14..];
+        self.stats.rx_data = self.stats.rx_data.saturating_add(1);
+
+        if is_mcast_mac(&da) {
+            // Deliver to local netif AND forward wirelessly to other associated clients.
+            let _ = io.rx_to_netif(self.cfg.netif_iface, eth_frame);
+            if self.authorized_count() > 1
+                && self.send_broadcast_data(da, sa, ethertype, payload, io)
+            {
+                self.stats.intra_bss_fwd = self.stats.intra_bss_fwd.saturating_add(1);
+            }
+            return;
+        }
+
+        // Intra-BSS unicast forwarding when DA is another authorised client.
+        if let Some(dst_idx) = self.find_client_idx(&da) {
+            if dst_idx != src_idx && self.clients[dst_idx].state == ApClientState::Authorized {
+                if self.send_unicast_to_client(
+                    dst_idx, da, sa, ethertype, payload, now_us, io, rates, ba, ampdu_tx,
+                ) {
+                    self.stats.intra_bss_fwd = self.stats.intra_bss_fwd.saturating_add(1);
+                }
+                return;
+            }
+        }
+
+        // Otherwise bridge up to esp_netif.
+        let _ = io.rx_to_netif(self.cfg.netif_iface, eth_frame);
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_data_mpdu<B: MacBackendIo>(
+        &mut self,
+        frame: &[u8],
+        hw_crypto_status: RxCryptoStatus,
+        now_us: i64,
+        io: &mut B,
+        rates: &mut PeerRateTable,
+        ba: &mut BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) {
+        enum PlainSrc {
+            Frame(usize, usize),
+            Scratch(usize),
+        }
+
         if hw_crypto_status == RxCryptoStatus::HwMicErr {
             self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
             return;
@@ -1494,9 +1946,9 @@ impl<IO: MacBackendIo> ApCore<IO> {
             return;
         }
 
+        let is_amsdu = hdr.qos_ctrl.is_some_and(|q| (q & QOS_AMSDU_PRESENT) != 0);
         let tid = hdr.qos_ctrl.map_or(0, |q| (q & QOS_TID_MASK) as u8);
-        let mut plain_buf = [0u8; 8 + AP_MAX_PAYLOAD_LEN];
-        let plain: &[u8] = if hdr.protected_frame {
+        let plain_src = if hdr.protected_frame {
             if self.clients[idx].state != ApClientState::Authorized {
                 self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                 return;
@@ -1513,29 +1965,45 @@ impl<IO: MacBackendIo> ApCore<IO> {
                     return;
                 };
                 if self.clients[idx].rx_replay[tid as usize].check(pn).is_err() {
-                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    // Duplicate retry or out-of-window replay: drop silently.
                     return;
                 }
                 self.clients[idx].rx_replay[tid as usize].commit(pn);
-                &frame[hdr_len + 8..frame.len() - 8]
+                PlainSrc::Frame(hdr_len + 8, frame.len() - 8)
             } else {
-                let Some(ref ptk) = self.clients[idx].ptk else {
+                if frame.len() < hdr_len + 16 {
+                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    return;
+                }
+                let mut chdr = [0u8; 8];
+                chdr.copy_from_slice(&frame[hdr_len..hdr_len + 8]);
+                let Ok((hdr_pn, _)) = ccmp_parse_hdr(&chdr) else {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                     return;
                 };
-                let Ok(info) = ccmp_decrypt_frame(
-                    &ptk.tk,
-                    Some(&mut self.clients[idx].rx_replay[tid as usize]),
-                    frame,
-                    &mut plain_buf,
-                ) else {
+                if self.clients[idx].rx_replay[tid as usize].check(hdr_pn).is_err() {
+                    // Duplicate retry or out-of-window replay: drop silently
+                    // without decrypting or inflating rx_decrypt_errors.
+                    return;
+                }
+                let Some(tk) = self.clients[idx].ptk.as_ref().map(|p| p.tk.clone()) else {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                     return;
                 };
-                &plain_buf[..info.plain_len]
+                let Ok(info) = ccmp_decrypt_frame(&tk, None, frame, &mut self.rx_plain_buf) else {
+                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    return;
+                };
+                // Commit PN only after AES-CCM MIC verification succeeds.
+                self.clients[idx].rx_replay[tid as usize].commit(info.pn);
+                PlainSrc::Scratch(info.plain_len)
             }
         } else {
             if self.cfg.auth_mode != AuthMode::Open {
+                if is_amsdu {
+                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    return;
+                }
                 let mut check = BufReader::new(&frame[hdr_len..]);
                 match LlcSnap::parse(&mut check) {
                     Ok(llc) if llc.ethertype == ETHERTYPE_PAE => {}
@@ -1546,75 +2014,137 @@ impl<IO: MacBackendIo> ApCore<IO> {
                     }
                 }
             }
-            &frame[hdr_len..]
+            PlainSrc::Frame(hdr_len, frame.len())
         };
 
         self.clients[idx].last_seen_us = now_us;
-        let mut pb = BufReader::new(plain);
-        let Ok(llc) = LlcSnap::parse(&mut pb) else {
-            return;
-        };
-        let payload = pb.remaining_slice();
+        let mut eth = [0u8; 14 + AP_MAX_PAYLOAD_LEN];
 
-        if llc.ethertype == ETHERTYPE_PAE && hdr.addr3 == self.cfg.own_mac {
-            self.handle_eapol_from_client(idx, payload, now_us, io, rates, ba, ampdu_tx);
-            return;
-        }
+        if !is_amsdu {
+            let (ethertype, payload_len) = {
+                let plain = match plain_src {
+                    PlainSrc::Frame(s, e) => &frame[s..e],
+                    PlainSrc::Scratch(len) => &self.rx_plain_buf[..len],
+                };
+                let mut pb = BufReader::new(plain);
+                let Ok(llc) = LlcSnap::parse(&mut pb) else {
+                    return;
+                };
+                let payload = pb.remaining_slice();
+                if payload.len() > AP_MAX_PAYLOAD_LEN {
+                    return;
+                }
+                eth[0..6].copy_from_slice(&hdr.addr3);
+                eth[6..12].copy_from_slice(&hdr.addr2);
+                eth[12..14].copy_from_slice(&llc.ethertype.to_be_bytes());
+                eth[14..14 + payload.len()].copy_from_slice(payload);
+                (llc.ethertype, payload.len())
+            };
 
-        if self.clients[idx].state != ApClientState::Authorized || payload.len() > AP_MAX_PAYLOAD_LEN {
-            return;
-        }
-
-        let da = hdr.addr3;
-        let sa = hdr.addr2;
-        self.stats.rx_data = self.stats.rx_data.saturating_add(1);
-
-        if is_mcast_mac(&da) {
-            // Deliver to local netif AND forward wirelessly to other associated clients.
-            let mut eth = [0u8; 14 + AP_MAX_PAYLOAD_LEN];
-            eth[0..6].copy_from_slice(&da);
-            eth[6..12].copy_from_slice(&sa);
-            eth[12..14].copy_from_slice(&llc.ethertype.to_be_bytes());
-            eth[14..14 + payload.len()].copy_from_slice(payload);
-            let _ = io.rx_to_netif(self.cfg.netif_iface, &eth[..14 + payload.len()]);
-
-            if self.authorized_count() > 1 && self.send_broadcast_data(da, sa, llc.ethertype, payload, io) {
-                self.stats.intra_bss_fwd = self.stats.intra_bss_fwd.saturating_add(1);
-            }
-            return;
-        }
-
-        // Intra-BSS unicast forwarding when DA is another authorized client.
-        if let Some(dst_idx) = self.find_client_idx(&da) {
-            if dst_idx != idx && self.clients[dst_idx].state == ApClientState::Authorized {
-                if self.send_unicast_to_client(
-                    dst_idx,
-                    da,
-                    sa,
-                    llc.ethertype,
-                    payload,
+            if ethertype == ETHERTYPE_PAE && hdr.addr3 == self.cfg.own_mac {
+                self.handle_eapol_from_client(
+                    idx,
+                    &eth[14..14 + payload_len],
                     now_us,
                     io,
                     rates,
                     ba,
                     ampdu_tx,
-                ) {
-                    self.stats.intra_bss_fwd = self.stats.intra_bss_fwd.saturating_add(1);
-                }
+                );
                 return;
             }
+            if self.clients[idx].state != ApClientState::Authorized {
+                return;
+            }
+            self.forward_delivered_eth(
+                idx,
+                hdr.addr3,
+                hdr.addr2,
+                ethertype,
+                &eth[..14 + payload_len],
+                now_us,
+                io,
+                rates,
+                ba,
+                ampdu_tx,
+            );
+            return;
         }
 
-        // Otherwise bridge up to esp_netif.
-        let mut eth = [0u8; 14 + AP_MAX_PAYLOAD_LEN];
-        eth[0..6].copy_from_slice(&da);
-        eth[6..12].copy_from_slice(&sa);
-        eth[12..14].copy_from_slice(&llc.ethertype.to_be_bytes());
-        eth[14..14 + payload.len()].copy_from_slice(payload);
-        let _ = io.rx_to_netif(self.cfg.netif_iface, &eth[..14 + payload.len()]);
+        // IEEE 802.11n A-MSDU unpacking (up to 3839 B across self.rx_plain_buf).
+        if self.clients[idx].state != ApClientState::Authorized {
+            return;
+        }
+        let plain_len = match plain_src {
+            PlainSrc::Frame(s, e) => e.saturating_sub(s),
+            PlainSrc::Scratch(len) => len,
+        };
+        let mut pos = 0usize;
+        while pos + 14 <= plain_len {
+            let (da, sa, ethertype, msdu_len, next_pos) = {
+                let plain = match plain_src {
+                    PlainSrc::Frame(s, e) => &frame[s..e],
+                    PlainSrc::Scratch(len) => &self.rx_plain_buf[..len],
+                };
+                let mut da = ZERO_MAC;
+                let mut sa = ZERO_MAC;
+                da.copy_from_slice(&plain[pos..pos + 6]);
+                sa.copy_from_slice(&plain[pos + 6..pos + 12]);
+                // Mitigate CVE-2020-24588 (FragAttacks): reject forged A-MSDU whose
+                // first/subsequent subframe DA spoofs the RFC 1042 SNAP header prefix.
+                if da == FRAGATTACKS_RFC1042_DA {
+                    return;
+                }
+                let sub_len = u16::from_be_bytes([plain[pos + 12], plain[pos + 13]]) as usize;
+                let body_start = pos + 14;
+                if sub_len > plain_len - body_start {
+                    break;
+                }
+                let body_end = body_start + sub_len;
+                let pad = (4 - ((14 + sub_len) & 3)) & 3;
+                let next_pos = if body_end == plain_len {
+                    plain_len
+                } else {
+                    (body_end + pad).min(plain_len)
+                };
+
+                if sa != hdr.addr2 || sub_len < 8 || (sub_len - 8) > AP_MAX_PAYLOAD_LEN {
+                    pos = next_pos;
+                    continue;
+                }
+                let mut sb = BufReader::new(&plain[body_start..body_end]);
+                let Ok(llc) = LlcSnap::parse(&mut sb) else {
+                    pos = next_pos;
+                    continue;
+                };
+                if llc.ethertype == ETHERTYPE_PAE {
+                    pos = next_pos;
+                    continue;
+                }
+                let sub_payload = sb.remaining_slice();
+                eth[0..6].copy_from_slice(&da);
+                eth[6..12].copy_from_slice(&sa);
+                eth[12..14].copy_from_slice(&llc.ethertype.to_be_bytes());
+                eth[14..14 + sub_payload.len()].copy_from_slice(sub_payload);
+                (da, sa, llc.ethertype, sub_payload.len(), next_pos)
+            };
+            self.forward_delivered_eth(
+                idx,
+                da,
+                sa,
+                ethertype,
+                &eth[..14 + msdu_len],
+                now_us,
+                io,
+                rates,
+                ba,
+                ampdu_tx,
+            );
+            pos = next_pos;
+        }
     }
 
-    fn handle_ba_action(&mut self, hdr: &MacHeader, body: &[u8], now_us: i64, io: &mut IO, ba: &mut BaSessionTable) {
+    fn handle_ba_action<B: MacBackendIo>(&mut self, hdr: &MacHeader, body: &[u8], now_us: i64, io: &mut B, ba: &mut BaSessionTable) {
         let Some(idx) = self.find_client_idx(&hdr.addr2) else {
             return;
         };
@@ -1631,7 +2161,28 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 timeout,
                 starting_seq_ctrl,
             } => {
-                let (_, _, tid, win_size) = decode_ba_param_set(ba_param_set);
+                let (_, immediate_ba, tid, win_size) = decode_ba_param_set(ba_param_set);
+                if !self.cfg.ampdu_enabled {
+                    // Decline incoming ADDBA when A-MPDU aggregation is disabled so the
+                    // client uses HT single-MPDU SIFS Auto-ACK without arming HW RX BA.
+                    let seq = self.clients[idx].next_mgmt_seq();
+                    let resp_act = BlockAckAction::AddbaResp {
+                        dialog_token,
+                        status_code: crate::ampdu::BA_STATUS_DECLINED,
+                        ba_param_set: encode_ba_param_set(false, immediate_ba, tid, 0),
+                        timeout: 0,
+                    };
+                    let mut plain = [0u8; 64];
+                    if let Ok(len) = {
+                        let mut w = BufWriter::new(&mut plain);
+                        resp_act
+                            .build(&mut w, hdr.addr2, self.cfg.own_mac, self.cfg.own_mac, seq)
+                            .map(|()| w.len())
+                    } {
+                        let _ = self.send_mgmt_to_client(idx, &plain[..len], io);
+                    }
+                    return;
+                }
                 let ssn = decode_ssc(starting_seq_ctrl);
                 let resp = ba.handle_addba_request(
                     hdr.addr2,
@@ -1643,7 +2194,13 @@ impl<IO: MacBackendIo> ApCore<IO> {
                     now_us,
                 );
                 if resp.should_setup_hw {
-                    let _ = io.hw_ba_rx_setup(&hdr.addr2, resp.tid, ssn, resp.win_size);
+                    let _ = io.hw_ba_rx_setup_vif(
+                        self.cfg.hw_filter_slot,
+                        &hdr.addr2,
+                        resp.tid,
+                        ssn,
+                        resp.win_size,
+                    );
                 }
                 self.stats.addba_rx = self.stats.addba_rx.saturating_add(1);
                 let seq = self.clients[idx].next_mgmt_seq();
@@ -1674,6 +2231,9 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 ba_param_set,
                 timeout,
             } => {
+                if !self.cfg.ampdu_enabled {
+                    return;
+                }
                 let (_, _, tid, win_size) = decode_ba_param_set(ba_param_set);
                 let _ = ba.handle_addba_response(
                     &hdr.addr2,
@@ -1695,13 +2255,13 @@ impl<IO: MacBackendIo> ApCore<IO> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn on_rx_frame(
+    pub fn on_rx_frame<B: MacBackendIo>(
         &mut self,
         frame: &[u8],
         rx_ctrl: &RxFrameMeta,
         hw_crypto_status: RxCryptoStatus,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
@@ -1723,13 +2283,13 @@ impl<IO: MacBackendIo> ApCore<IO> {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn on_rx_frame_tagged(
+    pub fn on_rx_frame_tagged<B: MacBackendIo>(
         &mut self,
         frame: &[u8],
         rx_ctrl: &RxFrameMeta,
         hw_crypto_status: RxCryptoStatus,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
@@ -1819,6 +2379,21 @@ impl<IO: MacBackendIo> ApCore<IO> {
                         now_us,
                     );
                 }
+                ControlFrame::PsPoll { bssid, ta, .. } if bssid == self.cfg.own_mac => {
+                    if let Some(idx) = self.find_client_idx(&ta) {
+                        self.clients[idx].last_seen_us = now_us;
+                        self.clients[idx].last_rssi = rx_ctrl.rssi;
+                        rates.update_rx_rssi(&ta, rx_ctrl.rssi, now_us);
+                        if self.clients[idx].state == ApClientState::Authorized
+                            && self.ps_pop_and_send_one(idx, now_us, io, rates, ba, ampdu_tx)
+                        {
+                            let _ = ampdu_tx.flush_queue(&ta, 0, io);
+                            while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
+                                let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             return;
@@ -1836,13 +2411,86 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                 return;
             }
-            if hdr.addr1 != self.cfg.own_mac {
+            if hdr.addr1 != self.cfg.own_mac || !hdr.to_ds || hdr.from_ds {
                 return;
             }
+            let mut is_authorized_client = false;
             if let Some(idx) = self.find_client_idx(&hdr.addr2) {
                 self.clients[idx].last_rssi = rx_ctrl.rssi;
                 self.clients[idx].last_seen_us = now_us;
+                let new_ps = (frame[1] & 0x10) != 0;
+                let was_ps = self.clients[idx].ps_mode;
+                if new_ps {
+                    self.clients[idx].last_ps_enter_us = now_us;
+                }
                 rates.update_rx_rssi(&hdr.addr2, rx_ctrl.rssi, now_us);
+                if self.clients[idx].state == ApClientState::Authorized {
+                    is_authorized_client = true;
+                    if new_ps && !was_ps {
+                        let _ = ampdu_tx.flush_queue(&hdr.addr2, 0, io);
+                        while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
+                            let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
+                        }
+                        self.clients[idx].ps_mode = true;
+                    } else if !new_ps && (was_ps || self.ps_queued_count(idx) > 0) {
+                        self.clients[idx].ps_mode = false;
+                        self.ps_drain_all_for_client(idx, now_us, io, rates, ba, ampdu_tx);
+                    } else {
+                        self.clients[idx].ps_mode = new_ps;
+                    }
+                } else {
+                    self.clients[idx].ps_mode = new_ps;
+                }
+            }
+
+            if hdr.subtype == FC_STYPE_NULLFUNC {
+                return;
+            }
+            if hdr.subtype == FC_STYPE_QOS_NULL {
+                // Advance the RX Block Ack window past authorised QoS Null frames so
+                // PM=1/PM=0 sequence increments never leave a phantom reorder gap.
+                if is_authorized_client {
+                    let tid = hdr.qos_ctrl.map_or(0, |q| (q & QOS_TID_MASK) as u8);
+                    if ba.rx_state(&hdr.addr2, tid) == RxBaState::Established {
+                        let mut out_cnt = 0usize;
+                        let _ = ba.note_qos_null_seq(
+                            &hdr.addr2,
+                            tid,
+                            hdr.seq_num,
+                            now_us,
+                            |_seq, mpdu| {
+                                if out_cnt < scratch.mpdus.len() && mpdu.len() <= MAX_AMPDU_FRAME_LEN
+                                {
+                                    scratch.mpdus[out_cnt].0[..mpdu.len()].copy_from_slice(mpdu);
+                                    scratch.mpdus[out_cnt].1 = mpdu.len() as u16;
+                                    out_cnt += 1;
+                                }
+                            },
+                        );
+                        for idx in 0..out_cnt {
+                            let mlen = scratch.mpdus[idx].1 as usize;
+                            if mlen > 1 {
+                                let st = match scratch.mpdus[idx].0[0] & 0x03 {
+                                    1 => RxCryptoStatus::HwOk,
+                                    2 => RxCryptoStatus::HwKeyMiss,
+                                    _ => RxCryptoStatus::None,
+                                };
+                                self.deliver_data_mpdu(
+                                    &scratch.mpdus[idx].0[1..mlen],
+                                    st,
+                                    now_us,
+                                    io,
+                                    rates,
+                                    ba,
+                                    ampdu_tx,
+                                );
+                                self.stats.ba_rx_reordered =
+                                    self.stats.ba_rx_reordered.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                return;
             }
 
             let tid = hdr.qos_ctrl.map_or(0, |q| (q & QOS_TID_MASK) as u8);
@@ -2024,11 +2672,11 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
     }
 
-    pub fn on_tx_ethernet(
+    pub fn on_tx_ethernet<B: MacBackendIo>(
         &mut self,
         eth_frame: &[u8],
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
@@ -2058,21 +2706,42 @@ impl<IO: MacBackendIo> ApCore<IO> {
     }
 
     pub fn on_tx_status(&mut self, status: &TxOutcome, now_us: i64, rates: &mut PeerRateTable) {
-        if self.active && self.find_client_idx(&status.peer_mac).is_some() {
+        if !self.active {
+            return;
+        }
+        if let Some(idx) = self.find_client_idx(&status.peer_mac) {
+            // Skip un-ACKed status updates while the client is dozing or within 30 ms
+            // of entering PM=1 so frames already armed in HW TX slots right as the
+            // station went to sleep never poison Minstrel rate selection.
+            if !status.acked
+                && (self.clients[idx].ps_mode
+                    || (self.clients[idx].last_ps_enter_us != 0
+                        && now_us.saturating_sub(self.clients[idx].last_ps_enter_us)
+                            < PS_RACE_GUARD_US))
+            {
+                return;
+            }
             let _ = rates.record_tx_outcome(status, now_us);
         }
     }
 
-    pub fn tick(
+    pub fn tick<B: MacBackendIo>(
         &mut self,
         now_us: i64,
-        io: &mut IO,
+        io: &mut B,
         rates: &mut PeerRateTable,
         ba: &mut BaSessionTable,
         ampdu_tx: &mut TxAmpduCollector,
     ) {
         if !self.active {
             return;
+        }
+
+        for slot in &mut self.ps_pool {
+            if slot.in_use && now_us.saturating_sub(slot.queued_us) > PS_QUEUE_EXPIRE_US {
+                slot.in_use = false;
+                slot.len = 0;
+            }
         }
 
         if now_us >= self.next_beacon_us {
@@ -2098,6 +2767,12 @@ impl<IO: MacBackendIo> ApCore<IO> {
                     ampdu_tx,
                 );
                 continue;
+            }
+            if self.clients[idx].state == ApClientState::Authorized
+                && !self.clients[idx].ps_mode
+                && self.ps_queued_count(idx) > 0
+            {
+                self.ps_drain_all_for_client(idx, now_us, io, rates, ba, ampdu_tx);
             }
             if self.clients[idx].state == ApClientState::Associated
                 && self.cfg.auth_mode != AuthMode::Open
@@ -2297,6 +2972,7 @@ mod tests {
         rate: u32,
         flags: u8,
         crypto_key_slot: u8,
+        tx_retries_limit: u8,
     }
 
     struct SimIo {
@@ -2310,7 +2986,9 @@ mod tests {
         iface_up: bool,
         seed: u64,
         allow_hw_crypto: bool,
+        fail_tx_80211: bool,
         ampdu_batches: u32,
+        last_ba_rx_vif: Option<u8>,
     }
 
     impl SimIo {
@@ -2326,7 +3004,9 @@ mod tests {
                 iface_up: false,
                 seed,
                 allow_hw_crypto: true,
+                fail_tx_80211: false,
                 ampdu_batches: 0,
+                last_ba_rx_vif: None,
             }
         }
     }
@@ -2344,11 +3024,15 @@ mod tests {
             Ok(())
         }
         fn tx_80211(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+            if self.fail_tx_80211 {
+                return Err(());
+            }
             self.tx_queue.push(SimTx {
                 payload: req.payload.to_vec(),
                 rate: req.rate,
                 flags: req.flags,
                 crypto_key_slot: req.crypto_key_slot,
+                tx_retries_limit: req.tx_retries_limit,
             });
             Ok(())
         }
@@ -2368,6 +3052,7 @@ mod tests {
                     rate,
                     flags,
                     crypto_key_slot,
+                    tx_retries_limit: req.tx_retries_limit,
                 });
             }
             Ok(())
@@ -2398,6 +3083,10 @@ mod tests {
             self.hw_keys[slot as usize] = None;
         }
         fn hw_ba_rx_setup(&mut self, _: &MacAddr, _: u8, _: u16, _: u8) -> bool { true }
+        fn hw_ba_rx_setup_vif(&mut self, if_idx: u8, _: &MacAddr, _: u8, _: u16, _: u8) -> bool {
+            self.last_ba_rx_vif = Some(if_idx);
+            true
+        }
         fn hw_ba_rx_teardown(&mut self, _: &MacAddr, _: u8) {}
         fn get_iface_mac(&self, _: sys::rs_mac_interface_type_t) -> MacAddr { self.own_mac }
         fn post_wifi_event(&mut self, id: i32, data: &[u8]) {
@@ -2690,5 +3379,738 @@ mod tests {
         deliver_air(&mut dummy, &mut ap, &mut ap_io, &mut stas, &mut sta_ios, t + 2_500);
         assert_eq!(sta_ios[0].rx_eth.len(), 1);
         assert_eq!(sta_ios[0].rx_eth[0], bcast);
+    }
+
+    #[test]
+    fn replay_window_allows_ooo_and_drops_duplicates_and_stale() {
+        let mut w = ReplayWindow::new();
+        assert!(w.check(10).is_ok());
+        w.commit(10);
+        // Duplicate rejected
+        assert_eq!(w.check(10), Err(CryptoError::Replay));
+        // Jump ahead to 20, then accept out-of-order 15 and 11
+        assert!(w.check(20).is_ok());
+        w.commit(20);
+        assert!(w.check(15).is_ok());
+        w.commit(15);
+        assert_eq!(w.check(15), Err(CryptoError::Replay));
+        assert!(w.check(11).is_ok());
+        w.commit(11);
+        // Already-seen 10 rejected
+        assert_eq!(w.check(10), Err(CryptoError::Replay));
+        // Boundary: 20 - 63 is still valid; jump to 100 invalidates 36
+        w.commit(100);
+        assert!(w.check(37).is_ok());
+        assert_eq!(w.check(36), Err(CryptoError::Replay));
+    }
+
+    #[test]
+    fn ap_deliver_data_mpdu_handles_ooo_duplicate_and_bad_mic() {
+        let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x01];
+        let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x01];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.auth_mode = AuthMode::Wpa2Psk;
+        cfg.hw_crypto_enabled = false;
+
+        let mut ap = ApNode::new(cfg);
+        let mut io = SimIo::new(ap_mac, 42);
+        ap.core.active = true;
+
+        let tk = Key16::new([0x11; 16]);
+        let mut ptk = Ptk::zeroed();
+        ptk.tk = tk.clone();
+        ap.core.clients[0].in_use = true;
+        ap.core.clients[0].mac = sta_mac;
+        ap.core.clients[0].aid = 1;
+        ap.core.clients[0].state = ApClientState::Authorized;
+        ap.core.clients[0].ptk = Some(ptk);
+
+        let build_enc = |pn: u64, seq: u16| -> std::vec::Vec<u8> {
+            let mut hdr = MacHeader::data_3addr(Some(0), true, false, ap_mac, sta_mac, ap_mac, seq);
+            hdr.protected_frame = true;
+            let mut hbuf = [0u8; 32];
+            let hlen = {
+                let mut hw = BufWriter::new(&mut hbuf);
+                hdr.write(&mut hw).unwrap();
+                hw.len()
+            };
+            let mut body = [0u8; 32];
+            let blen = {
+                let mut bw = BufWriter::new(&mut body);
+                (LlcSnap { ethertype: 0x0800 }).write(&mut bw).unwrap();
+                bw.write_bytes(b"hello").unwrap();
+                bw.len()
+            };
+            let mut enc = [0u8; 128];
+            let elen = ccmp_encrypt_frame(&tk, pn, 0, &hbuf[..hlen], &body[..blen], &mut enc).unwrap();
+            enc[..elen].to_vec()
+        };
+
+        let meta = rx_meta(11);
+        // Deliver PN=10 first, then out-of-order PN=9 -> both delivered, 0 decrypt errors.
+        let f10 = build_enc(10, 10);
+        let f9 = build_enc(9, 9);
+        ap.on_rx_frame(&f10, &meta, RxCryptoStatus::None, 1_000, &mut io);
+        ap.on_rx_frame(&f9, &meta, RxCryptoStatus::None, 1_100, &mut io);
+        assert_eq!(io.rx_eth.len(), 2);
+        assert_eq!(ap.core.stats.rx_decrypt_errors, 0);
+
+        // Duplicate retry of PN=10 -> silently dropped, 0 decrypt errors.
+        ap.on_rx_frame(&f10, &meta, RxCryptoStatus::None, 1_200, &mut io);
+        assert_eq!(io.rx_eth.len(), 2);
+        assert_eq!(ap.core.stats.rx_decrypt_errors, 0);
+
+        // Forged MIC on PN=11 -> rejected, rx_decrypt_errors == 1, window NOT poisoned.
+        let mut f11_bad = build_enc(11, 11);
+        let last = f11_bad.len() - 1;
+        f11_bad[last] ^= 0xff;
+        ap.on_rx_frame(&f11_bad, &meta, RxCryptoStatus::None, 1_300, &mut io);
+        assert_eq!(io.rx_eth.len(), 2);
+        assert_eq!(ap.core.stats.rx_decrypt_errors, 1);
+
+        // Authentic PN=11 still accepted afterward.
+        let f11_ok = build_enc(11, 11);
+        ap.on_rx_frame(&f11_ok, &meta, RxCryptoStatus::None, 1_400, &mut io);
+        assert_eq!(io.rx_eth.len(), 3);
+        assert_eq!(ap.core.stats.rx_decrypt_errors, 1);
+    }
+
+    #[test]
+    fn ap_tracks_ps_mode_from_null_and_qos_null_frames() {
+        let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x02];
+        let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x02];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.auth_mode = AuthMode::Open;
+
+        let mut ap = ApNode::new(cfg);
+        let mut io = SimIo::new(ap_mac, 7);
+        ap.core.active = true;
+        ap.core.clients[0].in_use = true;
+        ap.core.clients[0].mac = sta_mac;
+        ap.core.clients[0].aid = 1;
+        ap.core.clients[0].state = ApClientState::Authorized;
+
+        let make_null = |subtype: u8, pm: bool| -> std::vec::Vec<u8> {
+            let mut f = std::vec![0u8; if subtype == FC_STYPE_QOS_NULL { 26 } else { 24 }];
+            f[0] = (FC_TYPE_DATA << 2) | (subtype << 4);
+            f[1] = 0x01 | if pm { 0x10 } else { 0x00 }; // ToDS=1, PM
+            f[4..10].copy_from_slice(&ap_mac);
+            f[10..16].copy_from_slice(&sta_mac);
+            f[16..22].copy_from_slice(&ap_mac);
+            f
+        };
+
+        let meta = rx_meta(11);
+        let qnull_sleep = make_null(FC_STYPE_QOS_NULL, true);
+        ap.on_rx_frame(&qnull_sleep, &meta, RxCryptoStatus::None, 5_000, &mut io);
+        assert!(ap.core.clients[0].ps_mode);
+        assert_eq!(ap.core.clients[0].last_seen_us, 5_000);
+
+        let null_wake = make_null(FC_STYPE_NULLFUNC, false);
+        ap.on_rx_frame(&null_wake, &meta, RxCryptoStatus::None, 6_000, &mut io);
+        assert!(!ap.core.clients[0].ps_mode);
+        assert_eq!(ap.core.clients[0].last_seen_us, 6_000);
+        assert_eq!(ap.core.stats.rx_decrypt_errors, 0);
+    }
+
+    #[test]
+    fn ap_ps_queue_tim_pvb_ps_poll_more_data_wake_fifo_and_vif_ba() {
+        let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x09];
+        let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x09];
+        let src_mac = [0x02, 0x70, 0x00, 0x00, 0x00, 0x01];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.hw_filter_slot = 1; // SoftAP VIF slot in MeshAp / ApSta
+        cfg.auth_mode = AuthMode::Open;
+        cfg.ssid[..7].copy_from_slice(b"ps-test");
+        cfg.ssid_len = 7;
+
+        let mut ap = ApNode::new(cfg);
+        let mut io = SimIo::new(ap_mac, 19);
+        assert!(ap.start(1_000, &mut io));
+        io.tx_queue.clear();
+
+        // Authorize client at slot 2 -> AID = 3.
+        ap.core.clients[2].in_use = true;
+        ap.core.clients[2].mac = sta_mac;
+        ap.core.clients[2].aid = 3;
+        ap.core.clients[2].state = ApClientState::Authorized;
+        ap.rates.upsert_peer(
+            &sta_mac,
+            PeerRateCaps {
+                ht_capable: true,
+                ht40_capable: false,
+                sgi_20: true,
+                sgi_40: false,
+            },
+            -40,
+            false,
+            1_000,
+        );
+
+        let meta = rx_meta(1);
+
+        // Verify ADDBA Request uses hw_ba_rx_setup_vif with cfg.hw_filter_slot = 1.
+        let mut addba_buf = [0u8; 64];
+        let addba_len = {
+            let mut w = BufWriter::new(&mut addba_buf);
+            BlockAckAction::AddbaReq {
+                dialog_token: 1,
+                ba_param_set: encode_ba_param_set(false, true, 0, 8),
+                timeout: 0,
+                starting_seq_ctrl: encode_ssc(0),
+            }
+            .build(&mut w, ap_mac, sta_mac, ap_mac, 1)
+            .unwrap();
+            w.len()
+        };
+        ap.on_rx_frame(&addba_buf[..addba_len], &meta, RxCryptoStatus::None, 1_500, &mut io);
+        assert_eq!(io.last_ba_rx_vif, Some(1));
+        io.tx_queue.clear();
+
+        let make_null = |pm: bool| -> std::vec::Vec<u8> {
+            let mut f = std::vec![0u8; 26];
+            f[0] = (FC_TYPE_DATA << 2) | (FC_STYPE_QOS_NULL << 4);
+            f[1] = 0x01 | if pm { 0x10 } else { 0x00 };
+            f[4..10].copy_from_slice(&ap_mac);
+            f[10..16].copy_from_slice(&sta_mac);
+            f[16..22].copy_from_slice(&ap_mac);
+            f
+        };
+
+        // (a) STA enters PM=1 -> unicast frames are buffered (not transmitted) and TIM AID bit 3 is set.
+        ap.on_rx_frame(&make_null(true), &meta, RxCryptoStatus::None, 2_000, &mut io);
+        assert!(ap.core.clients[2].ps_mode);
+
+        // Unacked TX status while ps_mode == true must not penalise Minstrel rate control.
+        let rate_before = ap.rates.select_rate(&sta_mac, 2_100).phy_rate;
+        for _ in 0..8 {
+            ap.on_tx_status(
+                &TxOutcome {
+                    peer_mac: sta_mac,
+                    rate: rate_before,
+                    flags: 0,
+                    retry_count: 12,
+                    acked: false,
+                    tx_ctx: 0,
+                },
+                2_100,
+            );
+        }
+        assert_eq!(ap.rates.select_rate(&sta_mac, 2_200).phy_rate, rate_before);
+
+        let f1 = make_eth(sta_mac, src_mac, b"pkt-1");
+        let f2 = make_eth(sta_mac, src_mac, b"pkt-2");
+        assert!(ap.on_tx_ethernet(&f1, 2_500, &mut io));
+        assert!(ap.on_tx_ethernet(&f2, 2_600, &mut io));
+        assert!(io.tx_queue.is_empty());
+
+        let tim = ap.core.build_tim_ie();
+        assert!(tim.aid_is_set(3));
+        assert!(!tim.aid_is_set(1));
+
+        // (b) PS-Poll #1 drains pkt-1 with MoreData=1; PS-Poll #2 drains pkt-2 with MoreData=0.
+        let mut psp_buf = [0u8; 32];
+        let psp_len = {
+            let mut w = BufWriter::new(&mut psp_buf);
+            ControlFrame::ps_poll(3, ap_mac, sta_mac).write(&mut w).unwrap();
+            w.len()
+        };
+
+        ap.on_rx_frame(&psp_buf[..psp_len], &meta, RxCryptoStatus::None, 3_000, &mut io);
+        assert_eq!(io.tx_queue.len(), 1);
+        let tx1 = io.tx_queue.remove(0);
+        let (hdr1, hlen1) = MacHeader::parse(&tx1.payload).unwrap();
+        assert!(hdr1.more_data);
+        assert_eq!(&tx1.payload[hlen1 + 8..], b"pkt-1");
+        assert!(ap.core.clients[2].ps_mode);
+        assert!(ap.core.build_tim_ie().aid_is_set(3));
+
+        ap.on_rx_frame(&psp_buf[..psp_len], &meta, RxCryptoStatus::None, 3_500, &mut io);
+        assert_eq!(io.tx_queue.len(), 1);
+        let tx2 = io.tx_queue.remove(0);
+        let (hdr2, hlen2) = MacHeader::parse(&tx2.payload).unwrap();
+        assert!(!hdr2.more_data);
+        assert_eq!(&tx2.payload[hlen2 + 8..], b"pkt-2");
+        assert!(!ap.core.build_tim_ie().aid_is_set(3));
+
+        // (c) Buffer 3 frames while PM=1, then wake with PM=0 -> drains all 3 in FIFO order.
+        for label in [b"wake-A".as_slice(), b"wake-B".as_slice(), b"wake-C".as_slice()] {
+            let eth = make_eth(sta_mac, src_mac, label);
+            assert!(ap.on_tx_ethernet(&eth, 4_000, &mut io));
+        }
+        assert!(io.tx_queue.is_empty());
+        assert!(ap.core.build_tim_ie().aid_is_set(3));
+
+        ap.on_rx_frame(&make_null(false), &meta, RxCryptoStatus::None, 4_500, &mut io);
+        assert!(!ap.core.clients[2].ps_mode);
+        assert!(!ap.core.build_tim_ie().aid_is_set(3));
+        assert_eq!(io.tx_queue.len(), 3);
+
+        let (wh0, whl0) = MacHeader::parse(&io.tx_queue[0].payload).unwrap();
+        let (wh1, whl1) = MacHeader::parse(&io.tx_queue[1].payload).unwrap();
+        let (wh2, whl2) = MacHeader::parse(&io.tx_queue[2].payload).unwrap();
+        assert!(wh0.more_data);
+        assert!(wh1.more_data);
+        assert!(!wh2.more_data);
+        assert_eq!(&io.tx_queue[0].payload[whl0 + 8..], b"wake-A");
+        assert_eq!(&io.tx_queue[1].payload[whl1 + 8..], b"wake-B");
+        assert_eq!(&io.tx_queue[2].payload[whl2 + 8..], b"wake-C");
+    }
+
+    #[test]
+    fn ap_qos_null_at_win_start_prevents_rx_ba_reorder_stall() {
+        let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x0A];
+        let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x0A];
+        let dst_mac = [0x02, 0x70, 0x00, 0x00, 0x00, 0x0A];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.auth_mode = AuthMode::Open;
+        cfg.ssid[..8].copy_from_slice(b"qos-null");
+        cfg.ssid_len = 8;
+
+        let mut ap = ApNode::new(cfg);
+        let mut io = SimIo::new(ap_mac, 77);
+        assert!(ap.start(1_000, &mut io));
+        ap.core.clients[0].in_use = true;
+        ap.core.clients[0].mac = sta_mac;
+        ap.core.clients[0].aid = 1;
+        ap.core.clients[0].state = ApClientState::Authorized;
+
+        // Establish RX BA session on TID 0 starting at SSN = 50.
+        ap.ba.handle_addba_request(sta_mac, 0, 1, 50, 8, 0, 1_500);
+        assert_eq!(ap.ba.rx_win_start(&sta_mac, 0), Some(50));
+
+        let meta = rx_meta(1);
+
+        // Phone sends QoS Null (PM=1 -> PM=0) at seq = 50 (win_start), TID = 0.
+        let mut qnull = [0u8; 26];
+        qnull[0] = (FC_TYPE_DATA << 2) | (FC_STYPE_QOS_NULL << 4);
+        qnull[1] = 0x01; // ToDS=1, PM=0
+        qnull[4..10].copy_from_slice(&ap_mac);
+        qnull[10..16].copy_from_slice(&sta_mac);
+        qnull[16..22].copy_from_slice(&ap_mac);
+        let sc_50 = 50u16 << 4;
+        qnull[22..24].copy_from_slice(&sc_50.to_le_bytes());
+        ap.on_rx_frame(&qnull, &meta, RxCryptoStatus::None, 2_000, &mut io);
+        assert_eq!(ap.ba.rx_win_start(&sta_mac, 0), Some(51));
+
+        // Phone immediately sends QoS Data at seq = 51 -> must deliver to netif immediately!
+        let mut data_buf = [0u8; 64];
+        let data_len = {
+            let mut w = BufWriter::new(&mut data_buf);
+            let hdr = MacHeader::data_3addr(Some(0), true, false, ap_mac, sta_mac, dst_mac, 51);
+            hdr.write(&mut w).unwrap();
+            (LlcSnap { ethertype: 0x0800 }).write(&mut w).unwrap();
+            w.write_bytes(b"post-qnull").unwrap();
+            w.len()
+        };
+        ap.on_rx_frame(&data_buf[..data_len], &meta, RxCryptoStatus::None, 2_100, &mut io);
+        assert_eq!(io.rx_eth.len(), 1);
+        assert_eq!(&io.rx_eth[0][14..], b"post-qnull");
+        assert_eq!(ap.ba.rx_win_start(&sta_mac, 0), Some(52));
+        assert_eq!(ap.ba.rx_pool_used(), 0);
+    }
+
+    #[test]
+    fn ap_ampdu_disabled_declines_addba_without_installing_ba_or_hw_rx_ba() {
+        let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x0B];
+        let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x0B];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.hw_filter_slot = 1;
+        cfg.auth_mode = AuthMode::Open;
+        cfg.ht_enabled = true;
+        cfg.ampdu_enabled = false;
+        cfg.ssid[..9].copy_from_slice(b"no-ampdu!");
+        cfg.ssid_len = 9;
+
+        let mut ap = ApNode::new(cfg);
+        let mut io = SimIo::new(ap_mac, 88);
+        assert!(ap.start(1_000, &mut io));
+        io.tx_queue.clear();
+
+        // Authorize an HT-capable client: must NOT initiate outgoing ADDBA when ampdu_enabled == false.
+        ap.core.clients[0].in_use = true;
+        ap.core.clients[0].mac = sta_mac;
+        ap.core.clients[0].aid = 1;
+        ap.core.clients[0].rate_caps = PeerRateCaps {
+            ht_capable: true,
+            ht40_capable: false,
+            sgi_20: true,
+            sgi_40: false,
+        };
+        ap.core
+            .authorize_client(0, 1_200, &mut io, &mut ap.rates, &mut ap.ba);
+        assert_eq!(ap.core.stats.addba_tx, 0);
+        assert!(io.tx_queue.is_empty());
+
+        // Incoming ADDBA Request must be declined (status 37) without calling hw_ba_rx_setup_vif.
+        let mut addba_buf = [0u8; 64];
+        let addba_len = {
+            let mut w = BufWriter::new(&mut addba_buf);
+            BlockAckAction::AddbaReq {
+                dialog_token: 9,
+                ba_param_set: encode_ba_param_set(false, true, 0, 8),
+                timeout: 0,
+                starting_seq_ctrl: encode_ssc(0),
+            }
+            .build(&mut w, ap_mac, sta_mac, ap_mac, 1)
+            .unwrap();
+            w.len()
+        };
+        ap.on_rx_frame(
+            &addba_buf[..addba_len],
+            &rx_meta(1),
+            RxCryptoStatus::None,
+            1_500,
+            &mut io,
+        );
+        assert_eq!(io.last_ba_rx_vif, None);
+        assert_eq!(ap.ba.rx_state(&sta_mac, 0), RxBaState::Idle);
+        assert_eq!(io.tx_queue.len(), 1);
+        let (_, hlen) = MacHeader::parse(&io.tx_queue[0].payload).unwrap();
+        match BlockAckAction::parse_body(&io.tx_queue[0].payload[hlen..]).unwrap() {
+            BlockAckAction::AddbaResp {
+                dialog_token,
+                status_code,
+                ..
+            } => {
+                assert_eq!(dialog_token, 9);
+                assert_eq!(status_code, crate::ampdu::BA_STATUS_DECLINED);
+            }
+            other => panic!("expected AddbaResp, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn ap_ccmp_amsdu_unpacks_two_large_subframes_and_blocks_fragattacks_da() {
+        let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x0C];
+        let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x0C];
+        let gw_mac = [0x02, 0x70, 0x00, 0x00, 0x00, 0x01];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.auth_mode = AuthMode::Wpa2Psk;
+        cfg.hw_crypto_enabled = false;
+
+        let mut ap = ApNode::new(cfg);
+        let mut io = SimIo::new(ap_mac, 123);
+        ap.core.active = true;
+
+        let tk = Key16::new([0x42; 16]);
+        let mut ptk = Ptk::zeroed();
+        ptk.tk = tk.clone();
+        ap.core.clients[0].in_use = true;
+        ap.core.clients[0].mac = sta_mac;
+        ap.core.clients[0].aid = 1;
+        ap.core.clients[0].state = ApClientState::Authorized;
+        ap.core.clients[0].ptk = Some(ptk);
+
+        let append_subframe =
+            |out: &mut std::vec::Vec<u8>, da: MacAddr, sa: MacAddr, payload: &[u8], with_pad: bool| {
+                let sub_len = (8 + payload.len()) as u16;
+                out.extend_from_slice(&da);
+                out.extend_from_slice(&sa);
+                out.extend_from_slice(&sub_len.to_be_bytes());
+                let mut llc = [0u8; 8];
+                let mut lw = BufWriter::new(&mut llc);
+                (LlcSnap { ethertype: 0x0800 }).write(&mut lw).unwrap();
+                out.extend_from_slice(&llc);
+                out.extend_from_slice(payload);
+                if with_pad {
+                    let pad = (4 - ((14 + sub_len as usize) & 3)) & 3;
+                    out.resize(out.len() + pad, 0);
+                }
+            };
+
+        let build_amsdu_mpdu = |pn: u64, seq: u16, amsdu_body: &[u8]| -> std::vec::Vec<u8> {
+            let mut hdr = MacHeader::data_3addr(Some(0), true, false, ap_mac, sta_mac, ap_mac, seq);
+            hdr.qos_ctrl = Some(QOS_AMSDU_PRESENT);
+            hdr.protected_frame = true;
+            let mut hbuf = [0u8; 32];
+            let hlen = {
+                let mut hw = BufWriter::new(&mut hbuf);
+                hdr.write(&mut hw).unwrap();
+                hw.len()
+            };
+            let mut enc = std::vec![0u8; hlen + 8 + amsdu_body.len() + 8];
+            let elen = ccmp_encrypt_frame(&tk, pn, 0, &hbuf[..hlen], amsdu_body, &mut enc).unwrap();
+            enc.truncate(elen);
+            enc
+        };
+
+        // 1) Valid 2 x 1460 B TCP-segment A-MSDU (~2964 B plaintext) decrypts into ApCore.rx_plain_buf
+        // and delivers both Ethernet frames cleanly.
+        let seg1 = [0xA1u8; 1460];
+        let seg2 = [0xB2u8; 1460];
+        let mut amsdu_ok = std::vec::Vec::new();
+        append_subframe(&mut amsdu_ok, gw_mac, sta_mac, &seg1, true);
+        append_subframe(&mut amsdu_ok, gw_mac, sta_mac, &seg2, false);
+        let mpdu_ok = build_amsdu_mpdu(1, 1, &amsdu_ok);
+
+        let meta = rx_meta(11);
+        ap.on_rx_frame(&mpdu_ok, &meta, RxCryptoStatus::None, 2_000, &mut io);
+        assert_eq!(ap.core.stats.rx_decrypt_errors, 0);
+        assert_eq!(ap.core.stats.rx_data, 2);
+        assert_eq!(io.rx_eth.len(), 2);
+        assert_eq!(&io.rx_eth[0][0..6], &gw_mac);
+        assert_eq!(&io.rx_eth[0][6..12], &sta_mac);
+        assert_eq!(&io.rx_eth[0][14..], &seg1);
+        assert_eq!(&io.rx_eth[1][14..], &seg2);
+
+        // 2) CVE-2020-24588 FragAttacks check: A-MSDU with DA == aa:aa:03:00:00:00 must be dropped.
+        let mut amsdu_frag = std::vec::Vec::new();
+        append_subframe(
+            &mut amsdu_frag,
+            FRAGATTACKS_RFC1042_DA,
+            sta_mac,
+            b"spoofed",
+            true,
+        );
+        append_subframe(&mut amsdu_frag, gw_mac, sta_mac, b"after-spoof", false);
+        let mpdu_frag = build_amsdu_mpdu(2, 2, &amsdu_frag);
+        ap.on_rx_frame(&mpdu_frag, &meta, RxCryptoStatus::None, 3_000, &mut io);
+        assert_eq!(io.rx_eth.len(), 2);
+        assert_eq!(ap.core.stats.rx_data, 2);
+    }
+
+    #[test]
+    fn ap_ps_pool_64_tail_drop_retains_on_tx_backpressure_and_paces_drain_across_ticks() {
+        let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x0D];
+        let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x0D];
+        let src_mac = [0x02, 0x70, 0x00, 0x00, 0x00, 0x0D];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.auth_mode = AuthMode::Open;
+        cfg.ampdu_enabled = false;
+        cfg.beacon_interval_tu = 1000;
+        cfg.ssid[..8].copy_from_slice(b"ps-paced");
+        cfg.ssid_len = 8;
+
+        // Allocate zeroed ApNode directly on the heap to avoid large stack frames in host tests.
+        let mut ap: std::boxed::Box<ApNode<SimIo>> = unsafe {
+            let layout = std::alloc::Layout::new::<ApNode<SimIo>>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut ApNode<SimIo>;
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        };
+        ap.init(cfg, 0);
+        let mut io = SimIo::new(ap_mac, 55);
+        assert!(ap.start(1_000, &mut io));
+        ap.core.next_beacon_us = 10_000_000;
+        io.tx_queue.clear();
+
+        ap.core.clients[0].in_use = true;
+        ap.core.clients[0].mac = sta_mac;
+        ap.core.clients[0].aid = 1;
+        ap.core.clients[0].state = ApClientState::Authorized;
+        ap.rates.upsert_peer(
+            &sta_mac,
+            PeerRateCaps {
+                ht_capable: true,
+                ht40_capable: false,
+                sgi_20: true,
+                sgi_40: false,
+            },
+            -45,
+            false,
+            1_000,
+        );
+
+        let meta = rx_meta(11);
+        let make_null = |pm: bool| -> std::vec::Vec<u8> {
+            let mut f = std::vec![0u8; 26];
+            f[0] = (FC_TYPE_DATA << 2) | (FC_STYPE_QOS_NULL << 4);
+            f[1] = 0x01 | if pm { 0x10 } else { 0x00 };
+            f[4..10].copy_from_slice(&ap_mac);
+            f[10..16].copy_from_slice(&sta_mac);
+            f[16..22].copy_from_slice(&ap_mac);
+            f
+        };
+
+        // Enter PM=1 at t = 10_000 us -> records last_ps_enter_us = 10_000.
+        ap.on_rx_frame(&make_null(true), &meta, RxCryptoStatus::None, 10_000, &mut io);
+        assert!(ap.core.clients[0].ps_mode);
+        assert_eq!(ap.core.clients[0].last_ps_enter_us, 10_000);
+
+        // Enqueue 64 frames -> all 64 succeed; 65th tail-drops without overwriting packet 0!
+        for i in 0..PS_POOL_SIZE {
+            let eth = make_eth(sta_mac, src_mac, &[i as u8; 8]);
+            assert!(ap.on_tx_ethernet(&eth, 11_000 + i as i64, &mut io));
+        }
+        assert_eq!(ap.core.ps_queued_count(0), 64);
+        let overflow = make_eth(sta_mac, src_mac, &[0xFE; 8]);
+        assert!(!ap.on_tx_ethernet(&overflow, 12_000, &mut io));
+        assert_eq!(ap.core.ps_queued_count(0), 64);
+
+        // Simulate transient HW TX slot backpressure (`tx_80211` -> Err):
+        // PS-Poll and PM=0 wake MUST retain all 64 frames in `ps_pool` without deleting them!
+        io.fail_tx_80211 = true;
+        let mut psp_buf = [0u8; 32];
+        let psp_len = {
+            let mut w = BufWriter::new(&mut psp_buf);
+            ControlFrame::ps_poll(1, ap_mac, sta_mac).write(&mut w).unwrap();
+            w.len()
+        };
+        ap.on_rx_frame(&psp_buf[..psp_len], &meta, RxCryptoStatus::None, 13_000, &mut io);
+        assert_eq!(ap.core.ps_queued_count(0), 64);
+
+        // Wake with PM=0 at t = 15_000 while TX is still failing -> ps_mode clears, 0 packets lost!
+        ap.on_rx_frame(&make_null(false), &meta, RxCryptoStatus::None, 15_000, &mut io);
+        assert!(!ap.core.clients[0].ps_mode);
+        assert_eq!(ap.core.ps_queued_count(0), 64);
+
+        // In-flight un-ACKed TX status within 30 ms of last_ps_enter_us (t = 25_000 < 40_000)
+        // must be ignored even after PM=0 wake so Minstrel does not crash.
+        let rate_before = ap.rates.select_rate(&sta_mac, 25_000).phy_rate;
+        for _ in 0..8 {
+            ap.on_tx_status(
+                &TxOutcome {
+                    peer_mac: sta_mac,
+                    rate: rate_before,
+                    flags: 0,
+                    retry_count: 5,
+                    acked: false,
+                    tx_ctx: 0,
+                },
+                25_000,
+            );
+        }
+        assert_eq!(ap.rates.select_rate(&sta_mac, 26_000).phy_rate, rate_before);
+
+        // Clear TX backpressure: each tick drains at most 6 frames in strict FIFO order (0..64).
+        io.fail_tx_80211 = false;
+        let mut t = 30_000i64;
+        ap.tick(t, &mut io);
+        assert_eq!(io.tx_queue.len(), PS_DRAIN_BATCH_LIMIT);
+        assert_eq!(ap.core.ps_queued_count(0), 64 - PS_DRAIN_BATCH_LIMIT);
+
+        while ap.core.ps_queued_count(0) > 0 {
+            t += 1_000;
+            ap.tick(t, &mut io);
+        }
+        assert_eq!(io.tx_queue.len(), 64);
+        for (i, tx) in io.tx_queue.iter().enumerate() {
+            assert_eq!(tx.tx_retries_limit, 10);
+            let (hdr, hlen) = MacHeader::parse(&tx.payload).unwrap();
+            assert_eq!(hdr.more_data, i < 63);
+            assert_eq!(&tx.payload[hlen + 8..], &[i as u8; 8]);
+        }
+    }
+
+    #[test]
+    fn ap_beacon_probe_resp_and_assoc_resp_advertise_wmm_param_ie_with_ht() {
+        let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x0E];
+        let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x0E];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.auth_mode = AuthMode::Open;
+        cfg.ht_enabled = true;
+        cfg.channel = 11;
+        cfg.ssid[..6].copy_from_slice(b"wmm-ap");
+        cfg.ssid_len = 6;
+
+        let mut ap: std::boxed::Box<ApNode<SimIo>> = unsafe {
+            let layout = std::alloc::Layout::new::<ApNode<SimIo>>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut ApNode<SimIo>;
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        };
+        ap.init(cfg, 0);
+        let mut io = SimIo::new(ap_mac, 71);
+        assert!(ap.start(1_000, &mut io));
+
+        let mut expected_wmm_ie = [0u8; 26];
+        expected_wmm_ie[0] = crate::frame::EID_VENDOR_SPECIFIC;
+        expected_wmm_ie[1] = 24;
+        expected_wmm_ie[2..26].copy_from_slice(&crate::frame::WMM_PARAM_OUI_PAYLOAD);
+
+        let has_subslice = |hay: &[u8], needle: &[u8]| -> bool {
+            hay.windows(needle.len()).any(|w| w == needle)
+        };
+
+        // 1) Beacon emitted on tick contains HT Cap, HT Op, and WMM Parameter IE.
+        io.tx_queue.clear();
+        ap.tick(2_000, &mut io);
+        assert_eq!(io.tx_queue.len(), 1);
+        let bcn_raw = &io.tx_queue[0].payload;
+        let (_, bcn_hlen) = MacHeader::parse(bcn_raw).unwrap();
+        let bcn_parsed = BeaconFrame::parse_body(&bcn_raw[bcn_hlen..]).unwrap();
+        assert!(bcn_parsed.ht_cap.is_some());
+        assert!(bcn_parsed.ht_op.is_some());
+        assert!(has_subslice(&bcn_raw[bcn_hlen + 12..], &expected_wmm_ie));
+
+        // 2) Probe Response contains HT Cap, HT Op, and WMM Parameter IE.
+        io.tx_queue.clear();
+        let mut preq_buf = [0u8; 128];
+        let preq_len = {
+            let mut w = BufWriter::new(&mut preq_buf);
+            ProbeReqFrame {
+                ssid: Some(SsidIe::from_bytes(b"wmm-ap").unwrap()),
+                supp_rates: None,
+                ext_rates: None,
+                ht_cap: Some(HtCapIe::esp32_ht20()),
+                mesh_id: None,
+            }
+            .build(&mut w, ap_mac, sta_mac, ap_mac, 1)
+            .unwrap();
+            w.len()
+        };
+        let meta = rx_meta(11);
+        ap.on_rx_frame(&preq_buf[..preq_len], &meta, RxCryptoStatus::None, 3_000, &mut io);
+        assert_eq!(io.tx_queue.len(), 1);
+        let presp_raw = &io.tx_queue[0].payload;
+        let (_, presp_hlen) = MacHeader::parse(presp_raw).unwrap();
+        let presp_parsed = BeaconFrame::parse_body(&presp_raw[presp_hlen..]).unwrap();
+        assert!(presp_parsed.ht_cap.is_some());
+        assert!(presp_parsed.ht_op.is_some());
+        assert!(has_subslice(&presp_raw[presp_hlen + 12..], &expected_wmm_ie));
+
+        // 3) Open Auth + AssocReq -> AssocResp contains HT Cap, HT Op, and WMM Parameter IE.
+        io.tx_queue.clear();
+        let mut auth_buf = [0u8; 64];
+        let auth_len = {
+            let mut w = BufWriter::new(&mut auth_buf);
+            AuthFrame::Open {
+                auth_seq: 1,
+                status_code: 0,
+            }
+            .build(&mut w, ap_mac, sta_mac, ap_mac, 2)
+            .unwrap();
+            w.len()
+        };
+        ap.on_rx_frame(&auth_buf[..auth_len], &meta, RxCryptoStatus::None, 4_000, &mut io);
+        io.tx_queue.clear();
+
+        let mut areq_buf = [0u8; 128];
+        let areq_len = {
+            let mut w = BufWriter::new(&mut areq_buf);
+            AssocReqFrame {
+                is_reassoc: false,
+                capability: CAP_ESS,
+                listen_interval: 10,
+                current_ap: None,
+                ssid: Some(SsidIe::from_bytes(b"wmm-ap").unwrap()),
+                supp_rates: None,
+                ext_rates: None,
+                rsn: None,
+                rsnx: None,
+                ht_cap: Some(HtCapIe::esp32_ht20()),
+            }
+            .build(&mut w, ap_mac, sta_mac, ap_mac, 3)
+            .unwrap();
+            w.len()
+        };
+        ap.on_rx_frame(&areq_buf[..areq_len], &meta, RxCryptoStatus::None, 5_000, &mut io);
+        assert!(!io.tx_queue.is_empty());
+        let aresp_raw = &io.tx_queue[0].payload;
+        let (_, aresp_hlen) = MacHeader::parse(aresp_raw).unwrap();
+        let aresp_parsed = AssocRespFrame::parse_body(&aresp_raw[aresp_hlen..], false).unwrap();
+        assert_eq!(aresp_parsed.status_code, STATUS_SUCCESS);
+        assert!(aresp_parsed.ht_cap.is_some());
+        assert!(aresp_parsed.ht_op.is_some());
+        assert!(has_subslice(&aresp_raw[aresp_hlen + 6..], &expected_wmm_ie));
     }
 }
