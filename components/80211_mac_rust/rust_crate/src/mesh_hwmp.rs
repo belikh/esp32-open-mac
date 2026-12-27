@@ -19,7 +19,13 @@ use crate::types::{
 use crate::ffi;
 
 pub const MESH_HWMP_MAX_PATHS: usize = 32;
+#[cfg(openmac_target_esp32s3)]
+pub const MESH_HWMP_MAX_PENDING_PER_PATH: usize = 24;
+#[cfg(not(openmac_target_esp32s3))]
 pub const MESH_HWMP_MAX_PENDING_PER_PATH: usize = 4;
+#[cfg(openmac_target_esp32s3)]
+pub const MESH_HWMP_PENDING_POOL_SIZE: usize = 32;
+#[cfg(not(openmac_target_esp32s3))]
 pub const MESH_HWMP_PENDING_POOL_SIZE: usize = 8;
 pub const MESH_HWMP_PREQ_CACHE_SIZE: usize = 32;
 pub const MESH_HWMP_RANN_CACHE_SIZE: usize = 8;
@@ -264,6 +270,99 @@ impl MeshHwmp {
         }
     }
 
+    /// Marks an active TX path as used and extends `expiry_us` for direct 1-hop
+    /// `ESTAB` neighbours (`p.dst == p.next_hop`) so continuous flows do not
+    /// stall on 5.12 s timer expiry mid-transfer.
+    pub fn mark_tx_path_used(&mut self, peering: &MeshPeering, dst_mac: &MacAddr, now_us: i64) {
+        let fresh_expiry = now_us.saturating_add(MESH_HWMP_PATH_TIMEOUT_US);
+        for p in &mut self.paths {
+            if p.in_use && p.valid && p.dst == *dst_mac {
+                p.last_used_us = now_us;
+                if p.dst == p.next_hop && peering.is_estab(&p.next_hop) {
+                    p.expiry_us = p.expiry_us.max(fresh_expiry);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Installs or refreshes a direct 1-hop path (`hop_count = 1`) when `dst_mac`
+    /// is already an established 1-hop MPM neighbour, avoiding unnecessary
+    /// `1 Mbps` broadcast PREQ discovery and pending-queue drops.
+    pub fn ensure_direct_peer_path(
+        &mut self,
+        peering: &MeshPeering,
+        dst_mac: &MacAddr,
+        now_us: i64,
+    ) -> Option<MacAddr> {
+        if *dst_mac == peering.cfg.own_mac {
+            return None;
+        }
+        let metric = peering
+            .find_peer(dst_mac)
+            .filter(|p| p.mpm_state == crate::mesh_peering::MpmState::Estab)
+            .map(|p| if p.airtime_metric > 0 { p.airtime_metric } else { 100 })?;
+        self.update_path(
+            peering,
+            dst_mac,
+            dst_mac,
+            0,
+            false,
+            metric,
+            1,
+            MESH_HWMP_PATH_TIMEOUT_US,
+            now_us,
+        );
+        self.mark_tx_path_used(peering, dst_mac, now_us);
+        Some(*dst_mac)
+    }
+
+    /// Refreshes HWMP path expiry when a valid authenticated mesh data frame arrives
+    /// from an established `tx_peer` (`next_hop`), and ensures the reverse 1-hop
+    /// neighbour entry is warm. Multi-hop paths without incoming traffic from
+    /// `mesh_sa` continue to expire normally if broken.
+    pub fn refresh_on_rx_from_peer(
+        &mut self,
+        peering: &MeshPeering,
+        tx_peer: &MacAddr,
+        mesh_sa: &MacAddr,
+        now_us: i64,
+    ) {
+        if !peering.is_estab(tx_peer) {
+            return;
+        }
+        let fresh_expiry = now_us.saturating_add(MESH_HWMP_PATH_TIMEOUT_US);
+        let mut has_direct = false;
+        for p in &mut self.paths {
+            if !p.in_use || !p.valid || p.next_hop != *tx_peer {
+                continue;
+            }
+            if p.dst == *tx_peer {
+                p.expiry_us = p.expiry_us.max(fresh_expiry);
+                has_direct = true;
+            } else if p.dst == *mesh_sa && now_us <= p.expiry_us {
+                p.expiry_us = p.expiry_us.max(fresh_expiry);
+            }
+        }
+        if !has_direct {
+            let _ = self.ensure_direct_peer_path(peering, tx_peer, now_us);
+        }
+    }
+
+    /// Extends direct 1-hop path expiry upon an ACKed unicast TX outcome to `peer_mac`.
+    pub fn on_tx_acked(&mut self, peering: &MeshPeering, peer_mac: &MacAddr, now_us: i64) {
+        if !peering.is_estab(peer_mac) {
+            return;
+        }
+        let fresh_expiry = now_us.saturating_add(MESH_HWMP_PATH_TIMEOUT_US);
+        for p in &mut self.paths {
+            if p.in_use && p.valid && p.dst == *peer_mac && p.next_hop == *peer_mac {
+                p.expiry_us = p.expiry_us.max(fresh_expiry);
+                return;
+            }
+        }
+    }
+
     fn find_or_alloc_path_idx(
         &mut self,
         dst_mac: &MacAddr,
@@ -381,7 +480,7 @@ impl MeshHwmp {
 
         let p = &mut self.paths[idx];
         let mut should_update = false;
-        if !p.valid || now_us > p.expiry_us {
+        if !p.valid || now_us > p.expiry_us || !peering.is_estab(&p.next_hop) {
             should_update = true;
         } else if sn_valid && !p.sn_valid {
             should_update = true;

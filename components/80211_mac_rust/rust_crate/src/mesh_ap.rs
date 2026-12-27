@@ -276,9 +276,10 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
         // deterministic hardware SIFS Auto-ACK (`WIFI_MAC_ADDR_ACK_ENABLE_SLOT_0/1`),
         // eliminating 2-VIF HW BA wedges, `BA_WAIT` `slot_err` stalls, and RX BA reorder stalls.
         acfg.ampdu_enabled = false;
-        // Shorten SoftAP beacon period to 40 TU (40.96 ms) in MeshAp so Android clients
-        // entering 802.11 power-save (`PM=1`) wake on TIM PVB in ~41 ms instead of ~102 ms.
-        acfg.beacon_interval_tu = 40;
+        // Keep standard 100 TU (102.4 ms) SoftAP beacon period in MeshAp so 1 Mbps DSSS
+        // beacons (~1.8 ms TX-deafness each) do not burn 4.5% of shared single-channel
+        // airtime while `tx_sw_q_ap` parks `PM=1` frames without dead-air retries.
+        acfg.beacon_interval_tu = 100;
         acfg.hw_filter_slot = 1;
         acfg.netif_iface = sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE;
         acfg
@@ -324,6 +325,16 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
     #[inline]
     pub fn cap_dropped(&self) -> u32 {
         self.cap.dropped()
+    }
+
+    #[inline]
+    pub fn has_awake_ps_pending(&self) -> bool {
+        self.ap.has_awake_ps_pending()
+    }
+
+    #[inline]
+    pub fn is_ap_client_sleeping(&self, mac: &MacAddr) -> bool {
+        self.ap.is_ap_client_sleeping(mac)
     }
 
     pub fn start(&mut self, cfg: &OpenMacConfig, mesh_mac: MacAddr, now_us: i64, io: &mut IO) {
@@ -1194,7 +1205,7 @@ mod tests {
         assert!(!acfg.hw_crypto_enabled);
         assert!(acfg.ht_enabled);
         assert!(!acfg.ampdu_enabled);
-        assert_eq!(acfg.beacon_interval_tu, 40);
+        assert_eq!(acfg.beacon_interval_tu, 100);
         assert_eq!(acfg.hw_filter_slot, 1);
         assert!(!mcfg.hw_crypto_enabled);
         assert!(!mcfg.hw_crypto_mesh_data);

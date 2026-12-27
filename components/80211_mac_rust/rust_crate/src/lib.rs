@@ -52,9 +52,9 @@ const STATS_LOG_INTERVAL_US: i64 = 10_000_000;
 const AMPDU_FLUSH_AGE_US: i64 = 2_000;
 
 #[cfg(openmac_target_esp32s3)]
-const TX_SW_QUEUE_SLOTS: usize = 48;
+const TX_SW_QUEUE_SLOTS: usize = 32;
 #[cfg(not(openmac_target_esp32s3))]
-const TX_SW_QUEUE_SLOTS: usize = 16;
+const TX_SW_QUEUE_SLOTS: usize = 8;
 const TX_SW_MAX_FRAME_LEN: usize = 1632;
 
 #[repr(C)]
@@ -68,6 +68,7 @@ pub struct TxSwSlot {
     tx_retries_limit: u8,
     rate: u32,
     tx_ctx: usize,
+    queued_us: i64,
 }
 
 impl TxSwSlot {
@@ -81,19 +82,92 @@ impl TxSwSlot {
             tx_retries_limit: 0,
             rate: 0,
             tx_ctx: 0,
+            queued_us: 0,
         }
     }
 }
 
-/// Drop-free, zero-init-valid software FIFO buffering 802.11 Data frames ahead of
-/// ESP32-S3's 3 hardware data TX slots (`slots 1..=3`) so TCP window bursts > 3
-/// segments are queued in PSRAM and drained in strict FIFO sequence/PN order as
-/// `PHY_TX_STATUS` completions arrive instead of tail-dropping at slot 4.
+/// Compact snapshot of SoftAP authorised client power-save state so `tx_sw_q_ap`
+/// and `QueuedBackendIo` can park/skip sleeping (`PM=1`) stations and purge
+/// disconnected stations without borrow conflicts on `StackStorage`.
+#[derive(Clone, Copy)]
+struct ApClientSleepTable {
+    active: bool,
+    ap_mac: MacAddr,
+    auth_macs: [MacAddr; MAX_AP_CLIENTS],
+    sleeping_mask: u8,
+}
+
+impl ApClientSleepTable {
+    const fn inactive() -> Self {
+        Self {
+            active: false,
+            ap_mac: ZERO_MAC,
+            auth_macs: [ZERO_MAC; MAX_AP_CLIENTS],
+            sleeping_mask: 0,
+        }
+    }
+
+    #[inline]
+    fn find_idx(&self, mac: &MacAddr) -> Option<usize> {
+        if !self.active || *mac == ZERO_MAC {
+            return None;
+        }
+        let mut i = 0;
+        while i < MAX_AP_CLIENTS {
+            if self.auth_macs[i] == *mac {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[inline]
+    fn is_sleeping(&self, ra: &MacAddr) -> bool {
+        if (ra[0] & 0x01) != 0 {
+            return false;
+        }
+        self.find_idx(ra)
+            .is_some_and(|idx| (self.sleeping_mask & (1u8 << idx)) != 0)
+    }
+
+    #[inline]
+    fn is_disconnected_unicast(&self, ra: &MacAddr) -> bool {
+        if !self.active || (ra[0] & 0x01) != 0 {
+            return false;
+        }
+        self.find_idx(ra).is_none()
+    }
+
+    #[inline]
+    fn set_client_sleeping(&mut self, mac: &MacAddr, sleeping: bool) {
+        if let Some(idx) = self.find_idx(mac) {
+            if sleeping {
+                self.sleeping_mask |= 1u8 << idx;
+            } else {
+                self.sleeping_mask &= !(1u8 << idx);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsPollQueueResult {
+    Empty,
+    Sent,
+    Backpressured,
+}
+
+/// Drop-free, zero-init-valid software TX ring buffering 802.11 Data frames ahead
+/// of ESP32-S3's 3 hardware data TX slots (`slots 1..=3`). Separate instances are
+/// maintained for Mesh/STA (`tx_sw_q_mesh`) and SoftAP (`tx_sw_q_ap`) so SoftAP
+/// contention or client `PM=1` sleep never head-of-line blocks Mesh traffic.
 #[repr(C)]
 pub struct TxSwQueue {
     slots: [TxSwSlot; TX_SW_QUEUE_SLOTS],
     head: usize,
-    tail: usize,
+    span: usize,
     count: usize,
     dropped: u32,
 }
@@ -103,22 +177,26 @@ impl TxSwQueue {
         Self {
             slots: [TxSwSlot::zeroed(); TX_SW_QUEUE_SLOTS],
             head: 0,
-            tail: 0,
+            span: 0,
             count: 0,
             dropped: 0,
         }
     }
 
     pub fn clear(&mut self) {
+        let mut i = 0;
+        while i < self.span {
+            let idx = (self.head + i) % TX_SW_QUEUE_SLOTS;
+            self.slots[idx].len = 0;
+            i += 1;
+        }
         self.head = 0;
-        self.tail = 0;
+        self.span = 0;
         self.count = 0;
     }
 
     pub fn reset(&mut self) {
-        self.head = 0;
-        self.tail = 0;
-        self.count = 0;
+        self.clear();
         self.dropped = 0;
     }
 
@@ -137,7 +215,55 @@ impl TxSwQueue {
         self.dropped
     }
 
-    pub fn enqueue(&mut self, req: &TxFrameRequest<'_>) -> Result<(), ()> {
+    fn trim_ends(&mut self) {
+        while self.span > 0 && self.slots[self.head].len == 0 {
+            self.head = (self.head + 1) % TX_SW_QUEUE_SLOTS;
+            self.span -= 1;
+        }
+        while self.span > 0 {
+            let tail_prev = (self.head + self.span - 1) % TX_SW_QUEUE_SLOTS;
+            if self.slots[tail_prev].len == 0 {
+                self.span -= 1;
+            } else {
+                break;
+            }
+        }
+        if self.span == 0 {
+            self.head = 0;
+            self.count = 0;
+        }
+    }
+
+    /// Slides live (`len > 0`) entries together when interior tombstones left by
+    /// out-of-turn awake-client drains cause `span == TX_SW_QUEUE_SLOTS` while `count < TX_SW_QUEUE_SLOTS`.
+    fn compact(&mut self) {
+        if self.count == 0 {
+            self.head = 0;
+            self.span = 0;
+            return;
+        }
+        if self.span == self.count {
+            return;
+        }
+        let mut write_off = 0usize;
+        let mut read_off = 0usize;
+        while read_off < self.span {
+            let r_idx = (self.head + read_off) % TX_SW_QUEUE_SLOTS;
+            if self.slots[r_idx].len > 0 {
+                if write_off != read_off {
+                    let w_idx = (self.head + write_off) % TX_SW_QUEUE_SLOTS;
+                    self.slots[w_idx] = self.slots[r_idx];
+                    self.slots[r_idx].len = 0;
+                }
+                write_off += 1;
+            }
+            read_off += 1;
+        }
+        self.span = write_off;
+        self.count = write_off;
+    }
+
+    pub fn enqueue(&mut self, req: &TxFrameRequest<'_>, now_us: i64) -> Result<(), ()> {
         if req.payload.is_empty()
             || req.payload.len() > TX_SW_MAX_FRAME_LEN
             || self.count >= TX_SW_QUEUE_SLOTS
@@ -145,7 +271,16 @@ impl TxSwQueue {
             self.dropped = self.dropped.saturating_add(1);
             return Err(());
         }
-        let slot = &mut self.slots[self.tail];
+        self.trim_ends();
+        if self.span >= TX_SW_QUEUE_SLOTS {
+            self.compact();
+        }
+        if self.span >= TX_SW_QUEUE_SLOTS {
+            self.dropped = self.dropped.saturating_add(1);
+            return Err(());
+        }
+        let tail = (self.head + self.span) % TX_SW_QUEUE_SLOTS;
+        let slot = &mut self.slots[tail];
         slot.buf[..req.payload.len()].copy_from_slice(req.payload);
         slot.len = req.payload.len() as u16;
         slot.rate = req.rate;
@@ -154,20 +289,179 @@ impl TxSwQueue {
         slot.tid = req.tid;
         slot.tx_retries_limit = req.tx_retries_limit;
         slot.tx_ctx = req.tx_ctx;
-        self.tail = (self.tail + 1) % TX_SW_QUEUE_SLOTS;
+        slot.queued_us = now_us;
+        self.span += 1;
         self.count += 1;
         Ok(())
     }
 
-    pub fn drain<IO: MacBackendIo>(&mut self, io: &mut IO) {
-        while self.count > 0 {
-            let slot = &self.slots[self.head];
-            let len = slot.len as usize;
-            if len == 0 || len > TX_SW_MAX_FRAME_LEN {
-                self.head = (self.head + 1) % TX_SW_QUEUE_SLOTS;
-                self.count -= 1;
+    #[inline]
+    fn slot_ra(slot: &TxSwSlot) -> MacAddr {
+        if (slot.len as usize) >= 10 {
+            [
+                slot.buf[4],
+                slot.buf[5],
+                slot.buf[6],
+                slot.buf[7],
+                slot.buf[8],
+                slot.buf[9],
+            ]
+        } else {
+            ZERO_MAC
+        }
+    }
+
+    pub fn has_frames_for_ra(&self, ra: &MacAddr) -> bool {
+        let mut off = 0usize;
+        while off < self.span {
+            let idx = (self.head + off) % TX_SW_QUEUE_SLOTS;
+            let slot = &self.slots[idx];
+            if slot.len > 0 && Self::slot_ra(slot) == *ra {
+                return true;
+            }
+            off += 1;
+        }
+        false
+    }
+
+    pub fn count_frames_for_ra(&self, ra: &MacAddr) -> usize {
+        let mut n = 0usize;
+        let mut off = 0usize;
+        while off < self.span {
+            let idx = (self.head + off) % TX_SW_QUEUE_SLOTS;
+            let slot = &self.slots[idx];
+            if slot.len > 0 && Self::slot_ra(slot) == *ra {
+                n += 1;
+            }
+            off += 1;
+        }
+        n
+    }
+
+    /// Returns `true` when at least one queued SoftAP frame is immediately runnable
+    /// (multicast or addressed to an awake connected client).
+    pub(crate) fn has_runnable_ap(&self, sleep_tbl: &ApClientSleepTable) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let mut off = 0usize;
+        while off < self.span {
+            let idx = (self.head + off) % TX_SW_QUEUE_SLOTS;
+            let slot = &self.slots[idx];
+            if slot.len > 0 {
+                let ra = Self::slot_ra(slot);
+                if !sleep_tbl.is_disconnected_unicast(&ra) && !sleep_tbl.is_sleeping(&ra) {
+                    return true;
+                }
+            }
+            off += 1;
+        }
+        false
+    }
+
+    /// Computes the SoftAP `external_tim_mask` bitmask of connected clients that
+    /// currently have frames buffered in `tx_sw_q_ap`.
+    pub(crate) fn ap_tim_mask(&self, sleep_tbl: &ApClientSleepTable) -> u8 {
+        if self.count == 0 || !sleep_tbl.active {
+            return 0;
+        }
+        let mut mask = 0u8;
+        let mut off = 0usize;
+        while off < self.span {
+            let idx = (self.head + off) % TX_SW_QUEUE_SLOTS;
+            let slot = &self.slots[idx];
+            if slot.len > 0 {
+                let ra = Self::slot_ra(slot);
+                if let Some(c_idx) = sleep_tbl.find_idx(&ra) {
+                    mask |= 1u8 << c_idx;
+                }
+            }
+            off += 1;
+        }
+        mask
+    }
+
+    /// Pops and transmits at most 1 frame from a pure FIFO ring (`tx_sw_q_mesh`).
+    /// Returns `true` if a frame was transmitted, `false` if empty or HW backpressured.
+    pub fn drain_one_fifo<IO: MacBackendIo>(&mut self, io: &mut IO) -> bool {
+        self.trim_ends();
+        if self.count == 0 || self.span == 0 {
+            return false;
+        }
+        let slot = &self.slots[self.head];
+        let len = slot.len as usize;
+        if len == 0 || len > TX_SW_MAX_FRAME_LEN {
+            self.slots[self.head].len = 0;
+            self.count = self.count.saturating_sub(1);
+            self.trim_ends();
+            return false;
+        }
+        let req = TxFrameRequest {
+            payload: &slot.buf[..len],
+            rate: slot.rate,
+            flags: slot.flags,
+            crypto_key_slot: slot.crypto_key_slot,
+            tid: slot.tid,
+            tx_retries_limit: slot.tx_retries_limit,
+            tx_ctx: slot.tx_ctx,
+        };
+        if io.tx_80211(req).is_ok() {
+            self.slots[self.head].len = 0;
+            self.count = self.count.saturating_sub(1);
+            self.trim_ends();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn drain_fifo<IO: MacBackendIo>(&mut self, io: &mut IO) {
+        while self.drain_one_fifo(io) {}
+    }
+
+    /// Purges disconnected or expired (> `PS_QUEUE_EXPIRE_US`) SoftAP entries and
+    /// transmits at most 1 runnable frame (skipping sleeping `PM=1` clients while
+    /// preserving strict per-client FIFO ordering).
+    pub(crate) fn drain_one_ap<IO: MacBackendIo>(
+        &mut self,
+        sleep_tbl: &ApClientSleepTable,
+        now_us: i64,
+        io: &mut IO,
+    ) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let mut sent = false;
+        let mut off = 0usize;
+        while off < self.span {
+            let idx = (self.head + off) % TX_SW_QUEUE_SLOTS;
+            let len = self.slots[idx].len as usize;
+            if len == 0 {
+                off += 1;
                 continue;
             }
+            if len > TX_SW_MAX_FRAME_LEN {
+                self.slots[idx].len = 0;
+                self.count = self.count.saturating_sub(1);
+                off += 1;
+                continue;
+            }
+            let ra = Self::slot_ra(&self.slots[idx]);
+            let expired =
+                now_us.saturating_sub(self.slots[idx].queued_us) > ap::PS_QUEUE_EXPIRE_US;
+            if expired || sleep_tbl.is_disconnected_unicast(&ra) {
+                self.slots[idx].len = 0;
+                self.count = self.count.saturating_sub(1);
+                off += 1;
+                continue;
+            }
+            if sleep_tbl.is_sleeping(&ra) {
+                // Keep parked in `tx_sw_q_ap` until PM=0 or PS-Poll; continue scanning
+                // so other awake SoftAP clients are never HoL-blocked.
+                off += 1;
+                continue;
+            }
+            let slot = &self.slots[idx];
             let req = TxFrameRequest {
                 payload: &slot.buf[..len],
                 rate: slot.rate,
@@ -178,27 +472,137 @@ impl TxSwQueue {
                 tx_ctx: slot.tx_ctx,
             };
             if io.tx_80211(req).is_ok() {
-                self.head = (self.head + 1) % TX_SW_QUEUE_SLOTS;
-                self.count -= 1;
-            } else {
-                break;
+                self.slots[idx].len = 0;
+                self.count = self.count.saturating_sub(1);
+                sent = true;
             }
+            break;
+        }
+        self.trim_ends();
+        sent
+    }
+
+    pub(crate) fn drain_ap<IO: MacBackendIo>(
+        &mut self,
+        sleep_tbl: &ApClientSleepTable,
+        now_us: i64,
+        io: &mut IO,
+    ) {
+        // First sweep any expired/disconnected entries even if HW slots are full.
+        if self.count > 0 {
+            let mut off = 0usize;
+            while off < self.span {
+                let idx = (self.head + off) % TX_SW_QUEUE_SLOTS;
+                if self.slots[idx].len > 0 {
+                    let ra = Self::slot_ra(&self.slots[idx]);
+                    let expired =
+                        now_us.saturating_sub(self.slots[idx].queued_us) > ap::PS_QUEUE_EXPIRE_US;
+                    if expired || sleep_tbl.is_disconnected_unicast(&ra) {
+                        self.slots[idx].len = 0;
+                        self.count = self.count.saturating_sub(1);
+                    }
+                }
+                off += 1;
+            }
+            self.trim_ends();
+        }
+        while self.drain_one_ap(sleep_tbl, now_us, io) {}
+    }
+
+    /// Serves an incoming `PS-Poll` from `ra` out of `tx_sw_q_ap` ahead of `ApCore::ps_pool`
+    /// so pre-encrypted lower-PN frames never get overtaken by unencrypted `ps_pool` frames.
+    fn pop_one_for_ps_poll<IO: MacBackendIo>(
+        &mut self,
+        ra: &MacAddr,
+        extra_ps_queued: usize,
+        now_us: i64,
+        io: &mut IO,
+    ) -> PsPollQueueResult {
+        if self.count == 0 {
+            return PsPollQueueResult::Empty;
+        }
+        // Purge expired frames for `ra` first.
+        let mut live_for_ra = 0usize;
+        let mut first_idx: Option<usize> = None;
+        let mut off = 0usize;
+        while off < self.span {
+            let idx = (self.head + off) % TX_SW_QUEUE_SLOTS;
+            if self.slots[idx].len > 0 && Self::slot_ra(&self.slots[idx]) == *ra {
+                if now_us.saturating_sub(self.slots[idx].queued_us) > ap::PS_QUEUE_EXPIRE_US {
+                    self.slots[idx].len = 0;
+                    self.count = self.count.saturating_sub(1);
+                } else {
+                    if first_idx.is_none() {
+                        first_idx = Some(idx);
+                    }
+                    live_for_ra += 1;
+                }
+            }
+            off += 1;
+        }
+        self.trim_ends();
+        let Some(idx) = first_idx else {
+            return PsPollQueueResult::Empty;
+        };
+        let more_data = (live_for_ra.saturating_sub(1) + extra_ps_queued) > 0;
+        // IEEE 802.11 CCMP AAD masks out FC1.MoreData (`0x20`), so updating bit 5 on
+        // a pre-encrypted MPDU preserves CCMP MIC validity.
+        if (self.slots[idx].len as usize) >= 2 {
+            if more_data {
+                self.slots[idx].buf[1] |= 0x20;
+            } else {
+                self.slots[idx].buf[1] &= !0x20;
+            }
+        }
+        let len = self.slots[idx].len as usize;
+        let slot = &self.slots[idx];
+        let req = TxFrameRequest {
+            payload: &slot.buf[..len],
+            rate: slot.rate,
+            flags: slot.flags,
+            crypto_key_slot: slot.crypto_key_slot,
+            tid: slot.tid,
+            tx_retries_limit: slot.tx_retries_limit,
+            tx_ctx: slot.tx_ctx,
+        };
+        if io.tx_80211(req).is_ok() {
+            self.slots[idx].len = 0;
+            self.count = self.count.saturating_sub(1);
+            self.trim_ends();
+            PsPollQueueResult::Sent
+        } else {
+            PsPollQueueResult::Backpressured
         }
     }
 }
 
-/// Thin `MacBackendIo` adapter that queues 802.11 Data frames into [`TxSwQueue`]
-/// when hardware TX slots are full while letting Management and Control frames
-/// bypass directly to reserved high-priority hardware slot 0.
+/// Thin `MacBackendIo` adapter routing 802.11 Data frames into independent
+/// Mesh/STA (`q_mesh`) and SoftAP (`q_ap`) rings while Management and Control
+/// frames bypass directly to reserved high-priority hardware slot 0.
 struct QueuedBackendIo<'a, IO: MacBackendIo> {
     inner: &'a mut IO,
-    q: &'a mut TxSwQueue,
+    q_mesh: &'a mut TxSwQueue,
+    q_ap: &'a mut TxSwQueue,
+    sleep_tbl: ApClientSleepTable,
+    now_us: i64,
 }
 
 impl<'a, IO: MacBackendIo> QueuedBackendIo<'a, IO> {
     #[inline]
-    fn new(inner: &'a mut IO, q: &'a mut TxSwQueue) -> Self {
-        Self { inner, q }
+    fn new(
+        inner: &'a mut IO,
+        q_mesh: &'a mut TxSwQueue,
+        q_ap: &'a mut TxSwQueue,
+        sleep_tbl: ApClientSleepTable,
+        now_us: i64,
+    ) -> Self {
+        Self {
+            inner,
+            q_mesh,
+            q_ap,
+            sleep_tbl,
+            now_us,
+        }
     }
 }
 
@@ -219,15 +623,42 @@ impl<'a, IO: MacBackendIo> MacBackendIo for QueuedBackendIo<'a, IO> {
         {
             return self.inner.tx_80211(req);
         }
-        self.q.drain(self.inner);
-        if self.q.is_empty() {
-            if self.inner.tx_80211(req).is_ok() {
+        let is_ap_data = self.sleep_tbl.active
+            && req.payload.len() >= 16
+            && req.payload[10..16] == self.sleep_tbl.ap_mac;
+
+        if is_ap_data {
+            self.q_ap
+                .drain_ap(&self.sleep_tbl, self.now_us, self.inner);
+            let ra: MacAddr = [
+                req.payload[4],
+                req.payload[5],
+                req.payload[6],
+                req.payload[7],
+                req.payload[8],
+                req.payload[9],
+            ];
+            if self.sleep_tbl.is_sleeping(&ra)
+                || self.q_ap.has_frames_for_ra(&ra)
+                || self.q_ap.has_runnable_ap(&self.sleep_tbl)
+            {
+                self.q_ap.enqueue(&req, self.now_us)
+            } else if self.inner.tx_80211(req).is_ok() {
                 Ok(())
             } else {
-                self.q.enqueue(&req)
+                self.q_ap.enqueue(&req, self.now_us)
             }
         } else {
-            self.q.enqueue(&req)
+            self.q_mesh.drain_fifo(self.inner);
+            if self.q_mesh.is_empty() {
+                if self.inner.tx_80211(req).is_ok() {
+                    Ok(())
+                } else {
+                    self.q_mesh.enqueue(&req, self.now_us)
+                }
+            } else {
+                self.q_mesh.enqueue(&req, self.now_us)
+            }
         }
     }
     #[inline]
@@ -731,6 +1162,82 @@ union StackStorage<IO: MacBackendIo> {
     mesh_ap: ManuallyDrop<MeshApStack<IO>>,
 }
 
+/// Zero-overhead storage wrapper: inline `#[repr(transparent)]` union on Xtensa /
+/// bare-metal firmware (zero `std`, zero `Drop`, allocated in PSRAM / `.bss`), and
+/// heap-zeroed `Box<StackStorage<IO>>` on host `std` builds so `Box::new(MacRuntime::empty())`
+/// never materialises a ~600 KiB rvalue on 2 MiB host test worker thread stacks.
+#[cfg(any(target_arch = "xtensa", target_os = "none"))]
+#[repr(transparent)]
+struct RuntimeStorage<IO: MacBackendIo>(StackStorage<IO>);
+
+#[cfg(any(target_arch = "xtensa", target_os = "none"))]
+impl<IO: MacBackendIo> RuntimeStorage<IO> {
+    #[inline(always)]
+    const fn empty() -> Self {
+        Self(StackStorage { uninit: () })
+    }
+
+    #[inline(always)]
+    fn get(&self) -> &StackStorage<IO> {
+        &self.0
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut StackStorage<IO> {
+        &mut self.0
+    }
+
+    #[inline(always)]
+    fn zero_init(&mut self) -> &mut StackStorage<IO> {
+        unsafe {
+            core::ptr::write_bytes(&mut self.0 as *mut StackStorage<IO>, 0, 1);
+        }
+        &mut self.0
+    }
+}
+
+#[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+struct RuntimeStorage<IO: MacBackendIo>(Option<std::boxed::Box<StackStorage<IO>>>);
+
+#[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+impl<IO: MacBackendIo> RuntimeStorage<IO> {
+    #[inline(always)]
+    const fn empty() -> Self {
+        Self(None)
+    }
+
+    #[inline(always)]
+    fn get(&self) -> &StackStorage<IO> {
+        self.0
+            .as_deref()
+            .expect("StackStorage accessed while ActiveKind::Uninit")
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut StackStorage<IO> {
+        self.0
+            .as_deref_mut()
+            .expect("StackStorage accessed while ActiveKind::Uninit")
+    }
+
+    fn zero_init(&mut self) -> &mut StackStorage<IO> {
+        if let Some(ref mut b) = self.0 {
+            unsafe {
+                core::ptr::write_bytes(b.as_mut() as *mut StackStorage<IO>, 0, 1);
+            }
+            b.as_mut()
+        } else {
+            let layout = std::alloc::Layout::new::<StackStorage<IO>>();
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut StackStorage<IO> };
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            let boxed = unsafe { std::boxed::Box::from_raw(ptr) };
+            self.0.insert(boxed)
+        }
+    }
+}
+
 /// Reinterprets `&mut StackStorage<A>` as `&mut StackStorage<B>` when `A` and `B`
 /// are both `MacBackendIo` implementations. Every stack variant (`MeshNode`, `StaCore`,
 /// `ApCore`, `InfraStack`, `MeshApStack`) depends on `IO` solely via zero-sized
@@ -789,10 +1296,11 @@ pub struct MacRuntime<IO: MacBackendIo> {
     pub sta_mac: MacAddr,
     pub ap_mac: MacAddr,
     pub mesh_mac: MacAddr,
-    pub tx_sw_q: TxSwQueue,
+    pub tx_sw_q_mesh: TxSwQueue,
+    pub tx_sw_q_ap: TxSwQueue,
     last_ap_synced_ch: u8,
     kind: ActiveKind,
-    storage: StackStorage<IO>,
+    storage: RuntimeStorage<IO>,
 }
 
 impl<IO: MacBackendIo> MacRuntime<IO> {
@@ -837,21 +1345,106 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             sta_mac: ZERO_MAC,
             ap_mac: ZERO_MAC,
             mesh_mac: ZERO_MAC,
-            tx_sw_q: TxSwQueue::empty(),
+            tx_sw_q_mesh: TxSwQueue::empty(),
+            tx_sw_q_ap: TxSwQueue::empty(),
             last_ap_synced_ch: 1,
             kind: ActiveKind::Uninit,
-            storage: StackStorage { uninit: () },
+            storage: RuntimeStorage::empty(),
         }
     }
 
-    /// Flushes queued A-MPDU TX subframes and drains the software TX FIFO into
+    #[inline]
+    fn build_ap_sleep_table(&self) -> ApClientSleepTable {
+        let Some(ap) = self.ap() else {
+            return ApClientSleepTable::inactive();
+        };
+        if !ap.active {
+            return ApClientSleepTable::inactive();
+        }
+        let mut tbl = ApClientSleepTable {
+            active: true,
+            ap_mac: ap.cfg.own_mac,
+            auth_macs: [ZERO_MAC; MAX_AP_CLIENTS],
+            sleeping_mask: 0,
+        };
+        for (i, c) in ap.clients.iter().enumerate() {
+            if c.in_use
+                && matches!(
+                    c.state,
+                    ap::ApClientState::Associated | ap::ApClientState::Authorized
+                )
+            {
+                tbl.auth_macs[i] = c.mac;
+                if c.ps_mode {
+                    tbl.sleeping_mask |= 1u8 << i;
+                }
+            }
+        }
+        tbl
+    }
+
+    #[inline]
+    fn sync_ap_external_tim_mask(&mut self, sleep_tbl: &ApClientSleepTable) {
+        let mask = self.tx_sw_q_ap.ap_tim_mask(sleep_tbl);
+        match self.kind {
+            ActiveKind::Infra => unsafe { (*self.storage.get_mut().infra).ap.external_tim_mask = mask },
+            ActiveKind::MeshAp => unsafe { (*self.storage.get_mut().mesh_ap).ap.external_tim_mask = mask },
+            _ => {}
+        }
+    }
+
+    /// Fairly drains runnable frames from `tx_sw_q_mesh` and `tx_sw_q_ap` (1:1 round-robin)
+    /// into available hardware TX slots while leaving sleeping SoftAP clients parked.
+    fn drain_tx_queues(&mut self, now_us: i64, io: &mut IO) {
+        let sleep_tbl = self.build_ap_sleep_table();
+        // Sweep any expired or disconnected entries from `tx_sw_q_ap` even when HW slots are busy.
+        if !self.tx_sw_q_ap.is_empty() {
+            let mut off = 0usize;
+            while off < self.tx_sw_q_ap.span {
+                let idx = (self.tx_sw_q_ap.head + off) % TX_SW_QUEUE_SLOTS;
+                if self.tx_sw_q_ap.slots[idx].len > 0 {
+                    let ra = TxSwQueue::slot_ra(&self.tx_sw_q_ap.slots[idx]);
+                    let expired = now_us.saturating_sub(self.tx_sw_q_ap.slots[idx].queued_us)
+                        > ap::PS_QUEUE_EXPIRE_US;
+                    if expired || sleep_tbl.is_disconnected_unicast(&ra) {
+                        self.tx_sw_q_ap.slots[idx].len = 0;
+                        self.tx_sw_q_ap.count = self.tx_sw_q_ap.count.saturating_sub(1);
+                    }
+                }
+                off += 1;
+            }
+            self.tx_sw_q_ap.trim_ends();
+        }
+
+        loop {
+            let m = self.tx_sw_q_mesh.drain_one_fifo(io);
+            let a = self.tx_sw_q_ap.drain_one_ap(&sleep_tbl, now_us, io);
+            if !m && !a {
+                break;
+            }
+        }
+        self.sync_ap_external_tim_mask(&sleep_tbl);
+    }
+
+    /// Flushes queued A-MPDU TX subframes and drains the software TX FIFOs into
     /// any available hardware TX slots.
     pub fn flush_tx_aggregation(&mut self, io: &mut IO) {
-        self.tx_sw_q.drain(io);
+        let now_us = io.now_us();
+        self.drain_tx_queues(now_us, io);
+        if self.kind == ActiveKind::Uninit {
+            return;
+        }
+        let sleep_tbl = self.build_ap_sleep_table();
         {
-            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let mut qio = QueuedBackendIo::new(
+                io,
+                &mut self.tx_sw_q_mesh,
+                &mut self.tx_sw_q_ap,
+                sleep_tbl,
+                now_us,
+            );
             let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
-                unsafe { cast_storage_io(&mut self.storage) };
+                unsafe { cast_storage_io(self.storage.get_mut()) };
             match self.kind {
                 ActiveKind::Mesh => unsafe {
                     let _ = (*st.mesh).ampdu_tx.flush_all(&mut qio);
@@ -866,26 +1459,37 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                 _ => {}
             }
         }
-        self.tx_sw_q.drain(io);
+        self.drain_tx_queues(now_us, io);
     }
 
     #[inline]
     pub fn tx_pending(&self) -> bool {
-        !self.tx_sw_q.is_empty()
-            || match self.kind {
-                ActiveKind::Mesh => self.mesh().is_some_and(|m| m.ampdu_tx.total_queued() > 0),
-                ActiveKind::Infra => self.infra().is_some_and(|i| i.ampdu_tx.total_queued() > 0),
-                ActiveKind::MeshAp => self.mesh_ap().is_some_and(|ma| {
-                    ma.mesh.ampdu_tx.total_queued() > 0 || ma.ap_ampdu_tx.total_queued() > 0
-                }),
-                _ => false,
+        if !self.tx_sw_q_mesh.is_empty() {
+            return true;
+        }
+        if !self.tx_sw_q_ap.is_empty() {
+            let sleep_tbl = self.build_ap_sleep_table();
+            if self.tx_sw_q_ap.has_runnable_ap(&sleep_tbl) {
+                return true;
             }
+        }
+        if self.ap().is_some_and(|ap| ap.has_awake_ps_pending()) {
+            return true;
+        }
+        match self.kind {
+            ActiveKind::Mesh => self.mesh().is_some_and(|m| m.ampdu_tx.total_queued() > 0),
+            ActiveKind::Infra => self.infra().is_some_and(|i| i.ampdu_tx.total_queued() > 0),
+            ActiveKind::MeshAp => self.mesh_ap().is_some_and(|ma| {
+                ma.mesh.ampdu_tx.total_queued() > 0 || ma.ap_ampdu_tx.total_queued() > 0
+            }),
+            _ => false,
+        }
     }
 
     #[inline]
     pub fn mesh_ap(&self) -> Option<&MeshApStack<IO>> {
         if self.kind == ActiveKind::MeshAp {
-            Some(unsafe { &*self.storage.mesh_ap })
+            Some(unsafe { &*self.storage.get().mesh_ap })
         } else {
             None
         }
@@ -894,7 +1498,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
     #[inline]
     pub fn mesh_ap_mut(&mut self) -> Option<&mut MeshApStack<IO>> {
         if self.kind == ActiveKind::MeshAp {
-            Some(unsafe { &mut *self.storage.mesh_ap })
+            Some(unsafe { &mut *self.storage.get_mut().mesh_ap })
         } else {
             None
         }
@@ -903,8 +1507,8 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
     #[inline]
     pub fn mesh(&self) -> Option<&MeshNode<IO>> {
         match self.kind {
-            ActiveKind::Mesh => Some(unsafe { &*self.storage.mesh }),
-            ActiveKind::MeshAp => Some(unsafe { &(*self.storage.mesh_ap).mesh }),
+            ActiveKind::Mesh => Some(unsafe { &*self.storage.get().mesh }),
+            ActiveKind::MeshAp => Some(unsafe { &(*self.storage.get().mesh_ap).mesh }),
             _ => None,
         }
     }
@@ -912,8 +1516,8 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
     #[inline]
     pub fn mesh_mut(&mut self) -> Option<&mut MeshNode<IO>> {
         match self.kind {
-            ActiveKind::Mesh => Some(unsafe { &mut *self.storage.mesh }),
-            ActiveKind::MeshAp => Some(unsafe { &mut (*self.storage.mesh_ap).mesh }),
+            ActiveKind::Mesh => Some(unsafe { &mut *self.storage.get_mut().mesh }),
+            ActiveKind::MeshAp => Some(unsafe { &mut (*self.storage.get_mut().mesh_ap).mesh }),
             _ => None,
         }
     }
@@ -921,7 +1525,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
     #[inline]
     pub fn infra(&self) -> Option<&InfraStack<IO>> {
         if self.kind == ActiveKind::Infra {
-            Some(unsafe { &*self.storage.infra })
+            Some(unsafe { &*self.storage.get().infra })
         } else {
             None
         }
@@ -930,7 +1534,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
     #[inline]
     pub fn infra_mut(&mut self) -> Option<&mut InfraStack<IO>> {
         if self.kind == ActiveKind::Infra {
-            Some(unsafe { &mut *self.storage.infra })
+            Some(unsafe { &mut *self.storage.get_mut().infra })
         } else {
             None
         }
@@ -944,8 +1548,8 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
     #[inline]
     pub fn ap(&self) -> Option<&ApCore<IO>> {
         match self.kind {
-            ActiveKind::Infra => Some(unsafe { &(*self.storage.infra).ap }),
-            ActiveKind::MeshAp => Some(unsafe { &(*self.storage.mesh_ap).ap }),
+            ActiveKind::Infra => Some(unsafe { &(*self.storage.get().infra).ap }),
+            ActiveKind::MeshAp => Some(unsafe { &(*self.storage.get().mesh_ap).ap }),
             _ => None,
         }
     }
@@ -957,7 +1561,8 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
         self.sta_mac = io.get_iface_mac(sys::rs_mac_interface_type_t::STA_1_MAC_INTERFACE_TYPE);
         self.ap_mac = io.get_iface_mac(sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE);
         self.mesh_mac = io.get_iface_mac(sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE);
-        self.tx_sw_q.reset();
+        self.tx_sw_q_mesh.reset();
+        self.tx_sw_q_ap.reset();
         self.last_ap_synced_ch = self.cfg.channel.clamp(1, 13);
 
         io.set_operating_mode(self.cfg.mode);
@@ -970,9 +1575,9 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             // is a Drop-free POD valid from zeroed bytes, and `kind` is set
             // immediately after the zero-init so no accessor can observe the
             // intermediate state.
-            core::ptr::write_bytes(&mut self.storage as *mut StackStorage<IO>, 0, 1);
+            let st = self.storage.zero_init();
             self.kind = ActiveKind::Mesh;
-            &mut *self.storage.mesh
+            &mut *st.mesh
         }
     }
 
@@ -981,9 +1586,9 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             // SAFETY: see the `StackStorage` invariant contract — `MeshApStack`
             // is a Drop-free POD valid from zeroed bytes, and `kind` is set
             // immediately after zero-init.
-            core::ptr::write_bytes(&mut self.storage as *mut StackStorage<IO>, 0, 1);
+            let st = self.storage.zero_init();
             self.kind = ActiveKind::MeshAp;
-            &mut *self.storage.mesh_ap
+            &mut *st.mesh_ap
         }
     }
 
@@ -992,9 +1597,9 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             // SAFETY: see the `StackStorage` invariant contract — `InfraStack`
             // is a Drop-free POD valid from zeroed bytes, and `kind` is set
             // immediately after the zero-init.
-            core::ptr::write_bytes(&mut self.storage as *mut StackStorage<IO>, 0, 1);
+            let st = self.storage.zero_init();
             self.kind = ActiveKind::Infra;
-            let infra = &mut *self.storage.infra;
+            let infra = &mut *st.infra;
             infra.ba.set_reorder_timeout_us(DEFAULT_REORDER_TIMEOUT_US);
             infra.ba.set_addba_timeout_us(DEFAULT_ADDBA_TIMEOUT_US);
             infra
@@ -1062,7 +1667,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                 let mcfg = MeshConfig::from(&self.cfg);
                 let mesh_mac = self.mesh_mac;
                 let mesh = if self.kind == ActiveKind::Mesh {
-                    unsafe { &mut *self.storage.mesh }
+                    unsafe { &mut *self.storage.get_mut().mesh }
                 } else {
                     self.zero_storage_as_mesh()
                 };
@@ -1131,7 +1736,8 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             return;
         }
         self.started = false;
-        self.tx_sw_q.clear();
+        self.tx_sw_q_mesh.clear();
+        self.tx_sw_q_ap.clear();
         match self.cfg.mode {
             OperatingMode::Mesh => {
                 self.clear_mesh_ba_sessions(io);
@@ -1394,6 +2000,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                 }
             }
         }
+        self.drain_tx_queues(now_us, io);
     }
 
     fn sync_ap_channel_to_sta(&mut self) {
@@ -1422,7 +2029,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
         io: &mut IO,
     ) {
         if frame.len() < 16 {
-            self.tx_sw_q.drain(io);
+            self.drain_tx_queues(now_us, io);
             return;
         }
         let mode = self.cfg.mode;
@@ -1430,11 +2037,85 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
         let ap_mac = self.ap_mac;
         let kind = self.kind;
 
+        // Synchronise SoftAP power-save transitions and PS-Poll ahead of `ApCore`
+        // so pre-encrypted frames parked in `tx_sw_q_ap` always drain strictly BEFORE
+        // newly-encrypted `ps_pool` frames (preserving CCMP PN and TCP sequence order).
+        let mut sleep_tbl = self.build_ap_sleep_table();
+        if sleep_tbl.active && hw_crypto_status != RxCryptoStatus::HwMicErr {
+            let fc = u16::from_le_bytes([frame[0], frame[1]]);
+            let ftype = ((fc >> 2) & 0x03) as u8;
+            let stype = ((fc >> 4) & 0x0f) as u8;
+            if ftype == FC_TYPE_CTRL && stype == 10 && frame.len() >= 16 {
+                let bssid: MacAddr = [
+                    frame[4], frame[5], frame[6], frame[7], frame[8], frame[9],
+                ];
+                let ta: MacAddr = [
+                    frame[10], frame[11], frame[12], frame[13], frame[14], frame[15],
+                ];
+                if bssid == sleep_tbl.ap_mac && sleep_tbl.find_idx(&ta).is_some() {
+                    let extra_ps = self.ap().map_or(0, |ap| ap.ps_queued_for_mac(&ta));
+                    match self.tx_sw_q_ap.pop_one_for_ps_poll(&ta, extra_ps, now_us, io) {
+                        PsPollQueueResult::Sent | PsPollQueueResult::Backpressured => {
+                            match self.kind {
+                                ActiveKind::Infra => unsafe {
+                                    let infra = &mut *self.storage.get_mut().infra;
+                                    infra.ap.note_client_rx_activity(
+                                        &ta,
+                                        rx_ctrl.rssi,
+                                        now_us,
+                                        &mut infra.rates,
+                                    );
+                                },
+                                ActiveKind::MeshAp => unsafe {
+                                    let ma = &mut *self.storage.get_mut().mesh_ap;
+                                    ma.ap.note_client_rx_activity(
+                                        &ta,
+                                        rx_ctrl.rssi,
+                                        now_us,
+                                        &mut ma.ap_rates,
+                                    );
+                                },
+                                _ => {}
+                            }
+                            self.sync_ap_external_tim_mask(&sleep_tbl);
+                            return;
+                        }
+                        PsPollQueueResult::Empty => {}
+                    }
+                }
+            } else if ftype == FC_TYPE_DATA && frame.len() >= 24 {
+                let to_ds = (frame[1] & 0x01) != 0;
+                let from_ds = (frame[1] & 0x02) != 0;
+                if to_ds && !from_ds && frame[4..10] == sleep_tbl.ap_mac {
+                    let ta: MacAddr = [
+                        frame[10], frame[11], frame[12], frame[13], frame[14], frame[15],
+                    ];
+                    let new_ps = (frame[1] & 0x10) != 0;
+                    sleep_tbl.set_client_sleeping(&ta, new_ps);
+                    if !new_ps {
+                        // Client just woke (`PM=0`): flush its pre-encrypted `tx_sw_q_ap`
+                        // frames first before `ApCore` pops `ps_pool`.
+                        self.tx_sw_q_ap.drain_ap(&sleep_tbl, now_us, io);
+                    }
+                }
+            }
+        }
+
+        if kind == ActiveKind::Uninit {
+            self.drain_tx_queues(now_us, io);
+            return;
+        }
         let mut need_sync_ap_ch = false;
         {
-            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let mut qio = QueuedBackendIo::new(
+                io,
+                &mut self.tx_sw_q_mesh,
+                &mut self.tx_sw_q_ap,
+                sleep_tbl,
+                now_us,
+            );
             let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
-                unsafe { cast_storage_io(&mut self.storage) };
+                unsafe { cast_storage_io(self.storage.get_mut()) };
 
             match mode {
                 OperatingMode::Mesh => {
@@ -1650,7 +2331,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
         if need_sync_ap_ch {
             self.sync_ap_channel_to_sta();
         }
-        self.tx_sw_q.drain(io);
+        self.drain_tx_queues(now_us, io);
     }
 
     #[inline(never)]
@@ -1663,10 +2344,20 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
     ) -> bool {
         let mode = self.cfg.mode;
         let kind = self.kind;
+        let sleep_tbl = self.build_ap_sleep_table();
+        if kind == ActiveKind::Uninit {
+            return false;
+        }
         let ok = {
-            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let mut qio = QueuedBackendIo::new(
+                io,
+                &mut self.tx_sw_q_mesh,
+                &mut self.tx_sw_q_ap,
+                sleep_tbl,
+                now_us,
+            );
             let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
-                unsafe { cast_storage_io(&mut self.storage) };
+                unsafe { cast_storage_io(self.storage.get_mut()) };
             match iface {
                 sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE => {
                     if mode == OperatingMode::Mesh && kind == ActiveKind::Mesh {
@@ -1717,7 +2408,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                 }
             }
         };
-        self.tx_sw_q.drain(io);
+        self.drain_tx_queues(now_us, io);
         ok
     }
 
@@ -1725,13 +2416,23 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
     pub fn on_tx_status(&mut self, status: &TxOutcome, now_us: i64, io: &mut IO) {
         // Immediately refill the hardware TX slot freed by this completion before
         // processing link-metric / Minstrel updates.
-        self.tx_sw_q.drain(io);
+        self.drain_tx_queues(now_us, io);
         let mode = self.cfg.mode;
         let kind = self.kind;
+        if kind == ActiveKind::Uninit {
+            return;
+        }
+        let sleep_tbl = self.build_ap_sleep_table();
         {
-            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let mut qio = QueuedBackendIo::new(
+                io,
+                &mut self.tx_sw_q_mesh,
+                &mut self.tx_sw_q_ap,
+                sleep_tbl,
+                now_us,
+            );
             let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
-                unsafe { cast_storage_io(&mut self.storage) };
+                unsafe { cast_storage_io(self.storage.get_mut()) };
             match mode {
                 OperatingMode::Mesh => {
                     if kind == ActiveKind::Mesh {
@@ -1767,39 +2468,58 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                 }
             }
         }
-        self.tx_sw_q.drain(io);
+        self.drain_tx_queues(now_us, io);
     }
 
     #[inline(never)]
     pub fn tick(&mut self, now_us: i64, io: &mut IO) {
-        self.tx_sw_q.drain(io);
+        self.drain_tx_queues(now_us, io);
         let mode = self.cfg.mode;
         let kind = self.kind;
+        let sleep_tbl = self.build_ap_sleep_table();
         if mode == OperatingMode::Mesh {
             if kind == ActiveKind::Mesh {
-                let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+                let mut qio = QueuedBackendIo::new(
+                    io,
+                    &mut self.tx_sw_q_mesh,
+                    &mut self.tx_sw_q_ap,
+                    sleep_tbl,
+                    now_us,
+                );
                 let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
-                    unsafe { cast_storage_io(&mut self.storage) };
+                    unsafe { cast_storage_io(self.storage.get_mut()) };
                 unsafe { (*st.mesh).tick(now_us, &mut qio) };
             }
-            self.tx_sw_q.drain(io);
+            self.drain_tx_queues(now_us, io);
             return;
         }
         if mode == OperatingMode::MeshAp {
             if kind == ActiveKind::MeshAp {
-                let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+                let mut qio = QueuedBackendIo::new(
+                    io,
+                    &mut self.tx_sw_q_mesh,
+                    &mut self.tx_sw_q_ap,
+                    sleep_tbl,
+                    now_us,
+                );
                 let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
-                    unsafe { cast_storage_io(&mut self.storage) };
+                    unsafe { cast_storage_io(self.storage.get_mut()) };
                 unsafe { (*st.mesh_ap).tick(now_us, &mut qio) };
             }
-            self.tx_sw_q.drain(io);
+            self.drain_tx_queues(now_us, io);
             return;
         }
 
         if kind == ActiveKind::Infra {
-            let mut qio = QueuedBackendIo::new(io, &mut self.tx_sw_q);
+            let mut qio = QueuedBackendIo::new(
+                io,
+                &mut self.tx_sw_q_mesh,
+                &mut self.tx_sw_q_ap,
+                sleep_tbl,
+                now_us,
+            );
             let st: &mut StackStorage<QueuedBackendIo<'_, IO>> =
-                unsafe { cast_storage_io(&mut self.storage) };
+                unsafe { cast_storage_io(self.storage.get_mut()) };
             let infra = unsafe { &mut *st.infra };
             let _ = infra
                 .ampdu_tx
@@ -1897,7 +2617,7 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             }
         }
         self.sync_ap_channel_to_sta();
-        self.tx_sw_q.drain(io);
+        self.drain_tx_queues(now_us, io);
     }
 }
 
@@ -2064,7 +2784,7 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                     write_str(&mut line, &mut p, " cap_drop=");
                     write_u32_dec(&mut line, &mut p, drops);
                 }
-                let txq_drops = rt.tx_sw_q.dropped();
+                let txq_drops = rt.tx_sw_q_mesh.dropped().saturating_add(rt.tx_sw_q_ap.dropped());
                 if txq_drops > 0 {
                     write_str(&mut line, &mut p, " txq_drop=");
                     write_u32_dec(&mut line, &mut p, txq_drops);
@@ -2183,6 +2903,24 @@ pub extern "C" fn rust_mac_task() {
     use core::ffi::c_void;
     use ffi::sys::{rs_event_type_t, rs_get_next_mac_event_raw, rs_request_tx_pwctrl_background};
 
+    const RX_STAGE_BUF_LEN: usize = 3964;
+
+    #[cfg(all(
+        openmac_target_esp32s3,
+        any(target_arch = "xtensa", target_os = "none")
+    ))]
+    #[repr(C)]
+    struct MacTaskArena {
+        rt: MacRuntime<HardwareBackendIo>,
+        rx_stage: [u8; RX_STAGE_BUF_LEN],
+    }
+
+    #[cfg(not(all(
+        openmac_target_esp32s3,
+        any(target_arch = "xtensa", target_os = "none")
+    )))]
+    static mut STATIC_RX_STAGE: [u8; RX_STAGE_BUF_LEN] = [0u8; RX_STAGE_BUF_LEN];
+
     ffi::log_msg(3, "rust_mac", "Rust 802.11 MAC task started");
 
     let mut io = HardwareBackendIo;
@@ -2190,38 +2928,43 @@ pub extern "C" fn rust_mac_task() {
         openmac_target_esp32s3,
         any(target_arch = "xtensa", target_os = "none")
     )))]
-    let rt_ptr = {
+    let (rt_ptr, rx_stage_ptr) = {
         // Zero-initialise static `.dram0.bss` runtime directly in place (zero stack temporary).
         let p = core::ptr::addr_of_mut!(STATIC_MAC_RUNTIME) as *mut MacRuntime<HardwareBackendIo>;
-        unsafe { core::ptr::write_bytes(p, 0, 1) };
-        p
+        let s = core::ptr::addr_of_mut!(STATIC_RX_STAGE);
+        unsafe {
+            core::ptr::write_bytes(p, 0, 1);
+            core::ptr::write_bytes(s, 0, 1);
+        }
+        (p, s)
     };
     #[cfg(all(
         openmac_target_esp32s3,
         any(target_arch = "xtensa", target_os = "none")
     ))]
-    let rt_ptr = unsafe {
+    let (rt_ptr, rx_stage_ptr) = unsafe {
         const MALLOC_CAP_SPIRAM: u32 = 1 << 10;
-        let sz = core::mem::size_of::<MacRuntime<HardwareBackendIo>>();
+        let sz = core::mem::size_of::<MacTaskArena>();
         let mut p = openmac_idf_sys::raw::heap_caps_calloc(
             1,
             sz,
             MALLOC_CAP_SPIRAM | openmac_idf_sys::raw::MALLOC_CAP_8BIT,
-        ) as *mut MacRuntime<HardwareBackendIo>;
+        ) as *mut MacTaskArena;
         if p.is_null() {
             p = openmac_idf_sys::raw::heap_caps_calloc(
                 1,
                 sz,
                 openmac_idf_sys::raw::MALLOC_CAP_INTERNAL | openmac_idf_sys::raw::MALLOC_CAP_8BIT,
-            ) as *mut MacRuntime<HardwareBackendIo>;
+            ) as *mut MacTaskArena;
             ffi::log_msg(3, "rust_mac", "MacRuntime allocated in internal DRAM");
         } else {
             ffi::log_msg(3, "rust_mac", "MacRuntime allocated in PSRAM");
         }
         assert!(!p.is_null(), "rust_mac: failed to allocate MacRuntime");
-        p
+        (core::ptr::addr_of_mut!((*p).rt), core::ptr::addr_of_mut!((*p).rx_stage))
     };
     let rt = unsafe { &mut *rt_ptr };
+    let rx_stage = unsafe { &mut *rx_stage_ptr };
     let mut now_us = init_runtime_from_c(rt, &mut io);
 
     let mut last_pwctrl_us = now_us;
@@ -2234,6 +2977,7 @@ pub extern "C" fn rust_mac_task() {
     #[inline(always)]
     unsafe fn dispatch_raw_mac_event(
         rt: &mut MacRuntime<HardwareBackendIo>,
+        rx_stage: &mut [u8; RX_STAGE_BUF_LEN],
         io: &mut HardwareBackendIo,
         event_type: ffi::sys::rs_event_type_t,
         ptr: *mut core::ffi::c_void,
@@ -2249,6 +2993,7 @@ pub extern "C" fn rust_mac_task() {
             rs_event_type_t::EVENT_TYPE_PHY_RX_DATA if !ptr.is_null() => {
                 let item = ptr as *mut dma_list_item;
                 let pkt = (*item).packet;
+                let mut staged: Option<(usize, RxFrameMeta, RxCryptoStatus)> = None;
                 if !pkt.is_null() {
                     let rx_ctrl = &(*pkt).rx_ctrl;
                     let sig_len = rx_ctrl.sig_len() as usize;
@@ -2263,11 +3008,14 @@ pub extern "C" fn rust_mac_task() {
                     // enforces `sig_len <= RX_BUFFER_SIZE` per target before queueing).
                     if rx_state_ok && sig_len >= 20 && sig_len <= 3964 {
                         let frame_len = sig_len - 4;
-                        let frame =
-                            core::slice::from_raw_parts((*pkt).payload.as_ptr(), frame_len);
                         let hw_st = RxCryptoStatus::from(rs_dma_get_hw_crypto_status(item));
                         let meta = rx_meta_from_hw(rx_ctrl, hw_st);
-                        rt.on_rx_frame(frame, &meta, hw_st, now_us, io);
+                        core::ptr::copy_nonoverlapping(
+                            (*pkt).payload.as_ptr(),
+                            rx_stage.as_mut_ptr(),
+                            frame_len,
+                        );
+                        staged = Some((frame_len, meta, hw_st));
                     } else if !rx_state_ok {
                         *rx_err_count = rx_err_count.wrapping_add(1);
                         if *rx_err_count <= 10 || (*rx_err_count % 500) == 0 {
@@ -2281,7 +3029,13 @@ pub extern "C" fn rust_mac_task() {
                         }
                     }
                 }
+                // Recycle the internal-SRAM RX DMA descriptor immediately BEFORE running
+                // dual-CCMP decryption/encryption, L2 bridging, and TX submission so WDEV
+                // never exhausts `RX_CHAIN_BEGIN` or suppresses SIFS Auto-ACKs on bursts.
                 rs_recycle_dma_item(item);
+                if let Some((frame_len, meta, hw_st)) = staged {
+                    rt.on_rx_frame(&rx_stage[..frame_len], &meta, hw_st, now_us, io);
+                }
             }
             rs_event_type_t::EVENT_TYPE_MAC_TX_DATA_FRAME if !ptr.is_null() => {
                 if len >= 15 {
@@ -2321,6 +3075,7 @@ pub extern "C" fn rust_mac_task() {
             unsafe {
                 dispatch_raw_mac_event(
                     rt,
+                    rx_stage,
                     &mut io,
                     event_type,
                     ptr,
@@ -2339,6 +3094,7 @@ pub extern "C" fn rust_mac_task() {
                     now_us = io.now_us();
                     dispatch_raw_mac_event(
                         rt,
+                        rx_stage,
                         &mut io,
                         event_type,
                         ptr,
@@ -3218,14 +3974,14 @@ mod tests {
             ));
         }
 
-        // First 3 frames entered the 3 HW slots; frames 4..12 queued in `tx_sw_q` with 0 drops.
+        // First 3 frames entered the 3 HW slots; frames 4..12 queued in `tx_sw_q_mesh` with 0 drops.
         assert_eq!(io1.inflight_data, 3);
         assert_eq!(io1.inner.tx_queue.len(), 3);
-        assert_eq!(rt1.tx_sw_q.len(), 9);
-        assert_eq!(rt1.tx_sw_q.dropped(), 0);
+        assert_eq!(rt1.tx_sw_q_mesh.len(), 9);
+        assert_eq!(rt1.tx_sw_q_mesh.dropped(), 0);
         assert!(rt1.tx_pending());
 
-        // Management frames (e.g. scheduled beacons on tick) bypass `tx_sw_q` even while
+        // Management frames (e.g. scheduled beacons on tick) bypass `tx_sw_q_mesh` even while
         // all 3 data slots are occupied and 9 data frames are queued.
         let mgmt_before = io1.mgmt_tx_count;
         t += 120_000;
@@ -3234,12 +3990,12 @@ mod tests {
             io1.mgmt_tx_count > mgmt_before,
             "management frames must bypass full data queue"
         );
-        assert_eq!(rt1.tx_sw_q.len(), 9);
+        assert_eq!(rt1.tx_sw_q_mesh.len(), 9);
 
         // Drain all 12 data frames one completion at a time and verify strict FIFO delivery
         // (both sequence order and CCMP PN monotonicity accepted cleanly by `rt2`).
         let mut delivered_tags = std::vec::Vec::new();
-        while io1.inflight_data > 0 || !rt1.tx_sw_q.is_empty() {
+        while io1.inflight_data > 0 || !rt1.tx_sw_q_mesh.is_empty() {
             // Deliver all currently emitted frames from `io1.inner.tx_queue` to `rt2`.
             let pending = io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>();
             for tx in pending {
@@ -3262,8 +4018,8 @@ mod tests {
             }
         }
 
-        assert_eq!(rt1.tx_sw_q.len(), 0);
-        assert_eq!(rt1.tx_sw_q.dropped(), 0);
+        assert_eq!(rt1.tx_sw_q_mesh.len(), 0);
+        assert_eq!(rt1.tx_sw_q_mesh.dropped(), 0);
         assert!(!rt1.tx_pending());
         assert_eq!(rt2.mesh().unwrap().stats().fwd.rx_decrypt_errors, 0);
         assert_eq!(io2.rx_eth.len(), 12);
@@ -3271,5 +4027,525 @@ mod tests {
             delivered_tags.push(eth[16]);
         }
         assert_eq!(delivered_tags, (0u8..12).collect::<std::vec::Vec<u8>>());
+    }
+
+    #[test]
+    fn tx_sw_q_ap_parks_on_pm1_without_blocking_mesh_and_drains_ahead_of_ps_pool() {
+        struct SlotLimitedIo {
+            inner: SimIo,
+            inflight_data: usize,
+            max_data_slots: usize,
+        }
+
+        impl MacBackendIo for SlotLimitedIo {
+            fn now_us(&self) -> i64 {
+                self.inner.now_us()
+            }
+            fn fill_random(&mut self, out: &mut [u8]) -> Result<(), ()> {
+                self.inner.fill_random(out)
+            }
+            fn tx_80211(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+                let is_data = !req.payload.is_empty() && (req.payload[0] & 0x0c) == 0x08;
+                if is_data {
+                    if self.inflight_data >= self.max_data_slots {
+                        return Err(());
+                    }
+                    self.inflight_data += 1;
+                }
+                self.inner.tx_80211(req)
+            }
+            fn tx_ampdu_batch(
+                &mut self,
+                requests: &[TxFrameRequest<'_>],
+                tid: u8,
+                flags: u8,
+                crypto_key_slot: u8,
+                rate: u32,
+                tx_ctx: usize,
+            ) -> Result<(), ()> {
+                self.inner
+                    .tx_ampdu_batch(requests, tid, flags, crypto_key_slot, rate, tx_ctx)
+            }
+            fn rx_to_netif(
+                &mut self,
+                iface: sys::rs_mac_interface_type_t,
+                eth: &[u8],
+            ) -> Result<(), ()> {
+                self.inner.rx_to_netif(iface, eth)
+            }
+            fn mark_iface_up(&mut self, i: sys::rs_mac_interface_type_t) {
+                self.inner.mark_iface_up(i);
+            }
+            fn mark_iface_down(&mut self, i: sys::rs_mac_interface_type_t) {
+                self.inner.mark_iface_down(i);
+            }
+            fn change_channel_ex(&mut self, ch: u8, bw: ChannelBandwidth) {
+                self.inner.change_channel_ex(ch, bw);
+            }
+            fn set_operating_mode(&mut self, m: OperatingMode) {
+                self.inner.set_operating_mode(m);
+            }
+            fn filters_set_scanning(&mut self, s: u8, a: &MacAddr) {
+                self.inner.filters_set_scanning(s, a);
+            }
+            fn filters_set_client(&mut self, s: u8, a: &MacAddr, b: &MacAddr) {
+                self.inner.filters_set_client(s, a, b);
+            }
+            fn filters_set_ap(&mut self, s: u8, b: &MacAddr) {
+                self.inner.filters_set_ap(s, b);
+            }
+            fn filters_set_mesh(&mut self, s: u8, a: &MacAddr) {
+                self.inner.filters_set_mesh(s, a);
+            }
+            fn hw_crypto_set_key(
+                &mut self,
+                slot: u8,
+                mac: &MacAddr,
+                c: KeyCipher,
+                key: &[u8; 16],
+                p: bool,
+            ) -> bool {
+                self.inner.hw_crypto_set_key(slot, mac, c, key, p)
+            }
+            fn hw_crypto_clear_key(&mut self, slot: u8) {
+                self.inner.hw_crypto_clear_key(slot);
+            }
+            fn hw_ba_rx_setup(&mut self, p: &MacAddr, t: u8, s: u16, w: u8) -> bool {
+                self.inner.hw_ba_rx_setup(p, t, s, w)
+            }
+            fn hw_ba_rx_teardown(&mut self, p: &MacAddr, t: u8) {
+                self.inner.hw_ba_rx_teardown(p, t);
+            }
+            fn get_iface_mac(&self, i: sys::rs_mac_interface_type_t) -> MacAddr {
+                self.inner.get_iface_mac(i)
+            }
+            fn post_wifi_event(&mut self, id: i32, d: &[u8]) {
+                self.inner.post_wifi_event(id, d);
+            }
+            fn notify_coex_tbtt(&mut self) {
+                self.inner.notify_coex_tbtt();
+            }
+            fn log(&self, l: u8, t: &str, m: &str) {
+                self.inner.log(l, t, m);
+            }
+        }
+
+        let mac1 = [0x02, 0x00, 0x00, 0x00, 0xDD, 0x01];
+        let ap1 = [0x02, 0x00, 0x00, 0x00, 0xDD, 0x02];
+        let mac2 = [0x02, 0x00, 0x00, 0x00, 0xDD, 0x03];
+        let sta_mac = [0x02, 0x00, 0x00, 0x00, 0xDD, 0x04];
+
+        let mut cfg1 = OpenMacConfig::default();
+        cfg1.mode = OperatingMode::MeshAp;
+        cfg1.channel = 11;
+        cfg1.mesh_id[..8].copy_from_slice(b"psq-mesh");
+        cfg1.mesh_id_len = 8;
+        cfg1.mesh_passphrase[..12].copy_from_slice(b"psq-pass-123");
+        cfg1.mesh_passphrase_len = 12;
+        cfg1.ap_ssid[..6].copy_from_slice(b"psq-ap");
+        cfg1.ap_ssid_len = 6;
+        cfg1.ap_passphrase[..12].copy_from_slice(b"ap-wpa2-pass");
+        cfg1.ap_passphrase_len = 12;
+        cfg1.ap_auth_mode = AuthMode::Wpa2Psk;
+
+        let mut cfg2 = cfg1.clone();
+        cfg2.mode = OperatingMode::Mesh;
+        cfg2.ampdu_enabled = false;
+
+        let mut client_cfg = OpenMacConfig::default();
+        client_cfg.mode = OperatingMode::Sta;
+        client_cfg.channel = 11;
+        client_cfg.ampdu_enabled = false;
+        client_cfg.sta_ssid[..6].copy_from_slice(b"psq-ap");
+        client_cfg.sta_ssid_len = 6;
+        client_cfg.sta_passphrase[..12].copy_from_slice(b"ap-wpa2-pass");
+        client_cfg.sta_passphrase_len = 12;
+        client_cfg.sta_auth_mode = AuthMode::Wpa2Psk;
+
+        let mut rt1 = std::boxed::Box::new(MacRuntime::empty());
+        let mut rt2 = std::boxed::Box::new(MacRuntime::empty());
+        let mut rt_client = std::boxed::Box::new(MacRuntime::empty());
+        let mut io1 = SlotLimitedIo {
+            inner: SimIo::new(mac1, ap1, 111),
+            inflight_data: 0,
+            max_data_slots: 3,
+        };
+        let mut io2 = SimIo::new(mac2, mac2, 222);
+        let mut io_client = SimIo::new(sta_mac, sta_mac, 333);
+
+        rt1.init(cfg1, 1_000, &mut io1);
+        rt2.init(cfg2, 1_000, &mut io2);
+        rt_client.init(client_cfg, 1_000, &mut io_client);
+        rt1.start(1_000, &mut io1);
+        rt2.start(1_000, &mut io2);
+        rt_client.start(1_000, &mut io_client);
+
+        // 1) Peer `rt1` <-> `rt2` over 802.11s SAE.
+        let mut t = 50_000i64;
+        for _ in 0..12 {
+            rt1.tick(t, &mut io1);
+            rt2.tick(t, &mut io2);
+            for tx in io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let is_data = !tx.payload.is_empty() && (tx.payload[0] & 0x0c) == 0x08;
+                if is_data && io1.inflight_data > 0 {
+                    io1.inflight_data -= 1;
+                }
+                let (f, st) = encode_tx(&tx, &io1.inner);
+                rt2.on_rx_frame(&f, &rx_meta(11), st, t + 500, &mut io2);
+            }
+            for tx in io2.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let (f, st) = encode_tx(&tx, &io2);
+                rt1.on_rx_frame(&f, &rx_meta(11), st, t + 500, &mut io1);
+            }
+            t += 120_000;
+        }
+        assert_eq!(rt1.mesh().unwrap().stats().estab_peers, 1);
+
+        // 2) Connect WPA2-PSK `rt_client` to `rt1`'s SoftAP.
+        // Deliver a SoftAP beacon first so `rt_client` discovers `psq-ap` on channel 11.
+        t += 50_000;
+        rt1.tick(t, &mut io1);
+        for tx in io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+            let is_data = !tx.payload.is_empty() && (tx.payload[0] & 0x0c) == 0x08;
+            if is_data && io1.inflight_data > 0 {
+                io1.inflight_data -= 1;
+            }
+            let (f, st) = encode_tx(&tx, &io1.inner);
+            rt_client.on_rx_frame(&f, &rx_meta(11), st, t + 100, &mut io_client);
+        }
+        rt_client.handle_command(
+            &MacCommand {
+                kind: MacCommandKind::StaConnect,
+                mode: OperatingMode::Sta,
+                channel: 0,
+                bw: ChannelBandwidth::Bw20,
+                mac: ZERO_MAC,
+                reason_code: 0,
+                active_scan: true,
+            },
+            None,
+            t + 500,
+            &mut io_client,
+        );
+        for _ in 0..12 {
+            t += 4_000;
+            rt1.tick(t, &mut io1);
+            rt_client.tick(t, &mut io_client);
+            for tx in io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let is_data = !tx.payload.is_empty() && (tx.payload[0] & 0x0c) == 0x08;
+                if is_data && io1.inflight_data > 0 {
+                    io1.inflight_data -= 1;
+                }
+                let (f, st) = encode_tx(&tx, &io1.inner);
+                rt_client.on_rx_frame(&f, &rx_meta(11), st, t + 200, &mut io_client);
+            }
+            for tx in io_client.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let (f, st) = encode_tx(&tx, &io_client);
+                rt1.on_rx_frame(&f, &rx_meta(11), st, t + 200, &mut io1);
+            }
+        }
+        assert_eq!(rt_client.sta().unwrap().state, StaState::Connected);
+        assert_eq!(rt1.ap().unwrap().authorized_count(), 1);
+
+        // 3) Warm up HWMP path (`PREQ` -> `PREP`) between `rt1` and `rt2`.
+        let warmup_eth = [
+            mac2[0], mac2[1], mac2[2], mac2[3], mac2[4], mac2[5],
+            mac1[0], mac1[1], mac1[2], mac1[3], mac1[4], mac1[5],
+            0x08, 0x00, 0x00, 0x00, 0xFE, 0x00,
+        ];
+        assert!(rt1.on_tx_netif(
+            sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
+            &warmup_eth,
+            t,
+            &mut io1,
+        ));
+        for _ in 0..4 {
+            t += 5_000;
+            rt1.tick(t, &mut io1);
+            rt2.tick(t, &mut io2);
+            for tx in io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let is_data = !tx.payload.is_empty() && (tx.payload[0] & 0x0c) == 0x08;
+                if is_data && io1.inflight_data > 0 {
+                    io1.inflight_data -= 1;
+                }
+                let (f, st) = encode_tx(&tx, &io1.inner);
+                rt2.on_rx_frame(&f, &rx_meta(11), st, t + 500, &mut io2);
+            }
+            for tx in io2.tx_queue.drain(..).collect::<std::vec::Vec<_>>() {
+                let (f, st) = encode_tx(&tx, &io2);
+                rt1.on_rx_frame(&f, &rx_meta(11), st, t + 500, &mut io1);
+            }
+        }
+        assert_eq!(io2.rx_eth.len(), 1);
+        io1.inner.tx_queue.clear();
+        io1.inflight_data = 0;
+        io2.rx_eth.clear();
+        io_client.rx_eth.clear();
+
+        // 4) Send 6 download frames (0..6) to awake `sta_mac` while 3 HW data slots exist:
+        //    frames 0..3 enter HW TX slots; frames 3..6 sit pre-encrypted in `tx_sw_q_ap`.
+        let make_ap_eth = |tag: u8| -> [u8; 18] {
+            [
+                sta_mac[0], sta_mac[1], sta_mac[2], sta_mac[3], sta_mac[4], sta_mac[5],
+                ap1[0], ap1[1], ap1[2], ap1[3], ap1[4], ap1[5],
+                0x08, 0x00, 0xCA, 0xFE, tag, tag ^ 0x5A,
+            ]
+        };
+        for tag in 0u8..6 {
+            assert!(rt1.on_tx_netif(
+                sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE,
+                &make_ap_eth(tag),
+                t + tag as i64,
+                &mut io1,
+            ));
+        }
+        assert_eq!(io1.inflight_data, 3);
+        assert_eq!(rt1.tx_sw_q_ap.len(), 3);
+        assert!(rt1.tx_pending());
+
+        // 5) `sta_mac` enters power-save (`PM=1`), then 3 more download frames (6..9) arrive
+        //    (buffered unencrypted in `ap.ps_pool`). Complete the 3 in-flight HW slots (0..3).
+        let make_qos_null = |pm: bool| -> [u8; 26] {
+            let mut f = [0u8; 26];
+            f[0] = (crate::frame::FC_TYPE_DATA << 2) | (crate::frame::FC_STYPE_QOS_NULL << 4);
+            f[1] = 0x01 | if pm { 0x10 } else { 0x00 };
+            f[4..10].copy_from_slice(&ap1);
+            f[10..16].copy_from_slice(&sta_mac);
+            f[16..22].copy_from_slice(&ap1);
+            f
+        };
+        t += 1_000;
+        rt1.on_rx_frame(
+            &make_qos_null(true),
+            &rx_meta(11),
+            RxCryptoStatus::None,
+            t,
+            &mut io1,
+        );
+        assert!(rt1.ap().unwrap().is_ap_client_sleeping(&sta_mac));
+
+        for tag in 6u8..9 {
+            assert!(rt1.on_tx_netif(
+                sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE,
+                &make_ap_eth(tag),
+                t + 100 + tag as i64,
+                &mut io1,
+            ));
+        }
+        assert_eq!(rt1.ap().unwrap().ps_queued_for_mac(&sta_mac), 3);
+
+        // Deliver in-flight frames 0..3 to `rt_client` and free all 3 HW slots:
+        // frames 3..6 in `tx_sw_q_ap` MUST remain parked without transmitting into dead air!
+        let inflight_ap = io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>();
+        assert_eq!(inflight_ap.len(), 3);
+        for tx in inflight_ap {
+            let (f, st) = encode_tx(&tx, &io1.inner);
+            rt_client.on_rx_frame(&f, &rx_meta(11), st, t + 300, &mut io_client);
+            io1.inflight_data -= 1;
+            t += 200;
+            rt1.on_tx_status(
+                &TxOutcome {
+                    peer_mac: sta_mac,
+                    rate: tx.rate,
+                    flags: tx.flags,
+                    retry_count: 0,
+                    acked: true,
+                    tx_ctx: 0,
+                },
+                t,
+                &mut io1,
+            );
+        }
+        assert_eq!(io1.inflight_data, 0);
+        assert!(
+            io1.inner.tx_queue.is_empty(),
+            "sleeping client frames in tx_sw_q_ap must NOT transmit into dead air"
+        );
+        assert_eq!(rt1.tx_sw_q_ap.len(), 3);
+        assert!(
+            !rt1.tx_pending(),
+            "sleeping parked tx_sw_q_ap frames must not spin tx_pending()"
+        );
+        assert_ne!(
+            rt1.ap().unwrap().external_tim_mask,
+            0,
+            "external_tim_mask must advertise parked tx_sw_q_ap frames"
+        );
+
+        // 6) Cross-VIF HoL check: burst 5 Mesh frames (100..105) to `rt2` while `sta_mac` sleeps.
+        //    `tx_sw_q_mesh` must drain all 5 cleanly without waiting on `tx_sw_q_ap`!
+        for seq_tag in 100u8..105 {
+            let eth = [
+                mac2[0], mac2[1], mac2[2], mac2[3], mac2[4], mac2[5],
+                mac1[0], mac1[1], mac1[2], mac1[3], mac1[4], mac1[5],
+                0x08, 0x00, 0xBB, 0x66, seq_tag, seq_tag ^ 0xFF,
+            ];
+            assert!(rt1.on_tx_netif(
+                sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
+                &eth,
+                t + seq_tag as i64,
+                &mut io1,
+            ));
+        }
+        assert_eq!(io1.inflight_data, 3);
+        assert_eq!(rt1.tx_sw_q_mesh.len(), 2);
+        assert!(rt1.tx_pending());
+
+        while io1.inflight_data > 0 || !rt1.tx_sw_q_mesh.is_empty() {
+            let pending = io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>();
+            for tx in pending {
+                let is_data = !tx.payload.is_empty() && (tx.payload[0] & 0x0c) == 0x08;
+                let (f, st) = encode_tx(&tx, &io1.inner);
+                rt2.on_rx_frame(&f, &rx_meta(11), st, t + 100, &mut io2);
+                if is_data {
+                    io1.inflight_data -= 1;
+                    t += 200;
+                    rt1.on_tx_status(
+                        &TxOutcome {
+                            peer_mac: mac2,
+                            rate: tx.rate,
+                            flags: tx.flags,
+                            retry_count: 0,
+                            acked: true,
+                            tx_ctx: 0,
+                        },
+                        t,
+                        &mut io1,
+                    );
+                }
+            }
+        }
+        assert_eq!(io2.rx_eth.len(), 5);
+        let mesh_tags: std::vec::Vec<u8> = io2.rx_eth.iter().map(|(_, e)| e[16]).collect();
+        assert_eq!(mesh_tags, std::vec![100, 101, 102, 103, 104]);
+        assert_eq!(
+            rt1.tx_sw_q_ap.len(),
+            3,
+            "parked AP frames must remain untouched while Mesh drains"
+        );
+        assert!(!rt1.tx_pending());
+
+        // 7) PS-Poll while still PM=1: MUST pop frame 3 from `tx_sw_q_ap` (NOT frame 6 from `ps_pool`),
+        //    set `MoreData` (bit 5 of FC1), and preserve CCMP MIC validity!
+        let mut psp_buf = [0u8; 32];
+        let psp_len = {
+            let mut w = crate::frame::BufWriter::new(&mut psp_buf);
+            crate::frame::ControlFrame::ps_poll(1, ap1, sta_mac)
+                .write(&mut w)
+                .unwrap();
+            w.len()
+        };
+        t += 500;
+        rt1.on_rx_frame(
+            &psp_buf[..psp_len],
+            &rx_meta(11),
+            RxCryptoStatus::None,
+            t,
+            &mut io1,
+        );
+        assert_eq!(rt1.tx_sw_q_ap.len(), 2);
+        assert_eq!(rt1.ap().unwrap().ps_queued_for_mac(&sta_mac), 3);
+        assert_eq!(io1.inner.tx_queue.len(), 1);
+        {
+            let psp_tx = io1.inner.tx_queue.remove(0);
+            assert_ne!(
+                psp_tx.payload[1] & 0x20,
+                0,
+                "PS-Poll response from tx_sw_q_ap must set MoreData while backlog remains"
+            );
+            let (f, st) = encode_tx(&psp_tx, &io1.inner);
+            rt_client.on_rx_frame(&f, &rx_meta(11), st, t + 100, &mut io_client);
+            io1.inflight_data -= 1;
+            t += 200;
+            rt1.on_tx_status(
+                &TxOutcome {
+                    peer_mac: sta_mac,
+                    rate: psp_tx.rate,
+                    flags: psp_tx.flags,
+                    retry_count: 0,
+                    acked: true,
+                    tx_ctx: 0,
+                },
+                t,
+                &mut io1,
+            );
+        }
+        assert_eq!(io_client.rx_eth.len(), 4);
+        assert_eq!(io_client.rx_eth[3].1[16], 3);
+
+        // 8) Wake with `PM=0`: frames 4, 5 (`tx_sw_q_ap`) MUST emit strictly BEFORE frames 6, 7, 8 (`ps_pool`)!
+        t += 500;
+        rt1.on_rx_frame(
+            &make_qos_null(false),
+            &rx_meta(11),
+            RxCryptoStatus::None,
+            t,
+            &mut io1,
+        );
+        while io1.inflight_data > 0
+            || !rt1.tx_sw_q_ap.is_empty()
+            || rt1.ap().unwrap().ps_queued_for_mac(&sta_mac) > 0
+        {
+            let pending = io1.inner.tx_queue.drain(..).collect::<std::vec::Vec<_>>();
+            if pending.is_empty() {
+                t += 1_000;
+                rt1.tick(t, &mut io1);
+                continue;
+            }
+            for tx in pending {
+                let is_data = !tx.payload.is_empty() && (tx.payload[0] & 0x0c) == 0x08;
+                let (f, st) = encode_tx(&tx, &io1.inner);
+                rt_client.on_rx_frame(&f, &rx_meta(11), st, t + 100, &mut io_client);
+                if is_data {
+                    io1.inflight_data -= 1;
+                    t += 200;
+                    rt1.on_tx_status(
+                        &TxOutcome {
+                            peer_mac: sta_mac,
+                            rate: tx.rate,
+                            flags: tx.flags,
+                            retry_count: 0,
+                            acked: true,
+                            tx_ctx: 0,
+                        },
+                        t,
+                        &mut io1,
+                    );
+                }
+            }
+        }
+
+        assert_eq!(rt1.tx_sw_q_ap.len(), 0);
+        assert_eq!(rt1.ap().unwrap().ps_queued_for_mac(&sta_mac), 0);
+        assert_eq!(rt1.ap().unwrap().external_tim_mask, 0);
+        assert_eq!(rt_client.sta().unwrap().stats.rx_decrypt_errors, 0);
+        let ap_tags: std::vec::Vec<u8> = io_client.rx_eth.iter().map(|(_, e)| e[16]).collect();
+        assert_eq!(ap_tags, (0u8..9).collect::<std::vec::Vec<u8>>());
+
+        // 9) Disconnect / deauth purges any parked `tx_sw_q_ap` frames and clears `external_tim_mask`.
+        io1.inflight_data = io1.max_data_slots;
+        assert!(rt1.on_tx_netif(
+            sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE,
+            &make_ap_eth(99),
+            t + 500,
+            &mut io1,
+        ));
+        assert_eq!(rt1.tx_sw_q_ap.len(), 1);
+        rt1.handle_command(
+            &MacCommand {
+                kind: MacCommandKind::DeauthSta,
+                mode: OperatingMode::MeshAp,
+                channel: 11,
+                bw: ChannelBandwidth::Bw20,
+                mac: sta_mac,
+                reason_code: 3,
+                active_scan: false,
+            },
+            None,
+            t + 1_000,
+            &mut io1,
+        );
+        assert_eq!(rt1.tx_sw_q_ap.len(), 0);
+        assert_eq!(rt1.ap().unwrap().external_tim_mask, 0);
     }
 }

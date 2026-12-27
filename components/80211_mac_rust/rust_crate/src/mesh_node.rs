@@ -506,6 +506,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                     rate_caps,
                     rssi,
                 } => {
+                    self.peering.seed_peer_metric_from_rssi(&peer_mac, rssi);
                     self.rates
                         .upsert_peer(&peer_mac, rate_caps, rssi, local_ht40, now_us);
                     self.hwmp.on_peer_estab(&peer_mac);
@@ -766,12 +767,13 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                     self.fwd.stats.rx_decrypt_errors.saturating_add(1);
                 return;
             }
-            self.rates.update_rx_rssi(&hdr.addr2, rx_ctrl.rssi, now_us);
-            self.peering
-                .update_peer_metric(&hdr.addr2, rx_meta_to_01mbps(rx_ctrl), 0);
-
             let tid = hdr.qos_ctrl.map_or(0, |q| (q & QOS_TID_MASK) as u8);
             let is_mcast = (hdr.addr1[0] & 0x01) != 0;
+            self.rates.update_rx_rssi(&hdr.addr2, rx_ctrl.rssi, now_us);
+            if !is_mcast {
+                self.peering
+                    .update_peer_metric(&hdr.addr2, rx_meta_to_01mbps(rx_ctrl), 0);
+            }
             if !is_mcast
                 && hdr.addr1 == self.own_mac
                 && hdr.qos_ctrl.is_some()
@@ -811,7 +813,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         if hdr.subtype == FC_STYPE_ACTION {
             if hdr.protected_frame {
                 let mut plain_buf = [0u8; 512];
-                let Some((dec_hdr, _hlen, body)) =
+                let Some((mut dec_hdr, _hlen, body)) =
                     self.peering.decrypt_mgmt(frame, &mut plain_buf)
                 else {
                     return;
@@ -836,6 +838,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                         _ => {}
                     },
                     ACTION_CAT_SELF_PROTECTED => {
+                        dec_hdr.protected_frame = false;
                         self.peering
                             .handle_self_prot_action(&dec_hdr, body, now_us, io);
                     }
@@ -920,6 +923,8 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                             local_ht40,
                             now_us,
                         );
+                        self.peering
+                            .seed_peer_metric_from_rssi(&hdr.addr2, rx_ctrl.rssi);
                     }
                 }
             }
@@ -975,6 +980,10 @@ impl<IO: MacBackendIo> MeshNode<IO> {
             let rate_01 = phy_rate_to_01mbps(fb.current_rate.phy_rate, fb.current_rate.ht40);
             self.peering
                 .update_peer_metric(&status.peer_mac, rate_01, err_permille);
+        }
+        if status.acked {
+            self.hwmp
+                .on_tx_acked(&self.peering, &status.peer_mac, now_us);
         }
         if fb.newly_failed {
             self.hwmp
@@ -1804,5 +1813,83 @@ mod tests {
             }
             other => panic!("expected AddbaResp, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn peer_metric_seeds_from_rssi_and_ignores_1mbps_multicast_or_beacons() {
+        let mac0 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x41];
+        let mac1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
+
+        let mut cfg0 = make_mesh_cfg(false, MeshRootMode::NonRoot);
+        cfg0.ampdu_enabled = false;
+        let mut cfg1 = make_mesh_cfg(false, MeshRootMode::NonRoot);
+        cfg1.ampdu_enabled = false;
+
+        let mut nodes = [MeshNode::empty(), MeshNode::empty()];
+        let mut ios = [SimIo::new(mac0, 201), SimIo::new(mac1, 202)];
+        assert!(nodes[0].init(cfg0, mac0, 1_000, &mut ios[0]));
+        assert!(nodes[1].init(cfg1, mac1, 1_000, &mut ios[1]));
+
+        assert_eq!(crate::mesh_peering::rssi_seed_rate_01mbps(-38), 260);
+        assert_eq!(crate::mesh_peering::rssi_seed_rate_01mbps(-70), 130);
+        assert_eq!(crate::mesh_peering::rssi_seed_rate_01mbps(-80), 60);
+
+        let mut t = 2_000i64;
+        for _ in 0..8 {
+            nodes[0].tick(t, &mut ios[0]);
+            nodes[1].tick(t, &mut ios[1]);
+            step_sim(&mut nodes, &mut ios, &[(0, 1)], t + 500);
+            t += 120_000;
+        }
+        assert!(nodes[0].peering.is_estab(&mac1));
+        // default_rx_meta RSSI is >= -65 dBm -> seeded to 260 (26.0 Mbps), NOT 1 Mbps beacon rate (10).
+        assert_eq!(nodes[0].peering.find_peer(&mac1).unwrap().last_rate_01mbps, 260);
+
+        // Unicast HT MCS7 RX updates peer metric to 65.0 Mbps (650 in LGI rx_meta_to_01mbps).
+        assert!(nodes[1].on_tx_ethernet(&make_eth(mac0, mac1, 0x0800, b"uc-mcs7"), t, &mut ios[1]));
+        let uc_frame = ios[1].tx_queue.pop().unwrap().payload;
+        let ht_uc_meta = RxFrameMeta {
+            rssi: -38,
+            rate: 0,
+            mcs: 7,
+            sig_mode: 1,
+            cwb: false,
+            sgi: false,
+            channel: 1,
+            secondary_channel: 0,
+            filter_match: 0,
+            timestamp_us: 0,
+            hw_crypto: RxCryptoStatus::None,
+        };
+        nodes[0].on_rx_frame(&uc_frame, &ht_uc_meta, RxCryptoStatus::None, t + 1_000, &mut ios[0]);
+        let uc_metric = nodes[0].peering.find_peer(&mac1).unwrap().airtime_metric;
+        assert_eq!(nodes[0].peering.find_peer(&mac1).unwrap().last_rate_01mbps, 650);
+
+        // Subsequent 1 Mbps multicast data frame and 1 Mbps beacon must NOT overwrite unicast metric!
+        ios[1].tx_queue.clear();
+        assert!(nodes[1].on_tx_ethernet(&make_eth(crate::BROADCAST_MAC, mac1, 0x0806, b"bcast-1m"), t + 2_000, &mut ios[1]));
+        let mc_frame = ios[1].tx_queue.pop().unwrap().payload;
+        let bcast_1m_meta = RxFrameMeta {
+            rssi: -38,
+            rate: 0x00, // PHY_RATE_1M_L -> 10 (1.0 Mbps)
+            mcs: 0,
+            sig_mode: 0,
+            cwb: false,
+            sgi: false,
+            channel: 1,
+            secondary_channel: 0,
+            filter_match: 0,
+            timestamp_us: 0,
+            hw_crypto: RxCryptoStatus::None,
+        };
+        nodes[0].on_rx_frame(&mc_frame, &bcast_1m_meta, RxCryptoStatus::None, t + 3_000, &mut ios[0]);
+        ios[1].tx_queue.clear();
+        let _ = nodes[1].peering.send_beacon(t + 4_000, &mut ios[1]);
+        let bcn_frame = ios[1].tx_queue.pop().unwrap().payload;
+        nodes[0].on_rx_frame(&bcn_frame, &bcast_1m_meta, RxCryptoStatus::None, t + 4_500, &mut ios[0]);
+
+        let p = nodes[0].peering.find_peer(&mac1).unwrap();
+        assert_eq!(p.last_rate_01mbps, 650);
+        assert_eq!(p.airtime_metric, uc_metric);
     }
 }

@@ -761,6 +761,7 @@ static TX_SLOTS: SyncCell<[TxHardwareSlot; TX_SLOT_CNT]> =
 static TX_SLOTS_MUX: Spinlock = Spinlock::new();
 static S_AMPDU_STAGE: SyncCell<[[*mut u8; AMPDU_MAX_SUBFRAMES]; TX_SLOT_CNT]> =
     SyncCell::new([[ptr::null_mut(); AMPDU_MAX_SUBFRAMES]; TX_SLOT_CNT]);
+static S_AMPDU_STAGE_INITED: AtomicBool = AtomicBool::new(false);
 static S_TX_SLOTS_FULL_COUNT: AtomicU32 = AtomicU32::new(0);
 static S_TX_BA_RETRY_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -1499,17 +1500,29 @@ pub unsafe extern "C" fn openmac_hw_ba_rx_teardown(peer_mac: *const u8, tid: u8)
 // TX DMA slot programming, A-MPDU staging, & completion/reclaim
 // ---------------------------------------------------------------------------
 
-unsafe fn setup_tx_ampdu_stage() {
-    if IS_ESP32S3 {
+unsafe fn ensure_tx_ampdu_stage_allocated() {
+    if !IS_ESP32S3 || S_AMPDU_STAGE_INITED.load(Ordering::Acquire) {
+        return;
+    }
+    TX_SLOTS_MUX.enter();
+    if !S_AMPDU_STAGE_INITED.load(Ordering::Relaxed) {
+        const AMPDU_STAGE_MIN_DMA_HEADROOM: usize = 16 * 1024;
         let stage = &mut *S_AMPDU_STAGE.get();
         for s in 0..TX_SLOT_CNT {
             for i in 0..AMPDU_MAX_SUBFRAMES {
                 if stage[s][i].is_null() {
+                    if platform::dma_free_bytes()
+                        < AMPDU_STAGE_MIN_DMA_HEADROOM.saturating_add(AMPDU_STAGE_BUF_SIZE)
+                    {
+                        break;
+                    }
                     stage[s][i] = platform::dma_malloc(AMPDU_STAGE_BUF_SIZE);
                 }
             }
         }
+        S_AMPDU_STAGE_INITED.store(true, Ordering::Release);
     }
+    TX_SLOTS_MUX.exit();
 }
 
 #[inline(always)]
@@ -1895,6 +1908,8 @@ unsafe fn try_alloc_tx_slot(
                 slots[i].dma_desc_count = 0;
                 slots[i].last_tx_was_ampdu = false;
                 slots[i].hw_armed = false;
+                clear_tx_error_w1c(tx_slot_err_mask(i as u32));
+                clear_tx_complete_w1c(1u32 << (i as u32));
                 allocated = Some(i);
                 break;
             }
@@ -2039,6 +2054,9 @@ pub unsafe extern "C" fn openmac_hw_transmit_ampdu_batch(
         return false;
     }
     let b = &*batch;
+    if b.count > 1 {
+        ensure_tx_ampdu_stage_allocated();
+    }
     let flags = b.flags | (RS_TX_FLAG_AMPDU as u8);
     let mut retries_limit = HW_DEFAULT_TX_RETRIES;
     if !b.frames[0].is_null() && (*b.frames[0]).tx_retries_limit != 0 {
@@ -2250,175 +2268,194 @@ unsafe fn process_tx_complete_inner(allow_inline_pwctrl: bool) {
             let mut had_frame = false;
             let mut retrying = false;
             let mut ack_failed = false;
+            let mut need_reprogram_backoff: Option<u32> = None;
 
-            let sl = &mut (*TX_SLOTS.get())[slot as usize];
-            if sl.in_use && sl.hw_armed {
-                let no_ack = (sl.flags & (RS_TX_FLAG_NO_ACK as u8)) != 0;
-                let is_ampdu_slot = sl.last_tx_was_ampdu;
-                let mut tx_failed = slot_had_err || (!no_ack && pmd_status != 0);
+            {
+                let sl = &mut (*TX_SLOTS.get())[slot as usize];
+                if sl.in_use && sl.hw_armed {
+                    let no_ack = (sl.flags & (RS_TX_FLAG_NO_ACK as u8)) != 0;
+                    let is_ampdu_slot = sl.last_tx_was_ampdu;
+                    let mut tx_failed = slot_had_err || (!no_ack && pmd_status != 0);
 
-                let mut ba_partial_retry = false;
-                if !tx_failed && !no_ack && is_ampdu_slot && sl.frame_count > 0 {
-                    let ba_hdr = mmio::read32(tx_ba_hdr_addr(slot));
-                    let ba_bm0 = mmio::read32(tx_ba_bm0_addr(slot));
-                    let ba_bm1 = mmio::read32(tx_ba_bm1_addr(slot));
-                    let ba_bm = ((ba_bm1 as u64) << 32) | (ba_bm0 as u64);
-                    let ba_ssn = (ba_hdr & 0x0fff) as u16;
+                    let mut ba_partial_retry = false;
+                    if !tx_failed && !no_ack && is_ampdu_slot && sl.frame_count > 0 {
+                        let ba_hdr = mmio::read32(tx_ba_hdr_addr(slot));
+                        let ba_bm0 = mmio::read32(tx_ba_bm0_addr(slot));
+                        let ba_bm1 = mmio::read32(tx_ba_bm1_addr(slot));
+                        let ba_bm = ((ba_bm1 as u64) << 32) | (ba_bm0 as u64);
+                        let ba_ssn = (ba_hdr & 0x0fff) as u16;
 
-                    if ba_bm == 0 {
-                        // Zero bits set in Block Ack bitmap means 0 subframes were ACKed.
-                        tx_failed = true;
-                    } else {
-                        let mut keep_cnt: usize = 0;
-                        let mut keep_frames =
-                            [ptr::null_mut::<rs_smart_frame_t>(); AMPDU_MAX_SUBFRAMES];
-                        let n = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
-                        for i in 0..n {
-                            let f = sl.frames[i];
-                            let mut sub_acked = true;
-                            if !f.is_null() && !(*f).payload.is_null() && (*f).payload_length >= 24
-                            {
-                                let seq_raw = (*(*f).payload.add(22) as u16)
-                                    | ((*(*f).payload.add(23) as u16) << 8);
-                                let seq = seq_raw >> 4;
-                                let diff = seq.wrapping_sub(ba_ssn) & 0x0fff;
-                                if diff < 64 {
-                                    sub_acked = ((ba_bm >> diff) & 1) != 0;
+                        if ba_bm == 0 {
+                            // Zero bits set in Block Ack bitmap means 0 subframes were ACKed.
+                            tx_failed = true;
+                        } else {
+                            let mut keep_cnt: usize = 0;
+                            let mut keep_frames =
+                                [ptr::null_mut::<rs_smart_frame_t>(); AMPDU_MAX_SUBFRAMES];
+                            let n = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
+                            for i in 0..n {
+                                let f = sl.frames[i];
+                                let mut sub_acked = true;
+                                if !f.is_null()
+                                    && !(*f).payload.is_null()
+                                    && (*f).payload_length >= 24
+                                {
+                                    let seq_raw = (*(*f).payload.add(22) as u16)
+                                        | ((*(*f).payload.add(23) as u16) << 8);
+                                    let seq = seq_raw >> 4;
+                                    let diff = seq.wrapping_sub(ba_ssn) & 0x0fff;
+                                    if diff < 64 {
+                                        sub_acked = ((ba_bm >> diff) & 1) != 0;
+                                    } else {
+                                        let behind = ba_ssn.wrapping_sub(seq) & 0x0fff;
+                                        sub_acked = behind > 0 && behind < 2048;
+                                    }
+                                }
+                                if sub_acked {
+                                    done_frames[done_count] = f;
+                                    done_count += 1;
                                 } else {
-                                    let behind = ba_ssn.wrapping_sub(seq) & 0x0fff;
-                                    sub_acked = behind > 0 && behind < 2048;
+                                    keep_frames[keep_cnt] = f;
+                                    keep_cnt += 1;
                                 }
                             }
-                            if sub_acked {
-                                done_frames[done_count] = f;
-                                done_count += 1;
-                            } else {
-                                keep_frames[keep_cnt] = f;
-                                keep_cnt += 1;
-                            }
-                        }
 
-                        if keep_cnt > 0 {
-                            if sl.retries_done < sl.retries_limit {
-                                ba_partial_retry = true;
-                                sl.frame_count = keep_cnt as u8;
-                                for k in 0..AMPDU_MAX_SUBFRAMES {
-                                    sl.frames[k] = if k < keep_cnt {
-                                        keep_frames[k]
-                                    } else {
-                                        ptr::null_mut()
-                                    };
+                            if keep_cnt > 0 {
+                                if sl.retries_done < sl.retries_limit {
+                                    ba_partial_retry = true;
+                                    sl.frame_count = keep_cnt as u8;
+                                    for k in 0..AMPDU_MAX_SUBFRAMES {
+                                        sl.frames[k] = if k < keep_cnt {
+                                            keep_frames[k]
+                                        } else {
+                                            ptr::null_mut()
+                                        };
+                                    }
+                                } else {
+                                    done_count = 0;
+                                    tx_failed = true;
                                 }
                             } else {
                                 done_count = 0;
-                                tx_failed = true;
                             }
-                        } else {
-                            done_count = 0;
-                        }
-                    }
-                }
-
-                if (tx_failed && !slot_dma_err && !no_ack && sl.retries_done < sl.retries_limit)
-                    || ba_partial_retry
-                {
-                    sl.retries_done += 1;
-                    // Set IEEE 802.11 FC.Retry bit on all remaining frames.
-                    let n_rem = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
-                    for i in 0..n_rem {
-                        let f = sl.frames[i];
-                        if !f.is_null() && !(*f).payload.is_null() && (*f).payload_length >= 2 {
-                            *(*f).payload.add(1) |= 0x08;
                         }
                     }
 
-                    let cw_exp = ((sl.retries_done as u32) + 3).min(8);
-                    let cw_mask = (1u32 << cw_exp) - 1;
-                    let backoff = ((platform::time_us() as u32)
-                        ^ (slot * 37)
-                        ^ ((sl.retries_done as u32) * 13))
-                        & cw_mask;
-
-                    // 3-stage HT multi-rate retry fallback for single-MPDU transmissions:
-                    // on retries 2, 5, and 8 (paired with tx_retries_limit = 10),
-                    // clear Short GI and step down 2 MCS indices (floored at
-                    // 0x10 = MCS0 LGI, never 1 Mbps DSSS), spanning ~15 ms across
-                    // phone BT/BLE coexistence slices while reprogramming PLCP1/HT-SIG.
-                    let mut rate_stepped_down = false;
-                    if !sl.last_tx_was_ampdu
-                        && sl.frame_count == 1
-                        && (0x11..=0x1f).contains(&sl.rate)
-                        && (sl.retries_done == 2
-                            || sl.retries_done == 5
-                            || sl.retries_done == 8)
-                    {
-                        let next_rate = step_down_ht_retry_rate(sl.rate);
-                        if next_rate != sl.rate {
-                            sl.rate = next_rate;
-                            rate_stepped_down = true;
-                        }
-                    }
-
-                    let need_reprogram = rate_stepped_down
+                    if (tx_failed
+                        && !slot_dma_err
+                        && !no_ack
+                        && sl.retries_done < sl.retries_limit)
                         || ba_partial_retry
-                        || sl.last_tx_was_ampdu
-                        || (sl.frame_count == 1 && (sl.flags & (RS_TX_FLAG_AMPDU as u8)) != 0);
-                    if need_reprogram {
-                        if ba_partial_retry {
-                            S_TX_BA_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
+                    {
+                        sl.retries_done += 1;
+                        // Set IEEE 802.11 FC.Retry bit on all remaining frames.
+                        let n_rem = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
+                        for i in 0..n_rem {
+                            let f = sl.frames[i];
+                            if !f.is_null() && !(*f).payload.is_null() && (*f).payload_length >= 2 {
+                                *(*f).payload.add(1) |= 0x08;
+                            }
                         }
-                        program_tx_slot_hw(slot, backoff);
-                        let f0 = sl.frames[0];
-                        if !f0.is_null() && !(*f0).payload.is_null() {
-                            let mut dummy_evt = 0u8;
-                            let evt_ptr = if sl.coex_req_event == 0 {
-                                &mut sl.coex_req_event as *mut u8
-                            } else {
-                                &mut dummy_evt as *mut u8
-                            };
-                            platform::coex_tx_prepare(
-                                slot,
-                                (*f0).payload,
-                                (*f0).payload_length,
-                                evt_ptr,
-                            );
+
+                        let cw_exp = ((sl.retries_done as u32) + 3).min(8);
+                        let cw_mask = (1u32 << cw_exp) - 1;
+                        let backoff = ((platform::time_us() as u32)
+                            ^ (slot * 37)
+                            ^ ((sl.retries_done as u32) * 13))
+                            & cw_mask;
+
+                        // 3-stage HT multi-rate retry fallback for single-MPDU transmissions:
+                        // on retries 2, 5, and 8 (paired with tx_retries_limit = 10),
+                        // clear Short GI and step down 2 MCS indices (floored at
+                        // 0x10 = MCS0 LGI, never 1 Mbps DSSS), spanning ~15 ms across
+                        // phone BT/BLE coexistence slices while reprogramming PLCP1/HT-SIG.
+                        let mut rate_stepped_down = false;
+                        if !sl.last_tx_was_ampdu
+                            && sl.frame_count == 1
+                            && (0x11..=0x1f).contains(&sl.rate)
+                            && (sl.retries_done == 2
+                                || sl.retries_done == 5
+                                || sl.retries_done == 8)
+                        {
+                            let next_rate = step_down_ht_retry_rate(sl.rate);
+                            if next_rate != sl.rate {
+                                sl.rate = next_rate;
+                                rate_stepped_down = true;
+                            }
                         }
+
+                        let need_reprogram = rate_stepped_down
+                            || ba_partial_retry
+                            || sl.last_tx_was_ampdu
+                            || (sl.frame_count == 1
+                                && (sl.flags & (RS_TX_FLAG_AMPDU as u8)) != 0);
+                        if need_reprogram {
+                            if ba_partial_retry {
+                                S_TX_BA_RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
+                            }
+                            need_reprogram_backoff = Some(backoff);
+                        } else {
+                            let desc_n = (sl.dma_desc_count as usize)
+                                .max(n_rem)
+                                .min(sl.dma.len());
+                            for i in 0..desc_n {
+                                sl.dma[i].set_owner(1);
+                            }
+                            // Re-assert TX_EN and DEFAULT_TIMEOUT alongside backoff in case
+                            // hardware cleared or modified them on the failed attempt.
+                            let cfg = (mmio::read32(tx_config_addr(slot)) & 0xf000_0000)
+                                | WIFI_TX_CONFIG_TX_EN_BIT
+                                | ((backoff & 0x3ff) << WIFI_TX_CONFIG_BACKOFF_SHIFT)
+                                | WIFI_TX_CONFIG_DEFAULT_TIMEOUT;
+                            mmio::write32(tx_config_addr(slot), cfg);
+                            clear_tx_error_w1c(slot_err_mask);
+                            clear_tx_complete_w1c(1u32 << slot);
+                            sl.tx_start_us = platform::time_us();
+                            tx_dma_memory_barrier();
+                            mmio::set_bits32(tx_plcp0_addr(slot), 0xc000_0000);
+                        }
+                        retrying = true;
                     } else {
-                        let desc_n = (sl.dma_desc_count as usize)
-                            .max(n_rem)
-                            .min(sl.dma.len());
-                        for i in 0..desc_n {
-                            sl.dma[i].set_owner(1);
-                        }
-                        // Re-assert TX_EN and DEFAULT_TIMEOUT alongside backoff in case
-                        // hardware cleared or modified them on the failed attempt.
-                        let cfg = (mmio::read32(tx_config_addr(slot)) & 0xf000_0000)
-                            | WIFI_TX_CONFIG_TX_EN_BIT
-                            | ((backoff & 0x3ff) << WIFI_TX_CONFIG_BACKOFF_SHIFT)
-                            | WIFI_TX_CONFIG_DEFAULT_TIMEOUT;
-                        mmio::write32(tx_config_addr(slot), cfg);
+                        ack_failed = tx_failed;
+                        snap = *sl;
+                        had_frame = snap.frame_count > 0;
+                        sl.in_use = false;
+                        sl.hw_armed = false;
+                        sl.frame_count = 0;
+                        sl.frames = [ptr::null_mut(); AMPDU_MAX_SUBFRAMES];
+                        sl.tx_start_us = 0;
+                        sl.coex_req_event = 0;
+                        sl.report_status = false;
+                        sl.tx_ctx = ptr::null_mut();
+                        sl.last_tx_was_ampdu = false;
+                        sl.dma_desc_count = 0;
                     }
-                    clear_tx_error_w1c(slot_err_mask);
-                    clear_tx_complete_w1c(1u32 << slot);
-                    sl.tx_start_us = platform::time_us();
-                    tx_dma_memory_barrier();
-                    mmio::set_bits32(tx_plcp0_addr(slot), 0xc000_0000);
-                    retrying = true;
-                } else {
-                    ack_failed = tx_failed;
-                    snap = *sl;
-                    had_frame = snap.frame_count > 0;
-                    sl.in_use = false;
-                    sl.hw_armed = false;
-                    sl.frame_count = 0;
-                    sl.frames = [ptr::null_mut(); AMPDU_MAX_SUBFRAMES];
-                    sl.tx_start_us = 0;
-                    sl.coex_req_event = 0;
-                    sl.report_status = false;
-                    sl.tx_ctx = ptr::null_mut();
-                    sl.last_tx_was_ampdu = false;
-                    sl.dma_desc_count = 0;
                 }
+            }
+
+            if let Some(backoff) = need_reprogram_backoff {
+                program_tx_slot_hw(slot, backoff);
+                let sl = &mut (*TX_SLOTS.get())[slot as usize];
+                let f0 = sl.frames[0];
+                if !f0.is_null() && !(*f0).payload.is_null() {
+                    let mut dummy_evt = 0u8;
+                    let evt_ptr = if sl.coex_req_event == 0 {
+                        &mut sl.coex_req_event as *mut u8
+                    } else {
+                        &mut dummy_evt as *mut u8
+                    };
+                    platform::coex_tx_prepare(
+                        slot,
+                        (*f0).payload,
+                        (*f0).payload_length,
+                        evt_ptr,
+                    );
+                }
+                clear_tx_error_w1c(slot_err_mask);
+                clear_tx_complete_w1c(1u32 << slot);
+                sl.tx_start_us = platform::time_us();
+                tx_dma_memory_barrier();
+                mmio::set_bits32(tx_plcp0_addr(slot), 0xc000_0000);
             }
             TX_SLOTS_MUX.exit();
 
@@ -2553,7 +2590,7 @@ pub unsafe fn reclaim_tx_errors_and_timeouts(force_err_check: bool) {
                     let slot_dma_err = (err & (1u32 << (16 + slot))) != 0;
                     let no_ack = (sl.flags & (RS_TX_FLAG_NO_ACK as u8)) != 0;
 
-                    if slot_dma_err || (slot_err && (force_err_check || plcp_idle || age_us > 1_500))
+                    if slot_dma_err || (slot_err && (force_err_check || plcp_idle || age_us > 450))
                     {
                         hw_err_idle = true;
                     } else if age_us > TX_SLOT_TIMEOUT_US {
@@ -2878,8 +2915,16 @@ pub unsafe extern "C" fn rs_recycle_dma_item(item: *mut dma_list_item) {
         (*last).next = item;
         *RX_CHAIN_LAST.get() = item;
         if !paused {
-            update_rx_chain();
-            restart_rx_dma_if_idle_locked();
+            if (mmio::read32(WIFI_MAC_BITMASK_084) & 0x8000_0000) == 0 {
+                if (*begin).owner() != 0 && (*begin).has_data() == 0 {
+                    set_rx_base_address(begin);
+                    update_rx_chain();
+                    mmio::set_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
+                }
+            } else {
+                update_rx_chain();
+                restart_rx_dma_if_idle_locked();
+            }
         }
     } else {
         *RX_CHAIN_BEGIN.get() = item;
@@ -3125,7 +3170,12 @@ pub unsafe fn check_rx_idle_watchdog(now_us: i64) -> bool {
     }
 
     RX_CHAIN_MUX.enter();
-    if !(*RX_CHAIN_BEGIN.get()).is_null() {
+    let post_begin = *RX_CHAIN_BEGIN.get();
+    if !post_begin.is_null() {
+        if diag_chain_len == 0 && (*post_begin).owner() != 0 && (*post_begin).has_data() == 0 {
+            set_rx_base_address(post_begin);
+            update_rx_chain();
+        }
         mmio::set_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
     }
     *LAST_RX_ACTIVITY_US.get() = platform::time_us();
@@ -3370,8 +3420,6 @@ pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
     assert!(!rx_sem.is_null());
     *RX_QUEUE_RESOURCES.get() = rx_sem;
 
-    setup_tx_ampdu_stage();
-
     hwinit();
     S_BA_RX_MUX.enter();
     sync_hw_ba_rx_agg_ctrl_locked();
@@ -3417,9 +3465,23 @@ pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
             RX_CHAIN_MUX.exit();
             ready
         };
-        let tx_done_ready = (mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK) != 0;
-        let wait_ticks = if pending_cause != 0 || rx_ready_pre || tx_done_ready {
+        let tx_err_mask = TX_SLOT_MASK | (TX_SLOT_MASK << 16);
+        let tx_complete_ready =
+            (mmio::read32(WIFI_TXQ_GET_STATE_COMPLETE) & TX_SLOT_MASK) != 0;
+        let tx_err_ready = (mmio::read32(WIFI_TXQ_GET_STATE_ERROR) & tx_err_mask) != 0;
+        let tx_any_active = {
+            TX_SLOTS_MUX.enter();
+            let active = (*TX_SLOTS.get()).iter().any(|sl| sl.in_use);
+            TX_SLOTS_MUX.exit();
+            active
+        };
+        let wait_ticks = if pending_cause != 0 || rx_ready_pre || tx_complete_ready {
             0
+        } else if tx_err_ready || tx_any_active {
+            // Yield 1 tick (1 ms at 1000 Hz) while TX slots are in flight or within
+            // their 450 us error grace so TX completions drain within <= 1 ms without
+            // priority-23 wifi_hardware_task starving priority-22 rs_wifi or IDLE0.
+            1
         } else {
             platform::ms_to_ticks(2).max(1)
         };
@@ -3452,9 +3514,10 @@ pub unsafe extern "C" fn wifi_hardware_task(_pv_arguments: *mut c_void) {
         process_tx_complete();
 
         let now_us = platform::time_us();
-        if (pending_cause & (0x8_0000 | 0x100)) != 0 || now_us.saturating_sub(last_reclaim_us) >= 5_000
-        {
-            reclaim_tx_errors_and_timeouts((pending_cause & (0x8_0000 | 0x100)) != 0);
+        let irq_tx_err = (pending_cause & (0x8_0000 | 0x100)) != 0;
+        let hw_tx_err = (mmio::read32(WIFI_TXQ_GET_STATE_ERROR) & tx_err_mask) != 0;
+        if irq_tx_err || hw_tx_err || now_us.saturating_sub(last_reclaim_us) >= 5_000 {
+            reclaim_tx_errors_and_timeouts(irq_tx_err);
             last_reclaim_us = now_us;
         }
         let _ = check_rx_idle_watchdog(now_us);
@@ -3690,13 +3753,13 @@ mod tests {
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << s);
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);
 
-            // Without force_err_check and age <= 1.5ms, wait briefly.
-            platform::HOST_MOCK.lock().unwrap().time_us = 101_000;
+            // Without force_err_check and age <= 450us, wait briefly.
+            platform::HOST_MOCK.lock().unwrap().time_us = 100_300;
             reclaim_tx_errors_and_timeouts(false);
             assert!(host_test::tx_slot_in_use(s));
 
-            // After 1.5ms (or on IRQ force_err_check), NO_ACK beacon reclaims immediately without retry.
-            platform::HOST_MOCK.lock().unwrap().time_us = 102_000;
+            // After 450us (or on IRQ force_err_check), NO_ACK beacon reclaims immediately without retry.
+            platform::HOST_MOCK.lock().unwrap().time_us = 100_500;
             reclaim_tx_errors_and_timeouts(false);
             assert!(!host_test::tx_slot_in_use(s));
             assert_eq!(host_test::timeout_reclaim_count(), 1);
@@ -3952,7 +4015,7 @@ mod tests {
         platform::host_reset_mock(16, 100_000);
         unsafe {
             assert_eq!(RX_BUFFER_SIZE, 3968);
-            assert_eq!(RX_BUFFER_AMOUNT, 10);
+            assert_eq!(RX_BUFFER_AMOUNT, 20);
             // Fail on the 19th dma_malloc call: 9 full (item+packet) pairs = 18 calls,
             // then buffer #9 (i=9 >= 8) gets item (call 18) and fails on packet (call 19) -> frees item and breaks with 9 buffers.
             platform::HOST_MOCK.lock().unwrap().dma_malloc_fail_after = Some(19);
@@ -4283,6 +4346,93 @@ mod tests {
             for i in 0..n {
                 assert!(!host_test::rx_pool_item(i).is_null());
             }
+            host_test::set_rx_chain_bounds(ptr::null_mut(), ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn fast_tx_err_reclaim_450us_and_empty_watchdog_recycle_rearms_rx() {
+        let _g = UNIT_LOCK.lock().unwrap();
+        mmio::mock_reset();
+        platform::host_reset_mock(16, 100_000);
+        unsafe {
+            host_test::reset_tx_state();
+            host_test::reset_timeout_reclaim_count();
+            host_test::reset_ba_state();
+
+            // 1) Slow 1 Mbps DSSS frame WITHOUT slot_err is never prematurely timed out at 200 ms (< 500 ms).
+            let mut bcast_buf = [0u8; 64];
+            let mut bcast_f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut bcast_buf, &mut bcast_f, 48);
+            *bcast_f.payload = 0x88; // QoS Data -> slot 1
+            bcast_f.flags = RS_TX_FLAG_NO_ACK as u8;
+            bcast_f.rate = 0x00; // 1 Mbps DSSS
+            assert!(transmit_80211_frame(&mut bcast_f));
+            assert!(host_test::tx_slot_in_use(1));
+            platform::HOST_MOCK.lock().unwrap().time_us = 300_000; // +200 ms, err == 0
+            reclaim_tx_errors_and_timeouts(false);
+            assert!(host_test::tx_slot_in_use(1));
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 1);
+            process_tx_complete();
+            assert!(!host_test::tx_slot_in_use(1));
+
+            // 2) Unicast frame hitting WIFI_TXQ_GET_STATE_ERROR (cmp == 0, plcp0 armed) retries
+            // immediately via reclaim_tx_errors_and_timeouts(false) once age_us > 450 us (500 us).
+            let mut uni_buf = [0u8; 64];
+            let mut uni_f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut uni_buf, &mut uni_f, 48);
+            *uni_f.payload = 0x88;
+            uni_f.flags = RS_TX_FLAG_REPORT_STATUS as u8;
+            uni_f.rate = 0x1e; // MCS6 SGI
+            uni_f.tx_retries_limit = 10;
+            platform::HOST_MOCK.lock().unwrap().time_us = 400_000;
+            assert!(transmit_80211_frame(&mut uni_f));
+            assert!(host_test::tx_slot_in_use(1));
+            mmio::set_bits32(tx_plcp0_addr(1), 0xc000_0000);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << 1);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);
+
+            platform::HOST_MOCK.lock().unwrap().time_us = 400_400; // 400 us <= 450 us grace
+            reclaim_tx_errors_and_timeouts(false);
+            assert_eq!(host_test::tx_slot_retries_done(1), 0);
+
+            platform::HOST_MOCK.lock().unwrap().time_us = 400_500; // 500 us > 450 us grace -> retries!
+            reclaim_tx_errors_and_timeouts(false);
+            assert!(host_test::tx_slot_in_use(1));
+            assert_eq!(host_test::tx_slot_retries_done(1), 1);
+            assert_eq!(mmio::read32(WIFI_TXQ_GET_STATE_ERROR) & (1u32 << 1), 0);
+            assert_ne!(mmio::read32(tx_plcp0_addr(1)) & 0xc000_0000, 0);
+
+            // Clean up slot 1 via normal completion.
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 1);
+            process_tx_complete();
+            assert!(!host_test::tx_slot_in_use(1));
+
+            // 3) Empty-chain RX idle watchdog clears bit 31 while RX_CHAIN_BEGIN == null;
+            // recycling a DMA descriptor back onto the empty chain re-programs WIFI_BASE_RX_DSCR
+            // and re-asserts WIFI_MAC_BITMASK_084 bit 31 (0x8000_0000).
+            host_test::set_rx_chain_bounds(ptr::null_mut(), ptr::null_mut());
+            mmio::mock_set_reg(WIFI_MAC_BITMASK_084, 0x8000_0000);
+            *LAST_RX_ACTIVITY_US.get() = 0;
+            *RX_WATCHDOG_THRESHOLD_US.get() = RX_WATCHDOG_INIT_US;
+            platform::HOST_MOCK.lock().unwrap().time_us = 5_000_000;
+            assert!(check_rx_idle_watchdog(5_000_000));
+            assert_eq!(mmio::read32(WIFI_MAC_BITMASK_084) & 0x8000_0000, 0);
+
+            let mut pkt = std::mem::zeroed::<wifi_promiscuous_pkt_openmac_t>();
+            let mut item = dma_list_item {
+                _bitfield_align_1: [],
+                _bitfield_1: rust_crate::ffi::__BindgenBitfieldUnit::new([0; 4]),
+                packet: &mut pkt as *mut wifi_promiscuous_pkt_openmac_t,
+                next: ptr::null_mut(),
+            };
+            item.set_size(RX_BUFFER_SIZE as u16);
+            rs_recycle_dma_item(&mut item as *mut dma_list_item);
+            assert_ne!(mmio::read32(WIFI_MAC_BITMASK_084) & 0x8000_0000, 0);
+            assert_eq!(
+                mmio::read32(WIFI_BASE_RX_DSCR),
+                (&mut item as *mut dma_list_item) as usize as u32
+            );
             host_test::set_rx_chain_bounds(ptr::null_mut(), ptr::null_mut());
         }
     }

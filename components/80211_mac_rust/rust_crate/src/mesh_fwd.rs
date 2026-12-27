@@ -27,6 +27,7 @@ pub const MESH_FWD_MAX_LOCAL_PROXIES: usize = 16;
 pub const MESH_FWD_RMC_CACHE_SIZE: usize = 64;
 pub const MESH_FWD_DEFAULT_TTL: u8 = 31;
 pub const MESH_FWD_PROXY_TIMEOUT_US: i64 = 300_000_000;
+const MESH_FWD_PROXY_GUARD_US: i64 = 5_000_000;
 pub const MESH_FWD_MAX_PAYLOAD_LEN: usize = 1520;
 pub const HW_CRYPTO_SLOTS: usize = 16;
 const PN_WINDOW_PEER_SLOTS: usize = 16;
@@ -545,6 +546,67 @@ impl MeshFwd {
         true
     }
 
+    #[inline]
+    fn effective_mesh_metric(
+        peering: &MeshPeering,
+        hwmp: Option<&MeshHwmp>,
+        mesh_addr: &MacAddr,
+        now_us: i64,
+    ) -> Option<u32> {
+        if let Some(p) = peering
+            .find_peer(mesh_addr)
+            .filter(|p| p.mpm_state == MpmState::Estab)
+        {
+            return Some(if p.airtime_metric > 0 {
+                p.airtime_metric
+            } else {
+                200
+            });
+        }
+        if let Some(h) = hwmp {
+            if let Some(path) = h.lookup(peering, mesh_addr, now_us) {
+                return Some(path.metric.max(1));
+            }
+        }
+        None
+    }
+
+    /// Metric-guarded proxy table update for multi-gate deployments: prevents a
+    /// delayed broadcast or PXU from a weaker mesh gate overwriting an active
+    /// (`< 5 s`) proxy binding unless the previous gate lost `ESTAB`/path validity
+    /// or the new gate has a strictly lower (better) airtime metric.
+    pub fn proxy_set_guarded(
+        &mut self,
+        peering: &MeshPeering,
+        hwmp: Option<&MeshHwmp>,
+        ext_mac: &MacAddr,
+        mesh_addr: &MacAddr,
+        now_us: i64,
+    ) -> bool {
+        if *ext_mac == ZERO_MAC || is_mcast_mac(ext_mac) {
+            return false;
+        }
+        for e in &self.proxy_table {
+            if e.in_use && e.ext_mac == *ext_mac {
+                if e.mesh_addr != *mesh_addr
+                    && now_us.saturating_sub(e.last_seen_us) < MESH_FWD_PROXY_GUARD_US
+                {
+                    if let Some(old_metric) =
+                        Self::effective_mesh_metric(peering, hwmp, &e.mesh_addr, now_us)
+                    {
+                        let better = Self::effective_mesh_metric(peering, hwmp, mesh_addr, now_us)
+                            .is_some_and(|new_metric| new_metric < old_metric);
+                        if !better {
+                            return false;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        self.proxy_set(ext_mac, mesh_addr, now_us)
+    }
+
     pub fn proxy_lookup(&self, ext_mac: &MacAddr, now_us: i64) -> Option<MacAddr> {
         for e in &self.proxy_table {
             if e.in_use && e.ext_mac == *ext_mac {
@@ -829,7 +891,7 @@ impl MeshFwd {
                     && addr != peering.cfg.own_mac
                     && !peering.is_estab(&addr)
                 {
-                    self.proxy_set(&addr, &pxu.proxy_addr, now_us);
+                    self.proxy_set_guarded(peering, None, &addr, &pxu.proxy_addr, now_us);
                 }
             }
             let pxuc = PxucIe {
@@ -1306,8 +1368,12 @@ impl MeshFwd {
         }
 
         let mesh_dst = self.proxy_lookup(dst_mac, now_us).unwrap_or(*dst_mac);
-        if let Some(next_hop) = hwmp.lookup(peering, &mesh_dst, now_us).map(|p| p.next_hop) {
-            hwmp.mark_path_used(&mesh_dst, now_us);
+        let resolved_next_hop = hwmp
+            .lookup(peering, &mesh_dst, now_us)
+            .map(|p| p.next_hop)
+            .or_else(|| hwmp.ensure_direct_peer_path(peering, &mesh_dst, now_us));
+        if let Some(next_hop) = resolved_next_hop {
+            hwmp.mark_tx_path_used(peering, &mesh_dst, now_us);
             return self.send_unicast_via_next_hop(
                 peering, rates, ba, ampdu_tx, dst_mac, src_mac, ethertype, payload, &next_hop,
                 now_us, io,
@@ -1551,14 +1617,15 @@ impl MeshFwd {
         }
 
         rx_peer.last_seen_us = now_us;
+        hwmp.refresh_on_rx_from_peer(peering, &hdr.addr2, &mesh_sa, now_us);
 
         if ctrl.ae_mode == MESH_CTRL_AE_1ADDR {
             if ctrl.addr5 != peering.cfg.own_mac && !peering.is_estab(&ctrl.addr5) {
-                self.proxy_set(&ctrl.addr5, &mesh_sa, now_us);
+                self.proxy_set_guarded(peering, Some(hwmp), &ctrl.addr5, &mesh_sa, now_us);
             }
         } else if ctrl.ae_mode == MESH_CTRL_AE_2ADDR {
             if ctrl.addr6 != peering.cfg.own_mac && !peering.is_estab(&ctrl.addr6) {
-                self.proxy_set(&ctrl.addr6, &mesh_sa, now_us);
+                self.proxy_set_guarded(peering, Some(hwmp), &ctrl.addr6, &mesh_sa, now_us);
             }
         }
 
@@ -1617,7 +1684,7 @@ impl MeshFwd {
                         (sa, sub_payload.len(), next_pos)
                     };
                     if sa != peering.cfg.own_mac && sa != mesh_sa && !peering.is_estab(&sa) {
-                        self.proxy_set(&sa, &mesh_sa, now_us);
+                        self.proxy_set_guarded(peering, Some(hwmp), &sa, &mesh_sa, now_us);
                     }
                     let _ = io.rx_to_netif(
                         ffi::sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
@@ -1665,7 +1732,12 @@ impl MeshFwd {
         }
 
         let is_from_me = mesh_sa == peering.cfg.own_mac;
-        if (is_da_mcast || !is_for_me) && !is_from_me {
+        let should_fwd = if is_da_mcast {
+            !is_from_me && peering.estab_count() > 1
+        } else {
+            !is_for_me && !is_from_me
+        };
+        if should_fwd {
             if ctrl.ttl <= 1 {
                 self.stats.fwd_ttl_dropped = self.stats.fwd_ttl_dropped.saturating_add(1);
                 return;
@@ -1680,9 +1752,12 @@ impl MeshFwd {
                 ) {
                     self.stats.fwd_tx = self.stats.fwd_tx.saturating_add(1);
                 }
-            } else if let Some(next_hop) = hwmp.lookup(peering, &mesh_da, now_us).map(|p| p.next_hop)
+            } else if let Some(next_hop) = hwmp
+                .lookup(peering, &mesh_da, now_us)
+                .map(|p| p.next_hop)
+                .or_else(|| hwmp.ensure_direct_peer_path(peering, &mesh_da, now_us))
             {
-                hwmp.mark_path_used(&mesh_da, now_us);
+                hwmp.mark_tx_path_used(peering, &mesh_da, now_us);
                 if self.build_and_emit_mesh_data(
                     peering, rates, ba, ampdu_tx, next_hop, mesh_da, mesh_sa, &ctrl,
                     ethertype, payload, now_us, io,
@@ -2492,5 +2567,149 @@ mod tests {
         let f_bad = build_mesh_amsdu(2, 2, &subs_bad);
         fb.rx_data_frame(&mut pb, &mut hb, &mut rb, None, &mut ab, &f_bad, RxCryptoStatus::None, 3_000, &mut io_b);
         assert_eq!(fb.stats.rx_delivered, 2);
+    }
+
+    #[test]
+    fn active_direct_peer_path_stays_alive_past_timeout_and_single_peer_mcast_is_not_echoed() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let ext_gw = [0x02, 0x77, 0x00, 0x00, 0x00, 0x01];
+        let (mut pa, mut pb, mut io_a, mut io_b) = setup_sae_peering_pair();
+        let mut ha = MeshHwmp::empty();
+        let mut hb = MeshHwmp::empty();
+        ha.init(crate::mesh_hwmp::MeshRootMode::NonRoot, 5000, 0);
+        hb.init(crate::mesh_hwmp::MeshRootMode::NonRoot, 5000, 0);
+        let mut fa = MeshFwd::empty();
+        let mut fb = MeshFwd::empty();
+        fa.init(false);
+        fb.init(false);
+        let mut ra = PeerRateTable::new();
+        let mut rb = PeerRateTable::new();
+        let mut ba = BaSessionTable::new();
+        let mut bb = BaSessionTable::new();
+        let mut aa = TxAmpduCollector::new();
+        let mut ab = TxAmpduCollector::new();
+
+        // Bind external gateway behind direct ESTAB peer mac_b.
+        assert!(fa.proxy_set_guarded(&pa, Some(&ha), &ext_gw, &mac_b, 1_000));
+
+        // Stream unicast packets every 500 ms for 15 seconds (> 2.9x MESH_HWMP_PATH_TIMEOUT_US):
+        // direct 1-hop path must install immediately without PREQ and never expire mid-stream.
+        let mut t = 10_000i64;
+        for step in 0..30u32 {
+            t += 500_000;
+            ha.tick(&mut pa, t, &mut io_a);
+            assert!(fa.tx_eth(
+                &mut pa, &mut ha, &mut ra, &mut ba, &mut aa,
+                &ext_gw, &mac_a, 0x0800, &step.to_be_bytes(), t, &mut io_a,
+            ));
+        }
+        assert_eq!(fa.stats.tx_queued, 0);
+        assert_eq!(ha.stats.preq_tx, 0);
+        assert_eq!(ha.stats.pending_dropped, 0);
+        assert_eq!(io_a.tx_records.len(), 30);
+
+        // Single-peer multicast RX on Node B (`estab_count == 1`) delivers locally without re-echoing `fwd_tx`.
+        io_a.tx_records.clear();
+        assert!(fa.tx_eth(
+            &mut pa, &mut ha, &mut ra, &mut ba, &mut aa,
+            &BROADCAST_MAC, &ext_gw, 0x0806, b"arp-who-has", t + 1_000, &mut io_a,
+        ));
+        // Pop the multicast data frame (after PXU action frame if emitted).
+        let mc_frame = io_a
+            .tx_records
+            .iter()
+            .rev()
+            .find(|r| {
+                MacHeader::parse(&r.payload)
+                    .is_ok_and(|(h, _)| h.frame_type == crate::frame::FrameType::Data)
+            })
+            .unwrap()
+            .payload
+            .clone();
+        io_b.tx_records.clear();
+        fb.rx_data_frame(
+            &mut pb, &mut hb, &mut rb, Some(&mut bb), &mut ab,
+            &mc_frame, RxCryptoStatus::None, t + 2_000, &mut io_b,
+        );
+        assert_eq!(fb.stats.rx_delivered, 1);
+        assert_eq!(fb.stats.fwd_tx, 0);
+        assert!(io_b.tx_records.is_empty());
+    }
+
+    #[test]
+    fn proxy_set_guarded_pins_better_metric_gate_and_fails_over_on_peer_loss_or_age() {
+        let own = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let fast_gate = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let slow_gate = [0x02, 0x00, 0x00, 0x00, 0x00, 0x03];
+        let wired_gw = [0x02, 0x99, 0x00, 0x00, 0x00, 0xFE];
+
+        let mut io = MockIo::new();
+        let mut peering = MeshPeering::empty();
+        let mut own_cfg = MeshPeeringConfig::default();
+        own_cfg.own_mac = own;
+        own_cfg.sae_enabled = false;
+        own_cfg.mesh_id[..4].copy_from_slice(b"mesh");
+        own_cfg.mesh_id_len = 4;
+        assert!(peering.init(own_cfg, 0, &mut io));
+        let meta = RxFrameMeta {
+            rssi: -50, rate: 0x0B, mcs: 0, sig_mode: 0, cwb: false, sgi: false,
+            channel: 1, secondary_channel: 0, filter_match: 0, timestamp_us: 0,
+            hw_crypto: RxCryptoStatus::None,
+        };
+        for gate_mac in [fast_gate, slow_gate] {
+            let mut gp = MeshPeering::empty();
+            let mut gcfg = MeshPeeringConfig::default();
+            gcfg.own_mac = gate_mac;
+            gcfg.sae_enabled = false;
+            gcfg.mesh_id[..4].copy_from_slice(b"mesh");
+            gcfg.mesh_id_len = 4;
+            let mut gio = MockIo::new();
+            assert!(gp.init(gcfg, 0, &mut gio));
+            gp.send_beacon(100, &mut gio);
+            for _ in 0..4 {
+                for f in gio.tx.drain(..) {
+                    let (h, hl) = MacHeader::parse(&f).unwrap();
+                    peering.rx_mgmt_frame(&h, hl, &f, &f[hl..], &meta, 200, &mut io);
+                }
+                for f in io.tx.drain(..) {
+                    let (h, hl) = MacHeader::parse(&f).unwrap();
+                    gp.rx_mgmt_frame(&h, hl, &f, &f[hl..], &meta, 300, &mut gio);
+                }
+            }
+            assert!(peering.is_estab(&gate_mac));
+        }
+
+        // Fast gate at 72.2 Mbps (722 -> metric ~86), slow gate at 6.0 Mbps (60 -> metric ~211).
+        peering.update_peer_metric(&fast_gate, 722, 0);
+        peering.update_peer_metric(&slow_gate, 60, 0);
+        assert!(
+            peering.find_peer(&fast_gate).unwrap().airtime_metric
+                < peering.find_peer(&slow_gate).unwrap().airtime_metric
+        );
+
+        let mut fwd = MeshFwd::empty();
+        fwd.init(false);
+
+        // Slow gate broadcast arrives first -> recorded; fast gate arrives 2 ms later -> upgrades immediately!
+        assert!(fwd.proxy_set_guarded(&peering, None, &wired_gw, &slow_gate, 100_000));
+        assert_eq!(fwd.proxy_lookup(&wired_gw, 100_000), Some(slow_gate));
+        assert!(fwd.proxy_set_guarded(&peering, None, &wired_gw, &fast_gate, 102_000));
+        assert_eq!(fwd.proxy_lookup(&wired_gw, 102_000), Some(fast_gate));
+
+        // Retried broadcast from slow gate within 5 s guard window must NOT hijack proxy_table!
+        assert!(!fwd.proxy_set_guarded(&peering, None, &wired_gw, &slow_gate, 250_000));
+        assert_eq!(fwd.proxy_lookup(&wired_gw, 250_000), Some(fast_gate));
+
+        // After 5 s without refreshing fast_gate, failover to slow_gate is permitted.
+        assert!(fwd.proxy_set_guarded(&peering, None, &wired_gw, &slow_gate, 5_300_000));
+        assert_eq!(fwd.proxy_lookup(&wired_gw, 5_300_000), Some(slow_gate));
+
+        // Re-pin fast_gate, then close fast_gate -> immediate failover to slow_gate within < 5 s.
+        assert!(fwd.proxy_set_guarded(&peering, None, &wired_gw, &fast_gate, 5_310_000));
+        peering.close_peer(&fast_gate, 55, 5_320_000, &mut io);
+        assert!(!peering.is_estab(&fast_gate));
+        assert!(fwd.proxy_set_guarded(&peering, None, &wired_gw, &slow_gate, 5_325_000));
+        assert_eq!(fwd.proxy_lookup(&wired_gw, 5_325_000), Some(slow_gate));
     }
 }

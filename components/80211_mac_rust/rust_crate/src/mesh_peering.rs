@@ -42,12 +42,13 @@ pub const MESH_MAX_PEERS: usize = 16;
 pub const MESH_SAE_MAX_SYNC: u8 = 5;
 pub const MESH_PASSPHRASE_MAX_LEN: usize = 64;
 
-pub const MESH_SAE_RETRY_US: i64 = 500_000;
+pub const MESH_SAE_RETRY_US: i64 = 1_000_000;
 pub const MESH_MPM_RETRY_US: i64 = 500_000;
 pub const MESH_MPM_HOLDING_US: i64 = 2_000_000;
 pub const MESH_PEER_IDLE_TIMEOUT_US: i64 = 60_000_000;
 pub const MESH_PEER_MAX_RETRIES: u8 = 5;
 pub const MESH_SAE_REAUTH_TIMEOUT_US: i64 = MESH_SAE_RETRY_US * (MESH_PEER_MAX_RETRIES as i64);
+pub const MESH_SAE_HOLDOFF_US: i64 = 4_000_000;
 pub const MESH_ANTI_CLOGGING_THRESHOLD: u8 = 5;
 
 const SUPP_RATES: [u8; 8] = [0x82, 0x84, 0x8B, 0x96, 0x8C, 0x12, 0x98, 0x24];
@@ -220,9 +221,11 @@ pub struct MeshPeer {
     pub last_seen_us: i64,
     pub last_tx_us: i64,
     pub state_enter_us: i64,
+    pub sae_holdoff_until_us: i64,
     pub sae_retries: u8,
     pub mpm_retries: u8,
     pub last_rssi: i8,
+    pub has_unicast_metric: bool,
     pub last_rate_01mbps: u32,
     pub airtime_metric: u32,
     pub anti_clogging_token: [u8; SAE_MAX_TOKEN_LEN],
@@ -277,9 +280,11 @@ impl MeshPeer {
             last_seen_us: 0,
             last_tx_us: 0,
             state_enter_us: 0,
+            sae_holdoff_until_us: 0,
             sae_retries: 0,
             mpm_retries: 0,
             last_rssi: -90,
+            has_unicast_metric: false,
             last_rate_01mbps: 60,
             airtime_metric: 200,
             anti_clogging_token: [0; SAE_MAX_TOKEN_LEN],
@@ -354,6 +359,19 @@ pub const fn validate_channel_bw(channel: u8, bw: ChannelBandwidth) -> bool {
         ChannelBandwidth::Bw20 => true,
         ChannelBandwidth::Bw40Above => channel <= 9,
         ChannelBandwidth::Bw40Below => channel >= 5,
+    }
+}
+
+/// Seeds an initial 0.1 Mbps link-rate estimate from RSSI (`>= -65 dBm` -> `260`,
+/// `>= -75 dBm` -> `130`, else `60`) before unicast data / TX-status feedback arrives.
+#[inline]
+pub const fn rssi_seed_rate_01mbps(rssi: i8) -> u32 {
+    if rssi >= -65 {
+        260
+    } else if rssi >= -75 {
+        130
+    } else {
+        60
     }
 }
 
@@ -705,13 +723,27 @@ impl MeshPeering {
         cnt
     }
 
-    /// Updates a peer's airtime metric from the rate controller's current rate and retry/failure stats.
+    /// Updates a peer's airtime metric from unicast data RX or TX-status rate/error feedback.
     pub fn update_peer_metric(&mut self, mac: &MacAddr, rate_01mbps: u32, err_permille: u32) {
         if let Some(p) = self.find_peer_mut(mac) {
             if rate_01mbps > 0 {
                 p.last_rate_01mbps = rate_01mbps;
+                p.has_unicast_metric = true;
             }
             p.airtime_metric = calc_airtime_metric(p.last_rate_01mbps, err_permille);
+        }
+    }
+
+    /// Seeds a peer's initial link rate and airtime metric from RSSI when no unicast
+    /// data or TX-status measurement has been recorded yet.
+    pub fn seed_peer_metric_from_rssi(&mut self, mac: &MacAddr, rssi: i8) {
+        if let Some(p) = self.find_peer_mut(mac) {
+            p.last_rssi = rssi;
+            if !p.has_unicast_metric {
+                let seed = rssi_seed_rate_01mbps(rssi);
+                p.last_rate_01mbps = seed;
+                p.airtime_metric = calc_airtime_metric(seed, 0);
+            }
         }
     }
 
@@ -766,12 +798,17 @@ impl MeshPeering {
 
         if prev != MpmState::Estab && next_state == MpmState::Estab {
             self.peers[idx].mpm_retries = 0;
+            self.peers[idx].has_unicast_metric = false;
+            let seed = rssi_seed_rate_01mbps(self.peers[idx].last_rssi);
+            self.peers[idx].last_rate_01mbps = seed;
+            self.peers[idx].airtime_metric = calc_airtime_metric(seed, 0);
             self.events.push(PeeringEvent::PeerEstablished {
                 peer_mac: self.peers[idx].mac,
                 rate_caps: self.peers[idx].rate_caps,
                 rssi: self.peers[idx].last_rssi,
             });
         } else if prev == MpmState::Estab && next_state != MpmState::Estab {
+            self.peers[idx].has_unicast_metric = false;
             self.events.push(PeeringEvent::PeerLost {
                 peer_mac: self.peers[idx].mac,
             });
@@ -1453,6 +1490,42 @@ impl MeshPeering {
         true
     }
 
+    /// Clears all SAE, re-auth, AMPE, and link-key material for `peers[idx]` when tearing
+    /// down a closed or timed-out peering into `MpmState::Holding`, ensuring stale
+    /// `SaeState::Accepted` state cannot block or corrupt immediate peer re-authentication.
+    fn clear_peer_auth_and_keys(&mut self, idx: usize) {
+        let p = &mut self.peers[idx];
+        p.sae.clear();
+        p.reauth_sae.clear();
+        p.has_reauth_sae = false;
+        p.reauth_last_tx_us = 0;
+        p.sae_retries = 0;
+        p.mpm_retries = 0;
+        p.local_link_id = 0;
+        p.peer_link_id = 0;
+        p.has_peer_nonce = false;
+        p.has_aek = false;
+        p.has_mtk = false;
+        p.tx_pn = 0;
+        p.rx_replay = [ReplayCounter::new(); 16];
+        p.mgmt_tx_pn = 0;
+        p.mgmt_rx_replay.reset();
+        p.has_peer_mgtk = false;
+        p.peer_mgtk_rx_replay = [ReplayCounter::new(); 16];
+        p.peer_mgtk_rx_mgmt_replay.reset();
+        p.has_peer_igtk = false;
+        p.peer_igtk_rx_replay.reset();
+        p.has_anti_clogging_token = false;
+        p.anti_clogging_token_len = 0;
+        zeroize(&mut p.local_nonce);
+        zeroize(&mut p.peer_nonce);
+        zeroize(p.aek.as_mut_bytes());
+        zeroize(p.mtk.as_mut_bytes());
+        zeroize(p.peer_mgtk.as_mut_bytes());
+        zeroize(p.peer_igtk.as_mut_bytes());
+        zeroize(&mut p.anti_clogging_token);
+    }
+
     pub fn close_peer<IO: MacBackendIo>(
         &mut self,
         peer_mac: &MacAddr,
@@ -1465,6 +1538,7 @@ impl MeshPeering {
         };
         if !matches!(self.peers[idx].mpm_state, MpmState::Idle | MpmState::Holding) {
             self.send_self_prot(idx, ACTION_PEERING_CLOSE, reason_code, now_us, io);
+            self.clear_peer_auth_and_keys(idx);
             self.enter_mpm_state(idx, MpmState::Holding, now_us);
         }
         true
@@ -1716,7 +1790,6 @@ impl MeshPeering {
             return;
         };
 
-        let rate_01mbps = rx_meta_to_01mbps(rx_ctrl);
         let peer_caps = extract_peer_rate_caps(bcn.ht_cap.as_ref(), bcn.ht_op.as_ref());
 
         {
@@ -1724,12 +1797,15 @@ impl MeshPeering {
             p.last_seen_us = now_us;
             p.last_rssi = rx_ctrl.rssi;
             p.rate_caps = peer_caps;
-            if rate_01mbps > 0 {
-                p.last_rate_01mbps = rate_01mbps;
-                p.airtime_metric = calc_airtime_metric(rate_01mbps, 0);
+            if !p.has_unicast_metric {
+                let seed = rssi_seed_rate_01mbps(rx_ctrl.rssi);
+                p.last_rate_01mbps = seed;
+                p.airtime_metric = calc_airtime_metric(seed, 0);
             }
             p.peer_accepting = (mcfg.capability & MESH_CFG_CAP_ACCEPT_PEERINGS) != 0;
-            p.peer_h2e = bcn.rsnx.as_ref().is_some_and(|rx| rx.sae_h2e());
+            if let Some(ref rx) = bcn.rsnx {
+                p.peer_h2e = rx.sae_h2e();
+            }
             if self.cfg.sae_enabled && p.mpm_state != MpmState::Estab {
                 p.pmf_active = pmf_active;
                 p.has_peer_rsn = true;
@@ -1756,6 +1832,9 @@ impl MeshPeering {
 
         if self.cfg.sae_enabled {
             if self.peers[idx].sae.state == SaeState::Nothing {
+                if now_us < self.peers[idx].sae_holdoff_until_us {
+                    return;
+                }
                 let use_h2e = self.cfg.h2e_enabled && self.peers[idx].peer_h2e;
                 self.start_sae_commit(idx, use_h2e, now_us, io);
             } else if self.peers[idx].sae.state == SaeState::Accepted
@@ -1948,6 +2027,17 @@ impl MeshPeering {
                     return;
                 };
                 self.peers[idx].last_seen_us = now_us;
+                self.peers[idx].peer_h2e = commit.is_h2e;
+                self.peers[idx].sae_holdoff_until_us = 0;
+                // If the peer initiates a fresh SAE Commit while we are waiting out
+                // MpmState::Holding after a link close, exit Holding immediately so
+                // tick() does not wipe the newly negotiated SAE session after 2 s.
+                if self.peers[idx].mpm_state == MpmState::Holding
+                    && self.peers[idx].sae.state == SaeState::Nothing
+                {
+                    self.peers[idx].mpm_state = MpmState::Idle;
+                    self.peers[idx].state_enter_us = now_us;
+                }
 
                 let pass = SecretBytes::<MESH_PASSPHRASE_MAX_LEN>::new_from_array(
                     self.cfg.passphrase,
@@ -2080,6 +2170,7 @@ impl MeshPeering {
                         }
                         self.peers[idx].sae.state = SaeState::Confirmed;
                         self.peers[idx].sae.sync = 0;
+                        self.peers[idx].sae_retries = 0;
                         self.peers[idx].state_enter_us = now_us;
                         self.peers[idx].last_tx_us = now_us;
                         self.send_sae_commit(peer_mac, &own_cmt, io);
@@ -2088,10 +2179,14 @@ impl MeshPeering {
                         }
                     }
                     SaeState::Committed => {
-                        // Downgrade H2E -> H&P if peer initiated/replied H&P
-                        if self.peers[idx].sae.h2e && !commit.is_h2e {
+                        // Align H2E <-> H&P in EITHER direction so we never mix an H&P PWE
+                        // (from a Beacon lacking RSNXE) with an incoming H2E Commit or vice-versa.
+                        let want_h2e = commit.is_h2e && self.cfg.h2e_enabled;
+                        let had_unanswered_retries = self.peers[idx].sae_retries > 0;
+                        let mut resent_commit = false;
+                        if self.peers[idx].sae.h2e != want_h2e {
                             self.peers[idx].sae.clear();
-                            let hp_cmt = {
+                            let aligned_cmt = {
                                 let mut rng = |out: &mut [u8]| -> Result<(), CryptoError> {
                                     io.fill_random(out).or_else(|_| fill_random(out))
                                 };
@@ -2100,13 +2195,24 @@ impl MeshPeering {
                                     &peer_mac,
                                     &pass.0[..pass_len],
                                     &mesh_id[..mesh_id_len],
-                                    false,
+                                    want_h2e,
                                     &mut rng,
                                 )
                             };
-                            if let Ok(cmt) = hp_cmt {
+                            if aligned_cmt.is_ok() {
                                 self.peers[idx].sae.state = SaeState::Committed;
-                                self.send_sae_commit(peer_mac, &cmt, io);
+                                let tok = if self.peers[idx].has_anti_clogging_token {
+                                    Some(
+                                        &self.peers[idx].anti_clogging_token
+                                            [..self.peers[idx].anti_clogging_token_len as usize],
+                                    )
+                                } else {
+                                    None
+                                };
+                                if let Ok(cmt_with_tok) = self.peers[idx].sae.export_commit(tok) {
+                                    self.send_sae_commit(peer_mac, &cmt_with_tok, io);
+                                    resent_commit = true;
+                                }
                             } else {
                                 return;
                             }
@@ -2120,8 +2226,25 @@ impl MeshPeering {
                             self.peers[idx].sae.clear();
                             return;
                         }
+                        if had_unanswered_retries && !resent_commit {
+                            // Earlier Commit went unanswered (e.g. peer was SAE-BLOCKED or frame
+                            // collided): re-send our Commit alongside Confirm so a peer sitting in
+                            // SAE_COMMITTED converges in one step without waiting for sync timeout.
+                            let tok = if self.peers[idx].has_anti_clogging_token {
+                                Some(
+                                    &self.peers[idx].anti_clogging_token
+                                        [..self.peers[idx].anti_clogging_token_len as usize],
+                                )
+                            } else {
+                                None
+                            };
+                            if let Ok(own_cmt) = self.peers[idx].sae.export_commit(tok) {
+                                self.send_sae_commit(peer_mac, &own_cmt, io);
+                            }
+                        }
                         self.peers[idx].sae.state = SaeState::Confirmed;
                         self.peers[idx].sae.sync = 0;
+                        self.peers[idx].sae_retries = 0;
                         self.peers[idx].state_enter_us = now_us;
                         self.peers[idx].last_tx_us = now_us;
                         if let Ok(cfm) = self.peers[idx].sae.build_confirm(false) {
@@ -2129,14 +2252,36 @@ impl MeshPeering {
                         }
                     }
                     SaeState::Confirmed => {
-                        if self.peers[idx].sae.sync >= MESH_SAE_MAX_SYNC {
+                        let want_h2e = commit.is_h2e && self.cfg.h2e_enabled;
+                        if self.peers[idx].sae.h2e != want_h2e {
+                            self.peers[idx].sae.clear();
+                            let aligned_cmt = {
+                                let mut rng = |out: &mut [u8]| -> Result<(), CryptoError> {
+                                    io.fill_random(out).or_else(|_| fill_random(out))
+                                };
+                                self.peers[idx].sae.prepare_commit(
+                                    &own_mac,
+                                    &peer_mac,
+                                    &pass.0[..pass_len],
+                                    &mesh_id[..mesh_id_len],
+                                    want_h2e,
+                                    &mut rng,
+                                )
+                            };
+                            if aligned_cmt.is_err() {
+                                return;
+                            }
+                            self.peers[idx].sae.sync = 0;
+                        } else if self.peers[idx].sae.sync >= MESH_SAE_MAX_SYNC {
                             self.stats.sae_auth_failures =
                                 self.stats.sae_auth_failures.saturating_add(1);
                             self.send_deauth(idx, REASON_UNSPECIFIED, io);
                             self.peers[idx].sae.clear();
                             return;
+                        } else {
+                            self.peers[idx].sae.sync =
+                                self.peers[idx].sae.sync.saturating_add(1);
                         }
-                        self.peers[idx].sae.sync = self.peers[idx].sae.sync.saturating_add(1);
                         let (st, res) = self.peers[idx].sae.process_commit(&commit);
                         if let Err(CryptoError::SilentDiscard) = res {
                             return;
@@ -2144,6 +2289,9 @@ impl MeshPeering {
                         if st != STATUS_SUCCESS || res.is_err() {
                             return;
                         }
+                        self.peers[idx].sae.state = SaeState::Confirmed;
+                        self.peers[idx].sae_retries = 0;
+                        self.peers[idx].state_enter_us = now_us;
                         let tok = if self.peers[idx].has_anti_clogging_token {
                             Some(
                                 &self.peers[idx].anti_clogging_token
@@ -2176,7 +2324,25 @@ impl MeshPeering {
                 let peer_mac = self.peers[idx].mac;
                 let own_mac = self.cfg.own_mac;
 
-                if self.peers[idx].sae.state == SaeState::Confirmed {
+                if self.peers[idx].sae.state == SaeState::Committed {
+                    if self.peers[idx].sae.sync < MESH_SAE_MAX_SYNC
+                        && now_us.saturating_sub(self.peers[idx].last_tx_us) >= 100_000
+                    {
+                        self.peers[idx].sae.sync = self.peers[idx].sae.sync.saturating_add(1);
+                        let tok = if self.peers[idx].has_anti_clogging_token {
+                            Some(
+                                &self.peers[idx].anti_clogging_token
+                                    [..self.peers[idx].anti_clogging_token_len as usize],
+                            )
+                        } else {
+                            None
+                        };
+                        if let Ok(own_cmt) = self.peers[idx].sae.export_commit(tok) {
+                            self.send_sae_commit(peer_mac, &own_cmt, io);
+                            self.peers[idx].last_tx_us = now_us;
+                        }
+                    }
+                } else if self.peers[idx].sae.state == SaeState::Confirmed {
                     if self.peers[idx].sae.verify_confirm(&confirm).is_ok() {
                         self.peers[idx].sae.sync = 0;
                         self.peers[idx].sae_retries = 0;
@@ -2443,9 +2609,7 @@ impl MeshPeering {
                         || self.peers[idx].local_link_id == 0
                 });
                 if link_ok {
-                    self.peers[idx].reauth_sae.clear();
-                    self.peers[idx].has_reauth_sae = false;
-                    self.peers[idx].reauth_last_tx_us = 0;
+                    self.clear_peer_auth_and_keys(idx);
                     self.enter_mpm_state(idx, MpmState::Holding, now_us);
                 }
             }
@@ -2883,7 +3047,15 @@ impl MeshPeering {
                 if now_us.saturating_sub(self.peers[idx].last_seen_us) >= MESH_PEER_IDLE_TIMEOUT_US
                 {
                     self.send_self_prot(idx, ACTION_PEERING_CLOSE, REASON_UNSPECIFIED, now_us, io);
+                    self.clear_peer_auth_and_keys(idx);
                     self.enter_mpm_state(idx, MpmState::Holding, now_us);
+                }
+                continue;
+            }
+
+            if self.peers[idx].sae.state == SaeState::Accepted && state == MpmState::Idle {
+                if now_us.saturating_sub(self.peers[idx].state_enter_us) >= MESH_SAE_REAUTH_TIMEOUT_US {
+                    self.peers[idx].reset();
                 }
                 continue;
             }
@@ -2905,7 +3077,11 @@ impl MeshPeering {
                     if self.peers[idx].sae_retries >= MESH_PEER_MAX_RETRIES {
                         self.stats.sae_auth_failures =
                             self.stats.sae_auth_failures.saturating_add(1);
-                        self.peers[idx].reset();
+                        self.clear_peer_auth_and_keys(idx);
+                        self.peers[idx].mpm_state = MpmState::Idle;
+                        self.peers[idx].state_enter_us = now_us;
+                        self.peers[idx].sae_holdoff_until_us =
+                            now_us.saturating_add(MESH_SAE_HOLDOFF_US);
                         continue;
                     }
                     self.peers[idx].sae_retries += 1;
@@ -2947,6 +3123,7 @@ impl MeshPeering {
                         now_us,
                         io,
                     );
+                    self.clear_peer_auth_and_keys(idx);
                     self.enter_mpm_state(idx, MpmState::Holding, now_us);
                     continue;
                 }
@@ -3285,10 +3462,156 @@ mod tests {
         }
         let pa = a.find_peer(&mac_b).unwrap();
         assert_eq!(pa.mpm_state, MpmState::Holding);
+        assert_eq!(pa.sae.state, SaeState::Nothing);
+        assert!(!pa.has_aek);
+        assert!(!pa.has_mtk);
         assert!(!pa.has_reauth_sae);
         assert_eq!(pa.reauth_last_tx_us, 0);
 
         a.tick(t + 1_000 + MESH_MPM_HOLDING_US + 1, &mut io_a);
         assert!(a.find_peer(&mac_b).is_none());
+    }
+
+    #[test]
+    fn peering_close_reason_55_immediate_peer_sae_commit_during_holding_reestablishes_cleanly() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+        let mut a = MeshPeering::empty();
+        let mut b = MeshPeering::empty();
+        let mut io_a = TestIo::new(601);
+        let mut io_b = TestIo::new(602);
+
+        assert!(a.init(make_cfg(mac_a, true), 0, &mut io_a));
+        assert!(b.init(make_cfg(mac_b, true), 0, &mut io_b));
+        assert!(b.send_beacon(1_000, &mut io_b));
+
+        let rx_meta = RxFrameMeta {
+            rssi: -38,
+            rate: PHY_RATE_MCS0_LGI as u8,
+            mcs: 7,
+            sig_mode: 1,
+            cwb: false,
+            sgi: true,
+            channel: 1,
+            secondary_channel: 0,
+            filter_match: 0,
+            timestamp_us: 1_000,
+            hw_crypto: crate::types::RxCryptoStatus::None,
+        };
+
+        let mut t = 2_000i64;
+        for _ in 0..8 {
+            for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_a);
+            }
+            for f in io_a.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                b.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_b);
+            }
+            t += 10_000;
+        }
+        assert!(a.is_estab(&mac_b));
+        assert!(b.is_estab(&mac_a));
+
+        // Peer B closes plink with reason 55 (e.g. wpa_supplicant disconnect) and 50 ms later
+        // immediately sends a fresh SAE Commit while A is still inside MESH_MPM_HOLDING_US.
+        assert!(b.close_peer(&mac_a, 55, t, &mut io_b));
+        for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+            let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+            a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t + 1_000, &mut io_a);
+        }
+        assert_eq!(a.find_peer(&mac_b).unwrap().mpm_state, MpmState::Holding);
+
+        // B immediately restarts SAE (new peer notification 50 ms later):
+        t += 50_000;
+        assert!(b.init(make_cfg(mac_b, true), t, &mut io_b));
+        assert!(b.initiate(&mac_a, t, &mut io_b));
+        for _ in 0..8 {
+            for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_a);
+            }
+            for f in io_a.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                b.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_b);
+            }
+            t += 10_000;
+        }
+        assert!(a.is_estab(&mac_b));
+        assert!(b.is_estab(&mac_a));
+        assert_eq!(a.stats.sae_auth_failures, 0);
+
+        // Advancing past the original 2 s Holding deadline must NOT reset the newly established link!
+        a.tick(t + MESH_MPM_HOLDING_US + 500_000, &mut io_a);
+        assert!(a.is_estab(&mac_b));
+    }
+
+    #[test]
+    fn asymmetric_beacon_h2e_and_dropped_initial_commit_after_block_converge_without_auth_failure() {
+        let mac_a = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
+        let mac_b = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
+        let mut a = MeshPeering::empty();
+        let mut b = MeshPeering::empty();
+        let mut io_a = TestIo::new(701);
+        let mut io_b = TestIo::new(702);
+
+        // A supports H2E; B emits a Beacon WITHOUT RSNXE (h2e_enabled=false for beacon build),
+        // then re-inits with H2E enabled (mirroring wpa_supplicant sae_pwe=2 initiating H2E after
+        // seeing A's RSNXE even when A previously initiated H&P from B's Beacon while B was BLOCKED).
+        assert!(a.init(make_cfg(mac_a, true), 0, &mut io_a));
+        assert!(b.init(make_cfg(mac_b, false), 0, &mut io_b));
+        assert!(b.send_beacon(1_000, &mut io_b));
+
+        let rx_meta = RxFrameMeta {
+            rssi: -39,
+            rate: PHY_RATE_MCS0_LGI as u8,
+            mcs: 7,
+            sig_mode: 1,
+            cwb: false,
+            sgi: true,
+            channel: 1,
+            secondary_channel: 0,
+            filter_match: 0,
+            timestamp_us: 1_000,
+            hw_crypto: crate::types::RxCryptoStatus::None,
+        };
+
+        // A receives B's non-RSNXE Beacon -> enters SaeState::Committed with h2e = false.
+        for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+            let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+            a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, 2_000, &mut io_a);
+        }
+        assert_eq!(a.find_peer(&mac_b).unwrap().sae.state, SaeState::Committed);
+        assert!(!a.find_peer(&mac_b).unwrap().sae.h2e);
+
+        // Simulate B being MESH-SAE-AUTH-BLOCKED: B drops A's initial Commit and 2 retries!
+        io_a.tx_frames.clear();
+        let mut t = 2_000 + MESH_SAE_RETRY_US;
+        a.tick(t, &mut io_a);
+        io_a.tx_frames.clear();
+        t += MESH_SAE_RETRY_US;
+        a.tick(t, &mut io_a);
+        io_a.tx_frames.clear();
+        assert_eq!(a.find_peer(&mac_b).unwrap().sae_retries, 2);
+
+        // Now B's 300 s block expires: B initiates H2E SAE Commit (status=126) to A!
+        assert!(b.init(make_cfg(mac_b, true), t, &mut io_b));
+        assert!(b.initiate(&mac_a, t, &mut io_b));
+        for _ in 0..8 {
+            for f in io_b.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                a.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_a);
+            }
+            for f in io_a.tx_frames.drain(..).collect::<std::vec::Vec<_>>() {
+                let (hdr, hlen) = MacHeader::parse(&f).unwrap();
+                b.rx_mgmt_frame(&hdr, hlen, &f, &f[hlen..], &rx_meta, t, &mut io_b);
+            }
+            t += 10_000;
+        }
+        assert!(a.is_estab(&mac_b));
+        assert!(b.is_estab(&mac_a));
+        assert_eq!(a.stats.sae_auth_failures, 0);
+        assert_eq!(b.stats.sae_auth_failures, 0);
     }
 }

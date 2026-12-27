@@ -118,22 +118,21 @@ impl<const N: usize> PeerTable<N> {
             .iter()
             .position(|s| matches!(s, Some(p) if p.addr == addr))
         {
-            if let Some(Some(entry)) = self.slots.get_mut(pos) {
-                entry.rssi = rssi;
-                entry.last_seen_us = now_us;
-                entry.rx_count = entry.rx_count.saturating_add(1);
-                if version.is_some() {
-                    entry.version = version;
-                }
-                if sync.is_some() {
-                    entry.sync = sync;
-                }
-                if let Some(el) = election {
-                    entry.top_master = Some(el.top_master_addr);
-                    entry.election = Some(el);
-                }
-                return Ok(entry);
+            let entry = self.slots[pos].as_mut().ok_or(AwdlError::PeerTableFull)?;
+            entry.rssi = rssi;
+            entry.last_seen_us = now_us;
+            entry.rx_count = entry.rx_count.saturating_add(1);
+            if version.is_some() {
+                entry.version = version;
             }
+            if sync.is_some() {
+                entry.sync = sync;
+            }
+            if let Some(el) = election {
+                entry.top_master = Some(el.top_master_addr);
+                entry.election = Some(el);
+            }
+            return Ok(entry);
         }
 
         // Find a free slot, reclaiming expired entries if necessary.

@@ -46,8 +46,11 @@ use crate::types::{
 
 pub const MAX_AP_CLIENTS: usize = 8;
 pub const AP_MAX_PAYLOAD_LEN: usize = 1520;
+#[cfg(openmac_target_esp32s3)]
 pub const PS_POOL_SIZE: usize = 64;
-const PS_DRAIN_BATCH_LIMIT: usize = 6;
+#[cfg(not(openmac_target_esp32s3))]
+pub const PS_POOL_SIZE: usize = 16;
+const PS_DRAIN_BATCH_LIMIT: usize = 32;
 const PS_RACE_GUARD_US: i64 = 30_000;
 const AP_UNICAST_DATA_TX_RETRIES: u8 = 10;
 const AP_RX_PLAIN_BUF_LEN: usize = 3904;
@@ -57,7 +60,7 @@ const CLIENT_IDLE_TIMEOUT_US: i64 = 60_000_000;
 const HANDSHAKE_RETRY_US: i64 = 500_000;
 const HANDSHAKE_MAX_RETRIES: u8 = 5;
 const AMPDU_FLUSH_AGE_US: i64 = 2_000;
-const PS_QUEUE_EXPIRE_US: i64 = 500_000;
+pub const PS_QUEUE_EXPIRE_US: i64 = 2_000_000;
 
 const SUPP_RATES_B: [u8; 4] = [0x82, 0x84, 0x8B, 0x96];
 const EXT_RATES_G: [u8; 8] = [0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C];
@@ -387,6 +390,7 @@ pub struct ApCore<IO: MacBackendIo> {
     pub clients: [ApClient; MAX_AP_CLIENTS],
     ps_pool: [PsBufferedFrame; PS_POOL_SIZE],
     ps_order_seq: u32,
+    pub external_tim_mask: u8,
     rx_plain_buf: [u8; AP_RX_PLAIN_BUF_LEN],
     pmk: Option<Key32>,
     gtk: GtkKey,
@@ -433,6 +437,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
             clients: [EMPTY_CLIENT; MAX_AP_CLIENTS],
             ps_pool: [EMPTY_PS; PS_POOL_SIZE],
             ps_order_seq: 0,
+            external_tim_mask: 0,
             rx_plain_buf: [0u8; AP_RX_PLAIN_BUF_LEN],
             pmk: None,
             gtk: GtkKey {
@@ -484,6 +489,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
             slot.len = 0;
         }
         self.ps_order_seq = 0;
+        self.external_tim_mask = 0;
         self.pmk = None;
         self.gtk = GtkKey {
             key_id: 1,
@@ -655,11 +661,70 @@ impl<IO: MacBackendIo> ApCore<IO> {
     }
 
     fn ps_free_client(&mut self, client_idx: usize) {
+        self.external_tim_mask &= !(1u8 << (client_idx & 7));
         for slot in &mut self.ps_pool {
             if slot.in_use && slot.client_idx as usize == client_idx {
                 slot.in_use = false;
                 slot.len = 0;
             }
+        }
+    }
+
+    pub fn ps_has_queued_for_client(&self, client_idx: usize) -> bool {
+        self.ps_pool
+            .iter()
+            .any(|s| s.in_use && s.client_idx as usize == client_idx)
+    }
+
+    pub fn ps_queued_for_mac(&self, mac: &MacAddr) -> usize {
+        self.find_client_idx(mac)
+            .map_or(0, |idx| self.ps_queued_count(idx))
+    }
+
+    /// Returns `true` when at least one authorised awake (`!ps_mode`) client still
+    /// has buffered frames in `ps_pool` awaiting paced drain on `tick()`.
+    pub fn has_awake_ps_pending(&self) -> bool {
+        if !self.active {
+            return false;
+        }
+        for slot in &self.ps_pool {
+            if !slot.in_use {
+                continue;
+            }
+            let idx = slot.client_idx as usize;
+            if idx < MAX_AP_CLIENTS
+                && self.clients[idx].in_use
+                && self.clients[idx].state == ApClientState::Authorized
+                && !self.clients[idx].ps_mode
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when `mac` is an active client currently in 802.11 power-save (`PM=1`).
+    #[inline]
+    pub fn is_ap_client_sleeping(&self, mac: &MacAddr) -> bool {
+        self.active
+            && self
+                .find_client(mac)
+                .is_some_and(|c| c.state == ApClientState::Authorized && c.ps_mode)
+    }
+
+    /// Refreshes `last_seen_us`, `last_rssi`, and rate-table RSSI when `MacRuntime`
+    /// serves a `PS-Poll` frame directly from its pre-encrypted `tx_sw_q_ap` ring.
+    pub fn note_client_rx_activity(
+        &mut self,
+        mac: &MacAddr,
+        rssi: i8,
+        now_us: i64,
+        rates: &mut PeerRateTable,
+    ) {
+        if let Some(idx) = self.find_client_idx(mac) {
+            self.clients[idx].last_seen_us = now_us;
+            self.clients[idx].last_rssi = rssi;
+            rates.update_rx_rssi(mac, rssi, now_us);
         }
     }
 
@@ -791,6 +856,16 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 && self.clients[idx].state == ApClientState::Authorized
             {
                 tim.set_aid(self.clients[idx].aid);
+            }
+        }
+        if self.external_tim_mask != 0 {
+            for idx in 0..MAX_AP_CLIENTS {
+                if (self.external_tim_mask & (1u8 << idx)) != 0
+                    && self.clients[idx].in_use
+                    && self.clients[idx].state == ApClientState::Authorized
+                {
+                    tim.set_aid(self.clients[idx].aid);
+                }
             }
         }
         tim
@@ -1551,6 +1626,15 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
         if self.clients[idx].ps_mode {
             return self.ps_enqueue(idx, da, sa, ethertype, payload, now_us);
+        }
+        // Preserve strict FIFO TCP segment order when an awake client still has
+        // buffered frames draining from `ps_pool`: append at the tail first, then drain.
+        if self.ps_has_queued_for_client(idx) {
+            if !self.ps_enqueue(idx, da, sa, ethertype, payload, now_us) {
+                return false;
+            }
+            self.ps_drain_all_for_client(idx, now_us, io, rates, ba, ampdu_tx);
+            return true;
         }
         self.transmit_unicast_to_client(
             idx,
@@ -2900,6 +2984,16 @@ impl<IO: MacBackendIo> ApNode<IO> {
         self.core.on_tx_status(status, now_us, &mut self.rates);
     }
 
+    #[inline]
+    pub fn has_awake_ps_pending(&self) -> bool {
+        self.core.has_awake_ps_pending()
+    }
+
+    #[inline]
+    pub fn is_ap_client_sleeping(&self, mac: &MacAddr) -> bool {
+        self.core.is_ap_client_sleeping(mac)
+    }
+
     pub fn tick(&mut self, now_us: i64, io: &mut IO) {
         let _ = self.ampdu_tx.flush_expired(now_us, AMPDU_FLUSH_AGE_US, io);
         while let Some((peer, tid)) = self.ampdu_tx.pop_pending_bar() {
@@ -4112,5 +4206,146 @@ mod tests {
         assert!(aresp_parsed.ht_cap.is_some());
         assert!(aresp_parsed.ht_op.is_some());
         assert!(has_subslice(&aresp_raw[aresp_hlen + 6..], &expected_wmm_ie));
+    }
+
+    #[test]
+    fn ap_ps_wake_preserves_strict_fifo_on_new_arrivals_during_partial_drain_and_sets_more_data() {
+        assert_eq!(PS_QUEUE_EXPIRE_US, 2_000_000);
+        assert_eq!(PS_DRAIN_BATCH_LIMIT, 32);
+
+        let ap_mac = [0x02, 0x50, 0x00, 0x00, 0x00, 0x0F];
+        let sta_mac = [0x02, 0x60, 0x00, 0x00, 0x00, 0x0F];
+        let src_mac = [0x02, 0x70, 0x00, 0x00, 0x00, 0x0F];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.auth_mode = AuthMode::Open;
+        cfg.ampdu_enabled = false;
+        cfg.beacon_interval_tu = 1000;
+        cfg.ssid[..7].copy_from_slice(b"ps-fifo");
+        cfg.ssid_len = 7;
+
+        // Heap-zero ApNode to keep host test thread stack usage minimal.
+        let mut ap: std::boxed::Box<ApNode<SimIo>> = unsafe {
+            let layout = std::alloc::Layout::new::<ApNode<SimIo>>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut ApNode<SimIo>;
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        };
+        ap.init(cfg, 0);
+        let mut io = SimIo::new(ap_mac, 88);
+        assert!(ap.start(1_000, &mut io));
+        io.tx_queue.clear();
+
+        ap.core.clients[0].in_use = true;
+        ap.core.clients[0].mac = sta_mac;
+        ap.core.clients[0].aid = 1;
+        ap.core.clients[0].state = ApClientState::Authorized;
+        ap.rates.upsert_peer(
+            &sta_mac,
+            PeerRateCaps {
+                ht_capable: true,
+                ht40_capable: false,
+                sgi_20: true,
+                sgi_40: false,
+            },
+            -48,
+            false,
+            1_000,
+        );
+
+        // 1) Verify `external_tim_mask` advertises AID 1 in Beacon TIM IE even when `ps_pool` is empty.
+        ap.core.external_tim_mask = 1 << 0;
+        ap.core.next_beacon_us = 1_500;
+        ap.tick(1_500, &mut io);
+        assert_eq!(io.tx_queue.len(), 1);
+        {
+            let bcn_raw = &io.tx_queue[0].payload;
+            let (_, bcn_hlen) = MacHeader::parse(bcn_raw).unwrap();
+            let bcn = BeaconFrame::parse_body(&bcn_raw[bcn_hlen..]).unwrap();
+            let tim = bcn.tim.expect("beacon must carry TIM IE");
+            assert_ne!(
+                tim.partial_virtual_bitmap[0] & (1 << 1),
+                0,
+                "AID 1 TIM bit must be set when external_tim_mask marks client 0"
+            );
+        }
+        ap.core.external_tim_mask = 0;
+        ap.core.next_beacon_us = 100_000_000;
+        io.tx_queue.clear();
+
+        let meta = rx_meta(11);
+        let make_null = |pm: bool| -> std::vec::Vec<u8> {
+            let mut f = std::vec![0u8; 26];
+            f[0] = (FC_TYPE_DATA << 2) | (FC_STYPE_QOS_NULL << 4);
+            f[1] = 0x01 | if pm { 0x10 } else { 0x00 };
+            f[4..10].copy_from_slice(&ap_mac);
+            f[10..16].copy_from_slice(&sta_mac);
+            f[16..22].copy_from_slice(&ap_mac);
+            f
+        };
+
+        // 2) Enter PM=1 and verify frames survive +1.5 s (> old 500 ms) and expire past 2.0 s.
+        ap.on_rx_frame(&make_null(true), &meta, RxCryptoStatus::None, 10_000, &mut io);
+        assert!(ap.is_ap_client_sleeping(&sta_mac));
+        assert!(!ap.has_awake_ps_pending());
+
+        let probe_eth = make_eth(sta_mac, src_mac, &[0xAB; 8]);
+        assert!(ap.on_tx_ethernet(&probe_eth, 10_500, &mut io));
+        assert_eq!(ap.core.ps_queued_count(0), 1);
+        ap.tick(1_510_500, &mut io);
+        assert_eq!(
+            ap.core.ps_queued_count(0),
+            1,
+            "PS frame must survive 1.5 s Android DTIM sleep"
+        );
+        ap.tick(2_010_501, &mut io);
+        assert_eq!(ap.core.ps_queued_count(0), 0);
+        io.tx_queue.clear();
+
+        // 3) Enqueue 40 frames (0..40, exceeding PS_DRAIN_BATCH_LIMIT = 32) while sleeping.
+        let mut t = 2_020_000i64;
+        for i in 0u8..40 {
+            let eth = make_eth(sta_mac, src_mac, &[i; 8]);
+            assert!(ap.on_tx_ethernet(&eth, t + i as i64, &mut io));
+        }
+        assert_eq!(ap.core.ps_queued_count(0), 40);
+        assert!(ap.is_ap_client_sleeping(&sta_mac));
+        assert!(!ap.has_awake_ps_pending());
+
+        // 4) Client wakes (`PM=0`): first batch of 32 frames (0..32) drains; 8 (32..40) remain.
+        t = 2_025_000;
+        ap.on_rx_frame(&make_null(false), &meta, RxCryptoStatus::None, t, &mut io);
+        assert!(!ap.is_ap_client_sleeping(&sta_mac));
+        assert!(ap.has_awake_ps_pending());
+        assert_eq!(io.tx_queue.len(), PS_DRAIN_BATCH_LIMIT);
+        assert_eq!(ap.core.ps_queued_count(0), 40 - PS_DRAIN_BATCH_LIMIT);
+
+        // 5) New download frame 40 arrives BEFORE `tick()` finishes draining 32..40:
+        //    it MUST enqueue behind 32..40 and drain from the head rather than bypassing!
+        let late_eth = make_eth(sta_mac, src_mac, &[40u8; 8]);
+        assert!(ap.on_tx_ethernet(&late_eth, t + 100, &mut io));
+        assert_eq!(ap.core.ps_queued_count(0), 0);
+        assert!(!ap.has_awake_ps_pending());
+        assert_eq!(io.tx_queue.len(), 41);
+
+        let mut prev_seq: Option<u16> = None;
+        for (i, tx) in io.tx_queue.iter().enumerate() {
+            let (hdr, hlen) = MacHeader::parse(&tx.payload).unwrap();
+            assert_eq!(
+                hdr.more_data,
+                i < 40,
+                "frame {i} must set MoreData iff backlog remains"
+            );
+            assert_eq!(
+                &tx.payload[hlen + 8..],
+                &[i as u8; 8],
+                "frame {i} arrived out of FIFO order"
+            );
+            let seq = u16::from_le_bytes([tx.payload[22], tx.payload[23]]) >> 4;
+            if let Some(p) = prev_seq {
+                assert_eq!(seq, (p + 1) & 0x0fff);
+            }
+            prev_seq = Some(seq);
+        }
     }
 }
