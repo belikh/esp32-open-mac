@@ -17,13 +17,15 @@ pub const HW_CRYPTO_MAX_SLOTS: usize = 16;
 /// register behaviour beyond slot 16 on ESP32 and ESP32-S3. Do not raise
 /// `HW_CRYPTO_MAX_SLOTS` without bench verification.
 pub const HW_CRYPTO_ESP32_UPSTREAM_SLOTS: usize = 25;
-/// Hardware key-table cipher mode ID (`bits [19:16]`) for CCMP-128 (active in
-/// `openmac_hw_crypto_set_key`).
-pub const HW_CRYPTO_CIPHER_CCMP_128: u32 = 3;
-/// Provisional hardware key-table cipher mode ID for GCMP-128 (unverified on silicon).
+/// Hardware key-table cipher field (`bits [20:18]`) for CCMP-128, matching
+/// ESP-IDF `hal_crypto_set_key_entry`'s `wifi_cipher_type_t` encoding.
+pub const HW_CRYPTO_CIPHER_CCMP_128: u32 = 4;
+/// Key-table cipher field for GCMP-128; hardware use remains bench-unverified.
 pub const HW_CRYPTO_CIPHER_GCMP_128: u32 = 5;
-/// Provisional hardware key-table cipher mode ID for GCMP-256 (unverified on silicon).
-pub const HW_CRYPTO_CIPHER_GCMP_256: u32 = 6;
+/// Key-table cipher field for GCMP-256; hardware use remains bench-unverified.
+pub const HW_CRYPTO_CIPHER_GCMP_256: u32 = 5;
+/// Key-length marker used by ESP-IDF for 256-bit GCMP keys (word1 bit 26).
+pub const HW_CRYPTO_GCMP_256_KEY_LENGTH_BIT: u32 = 1 << 26;
 pub const HW_BA_RX_MAX_SESSIONS: usize = 16;
 pub const HW_BA_RX_HW_SLOTS: usize = 8;
 pub const HW_DEFAULT_TX_RETRIES: u8 = 7;
@@ -107,9 +109,8 @@ pub const WIFI_CRYPTO_ENABLE_CTRL_AP: u32 = 0x1003_0103;
 pub const WIFI_CRYPTO_ENABLE_STATE10_MASK: u32 = 0xffc0_003f;
 /// Value ORed into base+0x40 by `hal_crypto_init`.
 pub const WIFI_CRYPTO_INIT_MISC_VAL: u32 = 0x19;
-/// Cipher field value (word1 bits[20:18]) for CCMP-128: `wifi_cipher_type_t`
-/// WIFI_CIPHER_TYPE_CCMP = 4 (matches FreeBSD/net80211 CIPHER_CCMP = 4).
-pub const HW_CRYPTO_CIPHER_FIELD_CCMP_128: u32 = 4;
+/// Cipher field value (word1 bits[20:18]) for CCMP-128.
+pub const HW_CRYPTO_CIPHER_FIELD_CCMP_128: u32 = HW_CRYPTO_CIPHER_CCMP_128;
 
 pub const WIFI_TXQ_GET_STATE_ERROR: u32 = if IS_ESP32S3 { 0x6003_3ca8 } else { 0x3ff7_3cc0 };
 pub const WIFI_TXQ_CLR_STATE_ERROR: u32 = if IS_ESP32S3 { 0x6003_3ca4 } else { 0x3ff7_3cbc };
@@ -156,11 +157,11 @@ pub enum HwCipher {
     Gcmp256,
 }
 
-/// Returns the hardware key-table cipher mode ID (`bits [19:16]`) for `cipher`.
+/// Returns the hardware key-table cipher field (`bits [20:18]`) for `cipher`.
 ///
-/// Only [`HwCipher::Ccmp128`] (`3`) is currently enabled in `openmac_hw_crypto_set_key`.
-/// GCMP-128 and GCMP-256 mode IDs are provisional constants pending bench verification
-/// and must not be written to live MMIO registers yet.
+/// Only [`HwCipher::Ccmp128`] (`4`) is currently enabled in
+/// `openmac_hw_crypto_set_key`. GCMP-256 also requires
+/// [`HW_CRYPTO_GCMP_256_KEY_LENGTH_BIT`]; neither GCMP variant is enabled for live MMIO.
 #[inline(always)]
 pub const fn hw_cipher_mode_id(cipher: HwCipher) -> u32 {
     match cipher {
@@ -184,9 +185,10 @@ mod tests {
     }
 
     #[test]
-    fn hw_cipher_mode_id_maps_ccmp_and_gcmp() {
-        assert_eq!(hw_cipher_mode_id(HwCipher::Ccmp128), 3);
+    fn hw_cipher_field_maps_ccmp_and_gcmp() {
+        assert_eq!(hw_cipher_mode_id(HwCipher::Ccmp128), 4);
         assert_eq!(hw_cipher_mode_id(HwCipher::Gcmp128), 5);
-        assert_eq!(hw_cipher_mode_id(HwCipher::Gcmp256), 6);
+        assert_eq!(hw_cipher_mode_id(HwCipher::Gcmp256), 5);
+        assert_eq!(HW_CRYPTO_GCMP_256_KEY_LENGTH_BIT, 1 << 26);
     }
 }

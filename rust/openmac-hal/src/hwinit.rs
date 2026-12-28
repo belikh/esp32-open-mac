@@ -278,6 +278,28 @@ pub unsafe extern "C" fn hal_mac_tsf_reset_openmac(mode: u8) {
     }
 }
 
+pub unsafe fn hal_mac_tsf_get_time_openmac(interface: u8) -> u64 {
+    let (control, select, low, high) = if openmac_idf_sys::IS_ESP32S3 {
+        (
+            0x6003_500c,
+            if interface == 0 { 1 } else { 2 },
+            0x6003_5018,
+            0x6003_501c,
+        )
+    } else if interface == 0 {
+        (0x3ff7_5010, 1, 0x3ff7_5018, 0x3ff7_5014)
+    } else {
+        (0x3ff7_5010, 2, 0x3ff7_5054, 0x3ff7_5058)
+    };
+
+    mmio::set_bits32(control, select);
+    let high = mmio::read32(high);
+    let low = mmio::read32(low);
+    mmio::clear_bits32(control, select);
+
+    ((high as u64) << 32) | low as u64
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hwinit() {
     #[cfg(any(target_arch = "xtensa", target_os = "none"))]

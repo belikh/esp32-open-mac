@@ -1887,7 +1887,6 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
     } else {
         0
     };
-    mmio::write32(tx_duration_addr(slot), nav_us);
     if nav_us != 0 && !sl.frames[0].is_null() {
         let f0 = &*sl.frames[0];
         if !f0.payload.is_null() && f0.payload_length >= 4 {
@@ -1899,6 +1898,20 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
             }
         }
     }
+    let duration_id = if !sl.frames[0].is_null() {
+        let f0 = &*sl.frames[0];
+        if !f0.payload.is_null() && f0.payload_length >= 4 {
+            u16::from_le_bytes([*f0.payload.add(2), *f0.payload.add(3)]) as u32
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    // ESP-IDF writes the 802.11 Duration/ID value into both halfwords of this
+    // register. Keep PS-Poll AIDs and existing NAV values intact; the 60 us
+    // fallback above only fills an otherwise-zero unicast duration.
+    mmio::write32(tx_duration_addr(slot), duration_id | (duration_id << 16));
 
     if IS_ESP32S3 {
         mmio::write32(
@@ -2160,9 +2173,12 @@ pub unsafe extern "C" fn openmac_hw_transmit_ampdu_batch(
 unsafe fn deinit_mac() {
     if IS_ESP32S3 {
         mmio::set_bits32(MAC_CTRL_REG, 0x00ff_1000);
+        openmac_idf_sys::rtos::delay_us(20);
         while (mmio::read32(MAC_CTRL_REG) & 0x6000) != 0 {}
+        openmac_idf_sys::rtos::delay_us(5);
     } else {
         mmio::set_bits32(MAC_CTRL_REG, 0x17ff);
+        openmac_idf_sys::rtos::delay_us(32);
         while (mmio::read32(MAC_CTRL_REG) & 0x2000) != 0 {}
     }
 }
@@ -4191,7 +4207,7 @@ mod tests {
     }
 
     #[test]
-    fn unicast_nav_duration_populates_data_and_preserves_control_and_no_ack() {
+    fn tx_duration_register_mirrors_duration_id_and_unicast_nav_fallback() {
         let _g = UNIT_LOCK.lock().unwrap();
         mmio::mock_reset();
         platform::host_reset_mock(32, 100_000);
@@ -4204,8 +4220,20 @@ mod tests {
             make_frame(&mut data_buf, &mut data_f, 48);
             *data_f.payload = 0x88;
             assert!(transmit_80211_frame(&mut data_f));
-            assert_eq!(mmio::read32(tx_duration_addr(1)), 60);
+            assert_eq!(mmio::read32(tx_duration_addr(1)), 0x003c_003c);
             assert_eq!(u16::from_le_bytes([data_buf[2], data_buf[3]]), 60);
+
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 1);
+            process_tx_complete();
+
+            // A supplied Duration value is preserved and mirrored to both halves.
+            let mut duration_buf = [0u8; 64];
+            let mut duration_f = std::mem::zeroed::<rs_smart_frame_t>();
+            make_frame(&mut duration_buf, &mut duration_f, 48);
+            duration_buf[2..4].copy_from_slice(&0x1234u16.to_le_bytes());
+            assert!(transmit_80211_frame(&mut duration_f));
+            assert_eq!(mmio::read32(tx_duration_addr(1)), 0x1234_1234);
+            assert_eq!(u16::from_le_bytes([duration_buf[2], duration_buf[3]]), 0x1234);
 
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 1);
             process_tx_complete();
@@ -4215,12 +4243,11 @@ mod tests {
             let mut ctrl_f = std::mem::zeroed::<rs_smart_frame_t>();
             make_frame(&mut ctrl_buf, &mut ctrl_f, 16);
             ctrl_buf[0] = 0xa4; // Control PS-Poll ((fc0 & 0x0c) == 0x04)
-            ctrl_buf[2] = 0x00;
-            ctrl_buf[3] = 0x00;
+            ctrl_buf[2..4].copy_from_slice(&0xc002u16.to_le_bytes());
             ctrl_f.flags = 0; // High-priority control frame -> slot 0
             assert!(transmit_80211_frame(&mut ctrl_f));
-            assert_eq!(mmio::read32(tx_duration_addr(0)), 60);
-            assert_eq!([ctrl_buf[2], ctrl_buf[3]], [0x00, 0x00]);
+            assert_eq!(mmio::read32(tx_duration_addr(0)), 0xc002_c002);
+            assert_eq!([ctrl_buf[2], ctrl_buf[3]], 0xc002u16.to_le_bytes());
 
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1u32 << 0);
             process_tx_complete();

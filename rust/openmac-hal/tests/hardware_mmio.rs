@@ -465,6 +465,45 @@ fn test_hwinit_s3_and_esp32() {
     }
 }
 
+#[test]
+fn test_mac_tsf_get_time() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    mmio_reset();
+    let (control, low0, high0, low1, high1) = if openmac_idf_sys::IS_ESP32S3 {
+        (
+            0x6003_500c,
+            0x6003_5018,
+            0x6003_501c,
+            0x6003_5018,
+            0x6003_501c,
+        )
+    } else {
+        (
+            0x3ff7_5010,
+            0x3ff7_5018,
+            0x3ff7_5014,
+            0x3ff7_5054,
+            0x3ff7_5058,
+        )
+    };
+    mmio::mock_set_reg(control, 0x40);
+    mmio::mock_set_reg(low0, 0x7654_3210);
+    mmio::mock_set_reg(high0, 0x89ab_cdef);
+    mmio::mock_set_reg(low1, 0x89ab_cdef);
+    mmio::mock_set_reg(high1, 0x0123_4567);
+
+    assert_eq!(
+        unsafe { hal_mac_tsf_get_time_openmac(0) },
+        0x89ab_cdef_7654_3210
+    );
+    assert_eq!(mmio::read32(control), 0x40);
+    assert_eq!(
+        unsafe { hal_mac_tsf_get_time_openmac(1) },
+        0x0123_4567_89ab_cdef
+    );
+    assert_eq!(mmio::read32(control), 0x40);
+}
+
 fn make_smart_frame(
     buf: &mut [u8],
     len: usize,

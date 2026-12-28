@@ -45,12 +45,8 @@ struct OpenmacWifiState {
     sta_protocol: u8,
     ap_protocol: u8,
     event_mask: u32,
-    max_tx_power: i8,
-    sta_inactive_sec: u16,
-    ap_inactive_sec: u16,
     band: bindings::wifi_band_t,
     band_mode: bindings::wifi_band_mode_t,
-    scan_params: bindings::wifi_scan_default_params_t,
     promis_filter: bindings::wifi_promiscuous_filter_t,
     promis_ctrl_filter: bindings::wifi_promiscuous_filter_t,
     sta_scan_method: bindings::wifi_scan_method_t,
@@ -69,19 +65,6 @@ struct OpenmacWifiState {
     macs_loaded: bool,
     mesh_locked: bool,
     mesh_connected: bool,
-}
-
-const fn default_scan_params() -> bindings::wifi_scan_default_params_t {
-    bindings::wifi_scan_default_params_t {
-        scan_time: bindings::wifi_scan_time_t {
-            active: bindings::wifi_active_scan_time_t {
-                min: bindings::OPENMAC_WIFI_ACTIVE_SCAN_MIN_DEFAULT_TIME,
-                max: bindings::OPENMAC_WIFI_ACTIVE_SCAN_MAX_DEFAULT_TIME,
-            },
-            passive: bindings::OPENMAC_WIFI_PASSIVE_SCAN_DEFAULT_TIME,
-        },
-        home_chan_dwell_time: bindings::OPENMAC_WIFI_SCAN_HOME_CHANNEL_DWELL_DEFAULT_TIME,
-    }
 }
 
 const fn zero_runtime_cfg() -> bindings::rs_openmac_cfg_t {
@@ -148,12 +131,8 @@ impl OpenmacWifiState {
                 | bindings::OPENMAC_WIFI_PROTOCOL_11G
                 | bindings::OPENMAC_WIFI_PROTOCOL_11N,
             event_mask: bindings::OPENMAC_WIFI_EVENT_MASK_AP_PROBEREQRECVED,
-            max_tx_power: 80,
-            sta_inactive_sec: 6,
-            ap_inactive_sec: 300,
             band: bindings::wifi_band_t_WIFI_BAND_2G,
             band_mode: bindings::wifi_band_mode_t_WIFI_BAND_MODE_2G_ONLY,
-            scan_params: default_scan_params(),
             promis_filter: bindings::wifi_promiscuous_filter_t {
                 filter_mask: bindings::OPENMAC_WIFI_PROMIS_FILTER_MASK_ALL,
             },
@@ -399,9 +378,9 @@ unsafe fn make_mac_cmd(cmd_type: bindings::rs_mac_cmd_type_t) -> bindings::rs_ma
     cmd
 }
 
-unsafe fn push_update_cfg() {
+unsafe fn push_update_cfg() -> bool {
     let cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_UPDATE_CFG);
-    let _ = platform::push_mac_command(&cmd);
+    platform::push_mac_command(&cmd)
 }
 
 unsafe fn convert_scan_record(src: &rs_wifi_scan_record_t, dst: &mut bindings::wifi_ap_record_t) {
@@ -570,7 +549,10 @@ pub unsafe extern "C" fn esp_wifi_deinit() -> bindings::esp_err_t {
     S_WIFI_MUX.exit();
 
     if was_started {
-        let _ = esp_wifi_stop();
+        let err = esp_wifi_stop();
+        if err != bindings::OPENMAC_ESP_OK {
+            return err;
+        }
     }
 
     S_WIFI_MUX.enter();
@@ -597,6 +579,10 @@ pub unsafe extern "C" fn esp_wifi_set_storage(
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
     }
+    if storage == bindings::wifi_storage_t_WIFI_STORAGE_FLASH {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED;
+    }
     state.storage = storage;
     S_WIFI_MUX.exit();
     bindings::OPENMAC_ESP_OK
@@ -615,7 +601,9 @@ pub unsafe extern "C" fn esp_wifi_restore() -> bindings::esp_err_t {
     state.mesh_connected = false;
     load_kconfig_defaults_locked(state);
     S_WIFI_MUX.exit();
-    push_update_cfg();
+    if !push_update_cfg() {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -649,13 +637,14 @@ pub unsafe extern "C" fn esp_wifi_set_mode(mode: bindings::wifi_mode_t) -> bindi
     S_WIFI_MUX.exit();
 
     if mode == bindings::wifi_mode_t_WIFI_MODE_NULL {
-        let _ = esp_wifi_stop();
-        return bindings::OPENMAC_ESP_OK;
+        return esp_wifi_stop();
     }
 
     let mut cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SET_MODE);
     cmd.mode = rs_mode;
-    let _ = platform::push_mac_command(&cmd);
+    if !platform::push_mac_command(&cmd) {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -693,13 +682,14 @@ pub unsafe extern "C" fn openmac_wifi_set_runtime_mode(
     S_WIFI_MUX.exit();
 
     if mode == bindings::wifi_mode_t_WIFI_MODE_NULL {
-        let _ = esp_wifi_stop();
-        return bindings::OPENMAC_ESP_OK;
+        return esp_wifi_stop();
     }
 
     let mut cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SET_MODE);
     cmd.mode = rs_mode;
-    let _ = platform::push_mac_command(&cmd);
+    if !platform::push_mac_command(&cmd) {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -750,11 +740,15 @@ pub unsafe extern "C" fn openmac_wifi_set_mesh_mode(
     let already_started = state.started;
     S_WIFI_MUX.exit();
 
-    push_update_cfg();
+    if !push_update_cfg() {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     if already_started {
         let mut cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SET_MODE);
         cmd.mode = bindings::rs_operating_mode_t_RS_MODE_MESH;
-        let _ = platform::push_mac_command(&cmd);
+        if !platform::push_mac_command(&cmd) {
+            return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+        }
     }
     bindings::OPENMAC_ESP_OK
 }
@@ -811,11 +805,15 @@ pub unsafe extern "C" fn openmac_wifi_set_mesh_ap_mode(
     let already_started = state.started;
     S_WIFI_MUX.exit();
 
-    push_update_cfg();
+    if !push_update_cfg() {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     if already_started {
         let mut cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SET_MODE);
         cmd.mode = bindings::rs_operating_mode_t_RS_MODE_MESH_AP;
-        let _ = platform::push_mac_command(&cmd);
+        if !platform::push_mac_command(&cmd) {
+            return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+        }
     }
     bindings::OPENMAC_ESP_OK
 }
@@ -990,7 +988,9 @@ pub unsafe extern "C" fn esp_wifi_set_config(
     }
     S_WIFI_MUX.exit();
 
-    push_update_cfg();
+    if !push_update_cfg() {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -1067,9 +1067,19 @@ pub unsafe extern "C" fn esp_wifi_start() -> bindings::esp_err_t {
     state.started = true;
     S_WIFI_MUX.exit();
 
-    push_update_cfg();
+    if !push_update_cfg() {
+        S_WIFI_MUX.enter();
+        (*S_WIFI.0.get()).started = false;
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     let cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_START);
-    let _ = platform::push_mac_command(&cmd);
+    if !platform::push_mac_command(&cmd) {
+        S_WIFI_MUX.enter();
+        (*S_WIFI.0.get()).started = false;
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -1088,11 +1098,19 @@ pub unsafe extern "C" fn esp_wifi_stop() -> bindings::esp_err_t {
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_OK;
     }
+    let was_started = state.started;
     state.started = false;
     S_WIFI_MUX.exit();
 
     let cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_STOP);
-    let _ = platform::push_mac_command(&cmd);
+    if !platform::push_mac_command(&cmd) {
+        if was_started {
+            S_WIFI_MUX.enter();
+            (*S_WIFI.0.get()).started = true;
+            S_WIFI_MUX.exit();
+        }
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -1151,6 +1169,12 @@ pub unsafe extern "C" fn esp_wifi_disconnect() -> bindings::esp_err_t {
 
 #[no_mangle]
 pub extern "C" fn esp_wifi_clear_fast_connect() -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    S_WIFI_MUX.exit();
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -1233,6 +1257,30 @@ pub unsafe extern "C" fn esp_wifi_scan_start(
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_MODE;
     }
+    if !config.is_null() {
+        let scan = &*config;
+        if scan.channel > 13
+            || (scan.scan_type != bindings::wifi_scan_type_t_WIFI_SCAN_TYPE_ACTIVE
+                && scan.scan_type != bindings::wifi_scan_type_t_WIFI_SCAN_TYPE_PASSIVE)
+        {
+            S_WIFI_MUX.exit();
+            return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
+        }
+        if !scan.ssid.is_null()
+            || !scan.bssid.is_null()
+            || scan.show_hidden
+            || scan.scan_time.active.min != 0
+            || scan.scan_time.active.max != 0
+            || scan.scan_time.passive != 0
+            || scan.home_chan_dwell_time != 0
+            || scan.channel_bitmap.ghz_2_channels != 0
+            || scan.channel_bitmap.ghz_5_channels != 0
+            || scan.coex_background_scan
+        {
+            S_WIFI_MUX.exit();
+            return bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED;
+        }
+    }
     state.scan_cursor = 0;
     state.scan_cleared = false;
     S_WIFI_MUX.exit();
@@ -1272,15 +1320,14 @@ pub unsafe extern "C" fn esp_wifi_scan_stop() -> bindings::esp_err_t {
     S_WIFI_MUX.exit();
 
     let cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SCAN_STOP);
-    let _ = platform::push_mac_command(&cmd);
+    if !platform::push_mac_command(&cmd) {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_scan_get_ap_num(number: *mut u16) -> bindings::esp_err_t {
-    if number.is_null() {
-        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
-    }
     S_WIFI_MUX.enter();
     let state = &*S_WIFI.0.get();
     if !state.initialized {
@@ -1290,6 +1337,10 @@ pub unsafe extern "C" fn esp_wifi_scan_get_ap_num(number: *mut u16) -> bindings:
     if !state.started {
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
+    }
+    if number.is_null() {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
     let cleared = state.scan_cleared;
     S_WIFI_MUX.exit();
@@ -1307,9 +1358,6 @@ pub unsafe extern "C" fn esp_wifi_scan_get_ap_records(
     number: *mut u16,
     ap_records: *mut bindings::wifi_ap_record_t,
 ) -> bindings::esp_err_t {
-    if number.is_null() || ap_records.is_null() {
-        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
-    }
     S_WIFI_MUX.enter();
     let state = &*S_WIFI.0.get();
     if !state.initialized {
@@ -1320,10 +1368,19 @@ pub unsafe extern "C" fn esp_wifi_scan_get_ap_records(
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
     }
+    if number.is_null() {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
+    }
+    let requested = *number as usize;
+    if requested != 0 && ap_records.is_null() {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
+    }
     let cleared = state.scan_cleared;
     S_WIFI_MUX.exit();
 
-    if cleared || *number == 0 {
+    if cleared || requested == 0 {
         *number = 0;
         return bindings::OPENMAC_ESP_OK;
     }
@@ -1336,7 +1393,7 @@ pub unsafe extern "C" fn esp_wifi_scan_get_ap_records(
         sort_scan_records_rssi_desc(&mut raw[..total]);
     }
 
-    let copy_n = (*number as usize).min(total);
+    let copy_n = requested.min(total);
     for i in 0..copy_n {
         convert_scan_record(&raw[i], &mut *ap_records.add(i));
     }
@@ -1354,9 +1411,6 @@ pub unsafe extern "C" fn esp_wifi_scan_get_ap_records(
 pub unsafe extern "C" fn esp_wifi_scan_get_ap_record(
     ap_record: *mut bindings::wifi_ap_record_t,
 ) -> bindings::esp_err_t {
-    if ap_record.is_null() {
-        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
-    }
     S_WIFI_MUX.enter();
     let state = &*S_WIFI.0.get();
     if !state.initialized {
@@ -1367,9 +1421,13 @@ pub unsafe extern "C" fn esp_wifi_scan_get_ap_record(
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
     }
+    if ap_record.is_null() {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
+    }
     if state.scan_cleared {
         S_WIFI_MUX.exit();
-        return bindings::OPENMAC_ESP_FAIL;
+        return bindings::OPENMAC_ESP_ERR_NOT_FOUND;
     }
     let cursor = state.scan_cursor as usize;
     S_WIFI_MUX.exit();
@@ -1382,7 +1440,7 @@ pub unsafe extern "C" fn esp_wifi_scan_get_ap_record(
         sort_scan_records_rssi_desc(&mut raw[..total]);
     }
     if cursor >= total {
-        return bindings::OPENMAC_ESP_FAIL;
+        return bindings::OPENMAC_ESP_ERR_NOT_FOUND;
     }
     convert_scan_record(&raw[cursor], &mut *ap_record);
 
@@ -1419,27 +1477,34 @@ pub unsafe extern "C" fn esp_wifi_set_scan_parameters(
     config: *const bindings::wifi_scan_default_params_t,
 ) -> bindings::esp_err_t {
     S_WIFI_MUX.enter();
-    let state = &mut *S_WIFI.0.get();
-    if config.is_null() {
-        state.scan_params = default_scan_params();
-    } else {
-        state.scan_params = *config;
+    let state = &*S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if !state.started {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
     }
     S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    let _ = config;
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_get_scan_parameters(
     config: *mut bindings::wifi_scan_default_params_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    if !(*S_WIFI.0.get()).initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    S_WIFI_MUX.exit();
     if config.is_null() {
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    *config = (*S_WIFI.0.get()).scan_params;
-    S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
@@ -1567,26 +1632,33 @@ pub unsafe extern "C" fn esp_wifi_ap_get_sta_aid(
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_set_ps(ps_type: bindings::wifi_ps_type_t) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    S_WIFI_MUX.exit();
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if ps_type > bindings::wifi_ps_type_t_WIFI_PS_MAX_MODEM {
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    (*S_WIFI.0.get()).ps_type = ps_type;
-    S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_get_ps(
     ps_type: *mut bindings::wifi_ps_type_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    if !(*S_WIFI.0.get()).initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if ps_type.is_null() {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    *ps_type = (*S_WIFI.0.get()).ps_type;
     S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
@@ -1612,7 +1684,9 @@ pub unsafe extern "C" fn esp_wifi_set_protocol(
     }
     state.runtime_cfg.ht_enabled = (protocol_bitmap & bindings::OPENMAC_WIFI_PROTOCOL_11N) != 0;
     S_WIFI_MUX.exit();
-    push_update_cfg();
+    if !push_update_cfg() {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -1709,12 +1783,16 @@ pub unsafe extern "C" fn esp_wifi_set_bandwidth(
     let is_started = state.started;
     S_WIFI_MUX.exit();
 
-    push_update_cfg();
+    if !push_update_cfg() {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     if is_started {
         let mut cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SET_CHANNEL);
         cmd.channel = ch;
         cmd.bw = rs_bw;
-        let _ = platform::push_mac_command(&cmd);
+        if !platform::push_mac_command(&cmd) {
+            return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+        }
     }
     bindings::OPENMAC_ESP_OK
 }
@@ -1812,7 +1890,9 @@ pub unsafe extern "C" fn esp_wifi_set_channel(
     let mut cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SET_CHANNEL);
     cmd.channel = primary;
     cmd.bw = rs_bw;
-    let _ = platform::push_mac_command(&cmd);
+    if !platform::push_mac_command(&cmd) {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -1849,6 +1929,12 @@ pub unsafe extern "C" fn esp_wifi_get_channel(
 pub unsafe extern "C" fn esp_wifi_set_country(
     country: *const bindings::wifi_country_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    S_WIFI_MUX.exit();
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if country.is_null()
         || (*country).schan < 1
         || (*country).nchan == 0
@@ -1856,29 +1942,22 @@ pub unsafe extern "C" fn esp_wifi_set_country(
     {
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    let state = &mut *S_WIFI.0.get();
-    if !state.initialized {
-        S_WIFI_MUX.exit();
-        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
-    }
-    state.country = *country;
-    S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_get_country(
     country: *mut bindings::wifi_country_t,
 ) -> bindings::esp_err_t {
-    if country.is_null() {
-        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
-    }
     S_WIFI_MUX.enter();
     let state = &*S_WIFI.0.get();
     if !state.initialized {
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if country.is_null() {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
     *country = state.country;
     S_WIFI_MUX.exit();
@@ -1890,6 +1969,12 @@ pub unsafe extern "C" fn esp_wifi_set_country_code(
     country: *const c_char,
     ieee80211d_enabled: bool,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    S_WIFI_MUX.exit();
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if country.is_null() || *country == 0 || *country.add(1) == 0 {
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
@@ -1926,14 +2011,15 @@ pub unsafe extern "C" fn esp_wifi_set_country_code(
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_get_country_code(country: *mut c_char) -> bindings::esp_err_t {
-    if country.is_null() {
-        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
-    }
     S_WIFI_MUX.enter();
     let state = &*S_WIFI.0.get();
     if !state.initialized {
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if country.is_null() {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
     ptr::copy_nonoverlapping(state.country.cc.as_ptr(), country, 3);
     S_WIFI_MUX.exit();
@@ -2005,35 +2091,41 @@ pub unsafe extern "C" fn esp_wifi_get_mac(
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_set_max_tx_power(power: i8) -> bindings::esp_err_t {
-    if !(8..=84).contains(&power) {
-        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
-    }
-    S_WIFI_MUX.enter();
-    let state = &mut *S_WIFI.0.get();
-    if !state.initialized {
-        S_WIFI_MUX.exit();
-        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
-    }
-    state.max_tx_power = power;
-    state.country.max_tx_power = power / 4;
-    S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn esp_wifi_get_max_tx_power(power: *mut i8) -> bindings::esp_err_t {
-    if power.is_null() {
-        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
-    }
     S_WIFI_MUX.enter();
     let state = &*S_WIFI.0.get();
     if !state.initialized {
         S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
     }
-    *power = state.max_tx_power;
+    if !state.started {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
+    }
     S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    if !(8..=84).contains(&power) {
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
+    }
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn esp_wifi_get_max_tx_power(power: *mut i8) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &*S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if !state.started {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
+    }
+    if power.is_null() {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
+    }
+    S_WIFI_MUX.exit();
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
@@ -2070,6 +2162,17 @@ pub unsafe extern "C" fn esp_wifi_set_inactive_time(
     ifx: bindings::wifi_interface_t,
     sec: u16,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &*S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if !state.started {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
+    }
+    S_WIFI_MUX.exit();
     if ifx != bindings::wifi_interface_t_WIFI_IF_STA
         && ifx != bindings::wifi_interface_t_WIFI_IF_AP
     {
@@ -2080,15 +2183,7 @@ pub unsafe extern "C" fn esp_wifi_set_inactive_time(
     {
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    let state = &mut *S_WIFI.0.get();
-    if ifx == bindings::wifi_interface_t_WIFI_IF_STA {
-        state.sta_inactive_sec = sec;
-    } else {
-        state.ap_inactive_sec = sec;
-    }
-    S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
@@ -2096,47 +2191,75 @@ pub unsafe extern "C" fn esp_wifi_get_inactive_time(
     ifx: bindings::wifi_interface_t,
     sec: *mut u16,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    if !(*S_WIFI.0.get()).initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if sec.is_null() {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
     if ifx != bindings::wifi_interface_t_WIFI_IF_STA
         && ifx != bindings::wifi_interface_t_WIFI_IF_AP
     {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_IF;
     }
-    S_WIFI_MUX.enter();
-    let state = &*S_WIFI.0.get();
-    *sec = if ifx == bindings::wifi_interface_t_WIFI_IF_STA {
-        state.sta_inactive_sec
-    } else {
-        state.ap_inactive_sec
-    };
     S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn esp_wifi_get_tsf_time(_interface: bindings::wifi_interface_t) -> i64 {
-    platform::esp_timer_get_time()
+pub unsafe extern "C" fn esp_wifi_get_tsf_time(interface: bindings::wifi_interface_t) -> i64 {
+    if interface != bindings::wifi_interface_t_WIFI_IF_STA
+        && interface != bindings::wifi_interface_t_WIFI_IF_AP
+    {
+        return 0;
+    }
+
+    S_WIFI_MUX.enter();
+    let started = (*S_WIFI.0.get()).started;
+    S_WIFI_MUX.exit();
+    if !started {
+        return 0;
+    }
+
+    openmac_hal::hal_mac_tsf_get_time_openmac(1) as i64
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_set_band(band: bindings::wifi_band_t) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &mut *S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if !state.started {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
+    }
     if band != bindings::wifi_band_t_WIFI_BAND_2G {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    (*S_WIFI.0.get()).band = band;
+    state.band = band;
     S_WIFI_MUX.exit();
     bindings::OPENMAC_ESP_OK
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_get_band(band: *mut bindings::wifi_band_t) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    if !(*S_WIFI.0.get()).initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if band.is_null() {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
     *band = (*S_WIFI.0.get()).band;
     S_WIFI_MUX.exit();
     bindings::OPENMAC_ESP_OK
@@ -2146,11 +2269,21 @@ pub unsafe extern "C" fn esp_wifi_get_band(band: *mut bindings::wifi_band_t) -> 
 pub unsafe extern "C" fn esp_wifi_set_band_mode(
     band_mode: bindings::wifi_band_mode_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &mut *S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if !state.started {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
+    }
     if band_mode != bindings::wifi_band_mode_t_WIFI_BAND_MODE_2G_ONLY {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    (*S_WIFI.0.get()).band_mode = band_mode;
+    state.band_mode = band_mode;
     S_WIFI_MUX.exit();
     bindings::OPENMAC_ESP_OK
 }
@@ -2159,10 +2292,15 @@ pub unsafe extern "C" fn esp_wifi_set_band_mode(
 pub unsafe extern "C" fn esp_wifi_get_band_mode(
     band_mode: *mut bindings::wifi_band_mode_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    if !(*S_WIFI.0.get()).initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if band_mode.is_null() {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
     *band_mode = (*S_WIFI.0.get()).band_mode;
     S_WIFI_MUX.exit();
     bindings::OPENMAC_ESP_OK
@@ -2170,18 +2308,43 @@ pub unsafe extern "C" fn esp_wifi_get_band_mode(
 
 #[no_mangle]
 pub extern "C" fn esp_wifi_set_rssi_threshold(rssi: i32) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &*S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if !(-100..=10).contains(&rssi) {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    bindings::OPENMAC_ESP_OK
+    S_WIFI_MUX.exit();
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub extern "C" fn esp_wifi_config_11b_rate(
-    _ifx: bindings::wifi_interface_t,
+pub unsafe extern "C" fn esp_wifi_config_11b_rate(
+    ifx: bindings::wifi_interface_t,
     _disable: bool,
 ) -> bindings::esp_err_t {
-    bindings::OPENMAC_ESP_OK
+    S_WIFI_MUX.enter();
+    let state = &*S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if !state.started {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
+    }
+    S_WIFI_MUX.exit();
+
+    if ifx != bindings::wifi_interface_t_WIFI_IF_STA
+        && ifx != bindings::wifi_interface_t_WIFI_IF_AP
+    {
+        return bindings::OPENMAC_ESP_FAIL;
+    }
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
@@ -2200,7 +2363,9 @@ pub unsafe extern "C" fn esp_wifi_disable_pmf_config(
         state.runtime_cfg.sta_pmf_required = false;
     }
     S_WIFI_MUX.exit();
-    push_update_cfg();
+    if !push_update_cfg() {
+        return bindings::OPENMAC_ESP_ERR_WIFI_POST;
+    }
     bindings::OPENMAC_ESP_OK
 }
 
@@ -2208,24 +2373,39 @@ pub unsafe extern "C" fn esp_wifi_disable_pmf_config(
 pub extern "C" fn esp_wifi_set_promiscuous_rx_cb(
     _cb: bindings::wifi_promiscuous_cb_t,
 ) -> bindings::esp_err_t {
-    bindings::OPENMAC_ESP_OK
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    S_WIFI_MUX.exit();
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn esp_wifi_set_promiscuous(en: bool) -> bindings::esp_err_t {
+pub unsafe extern "C" fn esp_wifi_set_promiscuous(_en: bool) -> bindings::esp_err_t {
     S_WIFI_MUX.enter();
-    (*S_WIFI.0.get()).promiscuous = en;
+    let initialized = (*S_WIFI.0.get()).initialized;
     S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_get_promiscuous(en: *mut bool) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &*S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if en.is_null() {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    *en = (*S_WIFI.0.get()).promiscuous;
+    *en = state.promiscuous;
     S_WIFI_MUX.exit();
     bindings::OPENMAC_ESP_OK
 }
@@ -2234,24 +2414,33 @@ pub unsafe extern "C" fn esp_wifi_get_promiscuous(en: *mut bool) -> bindings::es
 pub unsafe extern "C" fn esp_wifi_set_promiscuous_filter(
     filter: *const bindings::wifi_promiscuous_filter_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    S_WIFI_MUX.exit();
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if filter.is_null() {
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    (*S_WIFI.0.get()).promis_filter = *filter;
-    S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_get_promiscuous_filter(
     filter: *mut bindings::wifi_promiscuous_filter_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &*S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if filter.is_null() {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    *filter = (*S_WIFI.0.get()).promis_filter;
+    *filter = state.promis_filter;
     S_WIFI_MUX.exit();
     bindings::OPENMAC_ESP_OK
 }
@@ -2260,44 +2449,65 @@ pub unsafe extern "C" fn esp_wifi_get_promiscuous_filter(
 pub unsafe extern "C" fn esp_wifi_set_promiscuous_ctrl_filter(
     filter: *const bindings::wifi_promiscuous_filter_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    S_WIFI_MUX.exit();
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if filter.is_null() {
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    (*S_WIFI.0.get()).promis_ctrl_filter = *filter;
-    S_WIFI_MUX.exit();
-    bindings::OPENMAC_ESP_OK
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_get_promiscuous_ctrl_filter(
     filter: *mut bindings::wifi_promiscuous_filter_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &*S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if filter.is_null() {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_INVALID_ARG;
     }
-    S_WIFI_MUX.enter();
-    *filter = (*S_WIFI.0.get()).promis_ctrl_filter;
+    *filter = state.promis_ctrl_filter;
     S_WIFI_MUX.exit();
     bindings::OPENMAC_ESP_OK
 }
 
 #[no_mangle]
-pub extern "C" fn esp_wifi_set_vendor_ie(
+pub unsafe extern "C" fn esp_wifi_set_vendor_ie(
     _enable: bool,
     _ie_type: bindings::wifi_vendor_ie_type_t,
     _idx: bindings::wifi_vendor_ie_id_t,
     _vnd_ie: *const c_void,
 ) -> bindings::esp_err_t {
-    bindings::OPENMAC_ESP_OK
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    S_WIFI_MUX.exit();
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub extern "C" fn esp_wifi_set_vendor_ie_cb(
+pub unsafe extern "C" fn esp_wifi_set_vendor_ie_cb(
     _cb: bindings::esp_vendor_ie_cb_t,
     _ctx: *mut c_void,
 ) -> bindings::esp_err_t {
-    bindings::OPENMAC_ESP_OK
+    S_WIFI_MUX.enter();
+    let initialized = (*S_WIFI.0.get()).initialized;
+    S_WIFI_MUX.exit();
+    if !initialized {
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
 }
 
 #[no_mangle]
@@ -2463,23 +2673,63 @@ pub unsafe extern "C" fn esp_wifi_internal_reg_rxcb(
     ifx: bindings::wifi_interface_t,
     fn_cb: bindings::wifi_rxcb_t,
 ) -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    if !(*S_WIFI.0.get()).initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
     if (ifx as usize) >= MAX_IFS {
+        S_WIFI_MUX.exit();
         return bindings::OPENMAC_ESP_ERR_WIFI_IF;
     }
-    S_WIFI_MUX.enter();
     (*S_WIFI.0.get()).rxcbs[ifx as usize] = fn_cb;
     S_WIFI_MUX.exit();
     bindings::OPENMAC_ESP_OK
 }
 
 #[no_mangle]
-pub extern "C" fn esp_wifi_internal_set_sta_ip() -> bindings::esp_err_t {
+pub unsafe extern "C" fn esp_wifi_internal_set_sta_ip() -> bindings::esp_err_t {
+    S_WIFI_MUX.enter();
+    let state = &*S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    if !state.started {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_STARTED;
+    }
+    S_WIFI_MUX.exit();
+    bindings::OPENMAC_ESP_ERR_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub extern "C" fn esp_wifi_internal_update_mac_time(time_delta: u32) -> bindings::esp_err_t {
+    openmac_hal::esp_wifi_internal_update_mac_time_openmac(time_delta);
     bindings::OPENMAC_ESP_OK
 }
 
 #[no_mangle]
-pub extern "C" fn esp_wifi_internal_update_mac_time(_time_delta: u32) -> bindings::esp_err_t {
-    bindings::OPENMAC_ESP_OK
+pub unsafe extern "C" fn esp_wifi_internal_get_mac_clock_time() -> u32 {
+    if openmac_idf_sys::IS_ESP32S3 {
+        return openmac_idf_sys::mmio::read32(0x6003_5000);
+    }
+
+    S_WIFI_MUX.enter();
+    let state = &*S_WIFI.0.get();
+    let use_mesh_clock = state.started
+        && state.mesh_locked
+        && !state.runtime_cfg.mesh_is_root
+        && state.ps_type != bindings::wifi_ps_type_t_WIFI_PS_NONE;
+    S_WIFI_MUX.exit();
+
+    if use_mesh_clock {
+        return platform::esp_timer_get_time() as u32;
+    }
+
+    openmac_idf_sys::mmio::read32(0x3ff7_3c00).wrapping_add(
+        openmac_hal::g_wifi_mac_time_delta_openmac.load(Ordering::Relaxed),
+    )
 }
 
 #[no_mangle]
