@@ -341,6 +341,21 @@ pub struct ApStats {
     pub rx_data: u32,
     pub intra_bss_fwd: u32,
     pub rx_decrypt_errors: u32,
+    /// Data MPDUs addressed to this BSS that reached `deliver_data_mpdu`
+    /// (after header/type/addr checks, before client lookup and decryption).
+    pub rx_mpdu_seen: u32,
+    /// Dropped by the hardware MIC-error status before software decryption.
+    pub dec_err_hw_mic: u32,
+    /// Protected frame from a client that is not (yet) Authorized.
+    pub dec_err_unauth: u32,
+    /// Truncated frame or unparseable CCMP header.
+    pub dec_err_short: u32,
+    /// Replay-window rejection (currently a silent drop; now counted).
+    pub dec_err_replay: u32,
+    /// Client PTK/TX key not installed for software decryption.
+    pub dec_err_nokey: u32,
+    /// Software CCMP MIC verification failure.
+    pub dec_err_mic: u32,
     pub wrong_password_events: u32,
     pub addba_tx: u32,
     pub addba_rx: u32,
@@ -469,6 +484,13 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 rx_data: 0,
                 intra_bss_fwd: 0,
                 rx_decrypt_errors: 0,
+                rx_mpdu_seen: 0,
+                dec_err_hw_mic: 0,
+                dec_err_unauth: 0,
+                dec_err_short: 0,
+                dec_err_replay: 0,
+                dec_err_nokey: 0,
+                dec_err_mic: 0,
                 wrong_password_events: 0,
                 addba_tx: 0,
                 addba_rx: 0,
@@ -2005,6 +2027,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
 
         if hw_crypto_status == RxCryptoStatus::HwMicErr {
             self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+            self.stats.dec_err_hw_mic = self.stats.dec_err_hw_mic.saturating_add(1);
             return;
         }
         let Ok((hdr, hdr_len)) = MacHeader::parse(frame) else {
@@ -2018,6 +2041,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         {
             return;
         }
+        self.stats.rx_mpdu_seen = self.stats.rx_mpdu_seen.saturating_add(1);
         let Some(idx) = self.find_client_idx(&hdr.addr2) else {
             let seq = self.next_mgmt_seq();
             self.send_deauth_raw(hdr.addr2, seq, REASON_CLASS3_FRAME_FROM_NONASSOC, io);
@@ -2035,21 +2059,25 @@ impl<IO: MacBackendIo> ApCore<IO> {
         let plain_src = if hdr.protected_frame {
             if self.clients[idx].state != ApClientState::Authorized {
                 self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                self.stats.dec_err_unauth = self.stats.dec_err_unauth.saturating_add(1);
                 return;
             }
             if hw_crypto_status == RxCryptoStatus::HwOk {
                 if frame.len() < hdr_len + 16 {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    self.stats.dec_err_short = self.stats.dec_err_short.saturating_add(1);
                     return;
                 }
                 let mut chdr = [0u8; 8];
                 chdr.copy_from_slice(&frame[hdr_len..hdr_len + 8]);
                 let Ok((pn, _)) = ccmp_parse_hdr(&chdr) else {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    self.stats.dec_err_short = self.stats.dec_err_short.saturating_add(1);
                     return;
                 };
                 if self.clients[idx].rx_replay[tid as usize].check(pn).is_err() {
                     // Duplicate retry or out-of-window replay: drop silently.
+                    self.stats.dec_err_replay = self.stats.dec_err_replay.saturating_add(1);
                     return;
                 }
                 self.clients[idx].rx_replay[tid as usize].commit(pn);
@@ -2057,25 +2085,30 @@ impl<IO: MacBackendIo> ApCore<IO> {
             } else {
                 if frame.len() < hdr_len + 16 {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    self.stats.dec_err_short = self.stats.dec_err_short.saturating_add(1);
                     return;
                 }
                 let mut chdr = [0u8; 8];
                 chdr.copy_from_slice(&frame[hdr_len..hdr_len + 8]);
                 let Ok((hdr_pn, _)) = ccmp_parse_hdr(&chdr) else {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    self.stats.dec_err_short = self.stats.dec_err_short.saturating_add(1);
                     return;
                 };
                 if self.clients[idx].rx_replay[tid as usize].check(hdr_pn).is_err() {
                     // Duplicate retry or out-of-window replay: drop silently
                     // without decrypting or inflating rx_decrypt_errors.
+                    self.stats.dec_err_replay = self.stats.dec_err_replay.saturating_add(1);
                     return;
                 }
                 let Some(tk) = self.clients[idx].ptk.as_ref().map(|p| p.tk.clone()) else {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    self.stats.dec_err_nokey = self.stats.dec_err_nokey.saturating_add(1);
                     return;
                 };
                 let Ok(info) = ccmp_decrypt_frame(&tk, None, frame, &mut self.rx_plain_buf) else {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    self.stats.dec_err_mic = self.stats.dec_err_mic.saturating_add(1);
                     return;
                 };
                 // Commit PN only after AES-CCM MIC verification succeeds.

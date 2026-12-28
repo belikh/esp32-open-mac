@@ -1349,7 +1349,10 @@ pub mod device {
                 cfg as *mut c_void,
                 4,
                 S_IPERF_TASK.get(),
-                bindings::APP_TSK_NO_AFFINITY,
+                // Core 1 on ESP32-S3: lwIP tcpip is pinned there too
+                // (CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1), keeping core 0
+                // dedicated to the priority-22/23 MAC + hardware tasks.
+                if cfg!(openmac_target_esp32s3) { 1 } else { bindings::APP_TSK_NO_AFFINITY },
             ) != bindings::APP_PD_PASS
             {
                 *S_IPERF_TASK.get() = ptr::null_mut();

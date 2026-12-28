@@ -21,6 +21,11 @@ CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
 
+# Pin the lwIP tcpip thread to core 1 so the priority-22/23 MAC and
+# hardware tasks keep core 0 dedicated under Wi-Fi load. The openmac_iperf
+# task is pinned to core 1 in main_app.rs to match.
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y
+
 # Open-source PHY / zero proprietary blobs
 CONFIG_APP_NO_BLOBS=y
 CONFIG_BT_ENABLED=n

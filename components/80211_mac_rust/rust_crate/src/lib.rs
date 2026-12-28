@@ -2704,7 +2704,7 @@ fn log_bad_rx_state(count: u32, rx_state: u8, sig_len: usize, fc0: u8, fc1: u8) 
 
 #[inline(never)]
 fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
-    let mut line = [0u8; 256];
+    let mut line = [0u8; 512];
     let mut p = 0usize;
     match rt.cfg.mode {
         OperatingMode::Mesh => {
@@ -2720,6 +2720,10 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                 write_u32_dec(&mut line, &mut p, st.fwd.rx_delivered);
                 write_str(&mut line, &mut p, " dec_err=");
                 write_u32_dec(&mut line, &mut p, st.fwd.rx_decrypt_errors);
+                write_str(&mut line, &mut p, " nopeer=");
+                write_u32_dec(&mut line, &mut p, st.fwd.tx_dropped_no_peer);
+                write_str(&mut line, &mut p, " qpend=");
+                write_u32_dec(&mut line, &mut p, st.fwd.tx_queued);
                 write_str(&mut line, &mut p, " ba_rx=");
                 write_u32_dec(&mut line, &mut p, st.ba_rx_reordered);
                 write_str(&mut line, &mut p, " addba_tx=");
@@ -2765,8 +2769,26 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                 write_u32_dec(&mut line, &mut p, st.fwd.rx_delivered);
                 write_str(&mut line, &mut p, " m_dec_err=");
                 write_u32_dec(&mut line, &mut p, st.fwd.rx_decrypt_errors);
+                write_str(&mut line, &mut p, " nopeer=");
+                write_u32_dec(&mut line, &mut p, st.fwd.tx_dropped_no_peer);
+                write_str(&mut line, &mut p, " qpend=");
+                write_u32_dec(&mut line, &mut p, st.fwd.tx_queued);
                 write_str(&mut line, &mut p, " ap_dec_err=");
                 write_u32_dec(&mut line, &mut p, ma.ap.stats.rx_decrypt_errors);
+                write_str(&mut line, &mut p, " rxdata=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.rx_mpdu_seen);
+                write_str(&mut line, &mut p, " dec_mic=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_mic);
+                write_str(&mut line, &mut p, " dec_nokey=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_nokey);
+                write_str(&mut line, &mut p, " dec_replay=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_replay);
+                write_str(&mut line, &mut p, " dec_hw=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_hw_mic);
+                write_str(&mut line, &mut p, " dec_unauth=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_unauth);
+                write_str(&mut line, &mut p, " dec_short=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_short);
                 write_str(&mut line, &mut p, " m_tx_fail=");
                 write_u32_dec(&mut line, &mut p, ma.mesh_tx_fail);
                 write_str(&mut line, &mut p, " ap_tx_fail=");
