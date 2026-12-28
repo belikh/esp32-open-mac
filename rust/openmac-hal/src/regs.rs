@@ -67,7 +67,22 @@ pub const WIFI_MAC_BA_TABLE_BASE: u32 = if IS_ESP32S3 { 0x6003_3120 } else { 0x3
 pub const WIFI_MAC_HT40_CTRL: u32 = if IS_ESP32S3 { 0x6003_32b8 } else { 0x3ff7_32b8 };
 
 pub const WIFI_CRYPTO_BASE_ADDR: u32 = if IS_ESP32S3 { 0x6003_3800 } else { 0x3ff7_3800 };
+/// WARNING: base + 0x40 is NOT a hardware-crypto slot mask on either target.
+/// ESP-IDF's driver (libpp.a `hal_crypto.o` disassembly) uses base + 0x00 and
+/// base + 0x04 as the per-interface crypto control registers (initialised to
+/// 0x0003_0000 by `hal_crypto_init`, which also ORs 0x19 into base + 0x40),
+/// and base + 0x14 as the per-slot key-valid bitmap. Kept only so existing
+/// host tests and the diagnostic slot probe keep compiling; firmware gating
+/// in `openmac_hw_crypto_set_key` disables hardware CCMP until the port.
 pub const WIFI_CRYPTO_CTRL_REG: u32 = if IS_ESP32S3 { 0x6003_3840 } else { 0x3ff7_3840 };
+/// WARNING: the real ESP-IDF key table is at crypto base + 0xC00
+/// (0x6003_4400 on ESP32-S3, 0x3ff7_4400 on ESP32), NOT base + 0x80.
+/// Per-slot stride is 0x28 (40 bytes, 10 words): word0 = MAC low 4 bytes
+/// (LE), word1 = MAC high 2 bytes + cipher/ctrl bits, words 2..9 = the
+/// 16-byte key. The valid bit for slot N lives at base + 0x14 bit N.
+/// The base + 0x80 / 0x20-stride contiguous layout below matches nothing
+/// on silicon — reads there return zero on ESP32-S3 (bench-verified via
+/// `crypto probe` with an installed key). Do not program keys with it.
 pub const WIFI_CRYPTO_KEY_TABLE_BASE: u32 = if IS_ESP32S3 { 0x6003_3880 } else { 0x3ff7_3880 };
 pub const WIFI_CRYPTO_KEY_SLOT_STRIDE: u32 = 0x20;
 

@@ -1153,6 +1153,28 @@ pub unsafe extern "C" fn openmac_hw_crypto_set_key(
     key: *const u8,
     is_pairwise: bool,
 ) -> bool {
+    // Hardware CCMP key-table programming is DISABLED on firmware targets
+    // until the register layout is ported. The historical layout below
+    // (WIFI_CRYPTO_KEY_TABLE_BASE = crypto base + 0x80, contiguous 0x20
+    // stride per slot) does not exist on either silicon target: disassembly
+    // of the ESP-IDF driver (libpp.a hal_crypto.o, both esp32 and esp32s3)
+    // shows the real key table lives at crypto base + 0xC00 with a 0x28
+    // (40-byte, 10-word) stride per slot — word0 = MAC low 4 bytes,
+    // word1 = MAC high 2 bytes + cipher/ctrl bits, words 2..9 = the 16-byte
+    // key — plus a mandatory per-slot valid bit at crypto base + 0x14 and
+    // control registers at base + 0x00/+0x04 (base + 0x40 is NOT a slot
+    // mask). Writing the old layout leaves every hardware slot empty, so
+    // hardware CCMP TX silently produces frames that fail standard MIC
+    // verification and hardware RX decrypts nothing — observed live as a
+    // total MeshAp uplink collapse (AP RX dec_mic on every client data
+    // frame) while the WPA2 handshake (software EAPOL on both sides)
+    // still completed. Returning false here makes every runtime path
+    // (STA, AP, mesh) fall back to software CCMP-128, which is the
+    // proven-good path. Host unit tests run off-target and keep exercising
+    // the register sequencing below for the eventual port.
+    if cfg!(target_arch = "xtensa") {
+        return false;
+    }
     if (slot as usize) >= HW_CRYPTO_MAX_SLOTS || mac.is_null() || key.is_null() {
         return false;
     }
