@@ -659,6 +659,50 @@ pub unsafe extern "C" fn esp_wifi_set_mode(mode: bindings::wifi_mode_t) -> bindi
     bindings::OPENMAC_ESP_OK
 }
 
+/// Explicit runtime mode change that bypasses the `mesh_locked` guard.
+///
+/// `esp_wifi_set_mode` deliberately ignores mode requests while the runtime is
+/// mesh-locked so generic IDF/ESPHome callers cannot clobber a running mesh.
+/// The bench CLI's explicit `mode sta|ap|apsta` command must use this entry
+/// point instead: the MAC runtime performs a full stop/reinit/start transition
+/// from the pushed SET_MODE command — the same mechanism
+/// `openmac_wifi_set_mesh_mode` uses when already started. Returning OK from
+/// the gated path without pushing the command left the CLI's surrounding
+/// `esp_wifi_stop()`/`esp_wifi_start()` tearing VIFs down underneath a running
+/// mesh, killing mesh TX while peering state still reported established peers.
+#[no_mangle]
+pub unsafe extern "C" fn openmac_wifi_set_runtime_mode(
+    mode: bindings::wifi_mode_t,
+) -> bindings::esp_err_t {
+    let rs_mode = match mode {
+        bindings::wifi_mode_t_WIFI_MODE_NULL => bindings::rs_operating_mode_t_RS_MODE_STA,
+        bindings::wifi_mode_t_WIFI_MODE_STA => bindings::rs_operating_mode_t_RS_MODE_STA,
+        bindings::wifi_mode_t_WIFI_MODE_AP => bindings::rs_operating_mode_t_RS_MODE_AP,
+        bindings::wifi_mode_t_WIFI_MODE_APSTA => bindings::rs_operating_mode_t_RS_MODE_APSTA,
+        _ => return bindings::OPENMAC_ESP_ERR_INVALID_ARG,
+    };
+
+    S_WIFI_MUX.enter();
+    let state = &mut *S_WIFI.0.get();
+    if !state.initialized {
+        S_WIFI_MUX.exit();
+        return bindings::OPENMAC_ESP_ERR_WIFI_NOT_INIT;
+    }
+    state.mode = mode;
+    state.runtime_cfg.mode = rs_mode;
+    S_WIFI_MUX.exit();
+
+    if mode == bindings::wifi_mode_t_WIFI_MODE_NULL {
+        let _ = esp_wifi_stop();
+        return bindings::OPENMAC_ESP_OK;
+    }
+
+    let mut cmd = make_mac_cmd(bindings::rs_mac_cmd_type_t_RS_MAC_CMD_SET_MODE);
+    cmd.mode = rs_mode;
+    let _ = platform::push_mac_command(&cmd);
+    bindings::OPENMAC_ESP_OK
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn esp_wifi_get_mode(mode: *mut bindings::wifi_mode_t) -> bindings::esp_err_t {
     if mode.is_null() {

@@ -368,6 +368,43 @@ fn test_start_stop_connect_scan_channel_and_events() {
 }
 
 #[test]
+fn test_mesh_locked_runtime_mode_forced_switch() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_state_for_test();
+    reset_mocks();
+
+    unsafe {
+        let init_cfg = wifi_init_config_default();
+        assert_eq!(esp_wifi_init(&init_cfg), OPENMAC_ESP_OK);
+        assert_eq!(
+            openmac_wifi_set_mesh_mode(c"test-mesh".as_ptr(), c"mesh-secret-123".as_ptr(), true),
+            OPENMAC_ESP_OK
+        );
+        assert_eq!(esp_wifi_start(), OPENMAC_ESP_OK);
+
+        // The gated path still protects a running mesh from generic callers.
+        assert_eq!(esp_wifi_set_mode(wifi_mode_t_WIFI_MODE_STA), OPENMAC_ESP_OK);
+        let mut rcfg: rs_openmac_cfg_t = core::mem::zeroed();
+        assert!(openmac_wifi_get_runtime_cfg(&mut rcfg));
+        assert_eq!(rcfg.mode, rs_operating_mode_t_RS_MODE_MESH);
+
+        // The explicit bench-CLI path forces a real runtime transition.
+        assert_eq!(
+            openmac_wifi_set_runtime_mode(wifi_mode_t_WIFI_MODE_STA),
+            OPENMAC_ESP_OK
+        );
+        assert!(openmac_wifi_get_runtime_cfg(&mut rcfg));
+        assert_eq!(rcfg.mode, rs_operating_mode_t_RS_MODE_STA);
+        let mut m2 = wifi_mode_t_WIFI_MODE_NULL;
+        assert_eq!(esp_wifi_get_mode(&mut m2), OPENMAC_ESP_OK);
+        assert_eq!(m2, wifi_mode_t_WIFI_MODE_STA);
+
+        assert_eq!(esp_wifi_stop(), OPENMAC_ESP_OK);
+        assert_eq!(esp_wifi_deinit(), OPENMAC_ESP_OK);
+    }
+}
+
+#[test]
 fn test_80211_tx_and_netif_backpressure() {
     let _guard = TEST_LOCK.lock().unwrap();
     reset_state_for_test();

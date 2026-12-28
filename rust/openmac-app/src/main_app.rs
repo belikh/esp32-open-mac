@@ -80,6 +80,7 @@ pub mod device {
             ap_ssid: *const c_char,
             ap_passphrase: *const c_char,
         ) -> bindings::esp_err_t;
+        fn openmac_wifi_set_runtime_mode(mode: bindings::wifi_mode_t) -> bindings::esp_err_t;
 
         fn aquila_stream_start(udp_ip: *const c_char, udp_port: u16) -> bindings::esp_err_t;
         fn aquila_stream_stop() -> bindings::esp_err_t;
@@ -1104,7 +1105,12 @@ pub mod device {
                 };
                 let _ = esp_wifi_stop();
                 openmac_netif_set_mesh_active(false);
-                let _ = esp_wifi_set_mode(target);
+                // Explicit CLI request: bypass the mesh_locked guard in
+                // esp_wifi_set_mode (which exists to protect running meshes from
+                // generic ESPHome/IDF callers) so the runtime performs a real
+                // stop/reinit/start transition instead of silently staying in
+                // mesh mode with its VIFs torn down underneath it.
+                let _ = openmac_wifi_set_runtime_mode(target);
                 let _ = esp_wifi_start();
             } else {
                 printf(c"unknown mode: %s\n".as_ptr(), argv[1]);

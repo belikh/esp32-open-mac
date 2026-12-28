@@ -2775,7 +2775,13 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                 write_u32_dec(&mut line, &mut p, st.fwd.tx_queued);
                 write_str(&mut line, &mut p, " ap_dec_err=");
                 write_u32_dec(&mut line, &mut p, ma.ap.stats.rx_decrypt_errors);
-                write_str(&mut line, &mut p, " rxdata=");
+                // The log layer truncates around 256 bytes, so emit the AP RX
+                // breakdown and TX/rate fields as a second stats line.
+                if let Ok(msg) = core::str::from_utf8(&line[..p]) {
+                    ffi::log_msg(3, "rust_mac", msg);
+                }
+                p = 0;
+                write_str(&mut line, &mut p, "mode=mesh+ap2 rxdata=");
                 write_u32_dec(&mut line, &mut p, ma.ap.stats.rx_mpdu_seen);
                 write_str(&mut line, &mut p, " dec_mic=");
                 write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_mic);
