@@ -129,6 +129,13 @@ pub struct ApConfig {
     pub bandwidth: ChannelBandwidth,
     pub ht_enabled: bool,
     pub ampdu_enabled: bool,
+    /// Arm the hardware RX BlockAck engine for accepted ADDBA sessions.
+    /// When false, ADDBA is still answered with SUCCESS and the software
+    /// reorder path (`BaSessionTable::receive_mpdu` + BAR-driven compressed
+    /// BA responses in `on_rx_frame_tagged`) handles A-MPDU RX — required on
+    /// ESP32-S3 MeshAp, where the RX BA engine wedges against
+    /// `WIFI_RX_SNIFFER_CTRL` bit 15 under uplink A-MPDU load.
+    pub ampdu_rx_hw: bool,
     pub hw_crypto_enabled: bool,
     pub ba_win_size: u8,
     pub link_fail_threshold: u8,
@@ -159,6 +166,7 @@ impl Default for ApConfig {
             bandwidth: ChannelBandwidth::Bw20,
             ht_enabled: true,
             ampdu_enabled: true,
+            ampdu_rx_hw: true,
             hw_crypto_enabled: true,
             ba_win_size: 8,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
@@ -189,6 +197,7 @@ impl ApConfig {
             bandwidth: c.bandwidth,
             ht_enabled: c.ht_enabled,
             ampdu_enabled: c.ampdu_enabled,
+            ampdu_rx_hw: true,
             hw_crypto_enabled: c.hw_crypto_enabled,
             ba_win_size: 8,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
@@ -447,6 +456,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 bandwidth: ChannelBandwidth::Bw20,
                 ht_enabled: true,
                 ampdu_enabled: true,
+                ampdu_rx_hw: true,
                 hw_crypto_enabled: true,
                 ba_win_size: 8,
                 link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
@@ -2349,7 +2359,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                     timeout,
                     now_us,
                 );
-                if resp.should_setup_hw {
+                if resp.should_setup_hw && self.cfg.ampdu_rx_hw {
                     let hw_ok = io.hw_ba_rx_setup_vif(
                         self.cfg.hw_filter_slot,
                         &hdr.addr2,
@@ -2366,6 +2376,10 @@ impl<IO: MacBackendIo> ApCore<IO> {
                             self.stats.ba_hw_setup_fail.saturating_add(1);
                     }
                 }
+                // ampdu_rx_hw == false: the client still gets SUCCESS and
+                // aggregates; subframes (if the radio delivers them without
+                // RX AGG) flow through the software reorder path in
+                // on_rx_frame_tagged (receive_mpdu + BAR-driven compressed BA).
                 self.stats.addba_rx = self.stats.addba_rx.saturating_add(1);
                 let seq = self.clients[idx].next_mgmt_seq();
                 let resp_act = BlockAckAction::AddbaResp {

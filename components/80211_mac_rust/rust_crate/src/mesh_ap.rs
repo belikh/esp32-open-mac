@@ -268,28 +268,38 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
         // (`rx_state == 0` with raw ciphertext intact). Both 4-addr mesh and
         // 2-addr SoftAP therefore use deterministic software CCMP-128.
         acfg.hw_crypto_enabled = false;
-        // Force HT20 MCS0-7 single-MPDU mode (`ht_enabled` preserved,
-        // `ampdu_enabled = false`). Keeping `ht_enabled = true` uses HT20
-        // MCS0-7 rates (65 / 72.2 Mbps + Short GI) with deterministic
-        // hardware SIFS Auto-ACK (`WIFI_MAC_ADDR_ACK_ENABLE_SLOT_0/1`).
+        // Force single-MPDU mode on the AP VIF (`ht_enabled` preserved for
+        // HT20 MCS0-7 + hardware SIFS Auto-ACK). Three bench experiments
+        // (dual-ESP32-S3, Dec 2026) justify this:
         //
-        // RE-TESTED Dec 2026 (dual-ESP32-S3 bench, camera-throughput push):
-        // re-enabling AP-VIF A-MPDU while the mesh VIF stays single-MPDU does
-        // NOT avoid the wedge. Both BA sessions armed cleanly (client ADDBA
-        // accepted, `hw_ba_rx_setup_vif` returned true, DL A-MPDU even
-        // delivered — `ba_rx=3` on the client), but the moment uplink A-MPDU
-        // load arrived the `WIFI_MAC_RX_AGG_CTRL` RX BlockAck engine wedged
-        // against `WIFI_RX_SNIFFER_CTRL` bit 15 (4-addr mesh RX bypass):
-        // board 0 stopped ACKing client data, both iperf directions collapsed
-        // to 0.01 Mbps and the client was dropped (`ap_stas=0`). The conflict
-        // is between the RX BA engine and the sniffer configuration itself,
-        // not between two concurrent BA sessions, so keeping the mesh VIF
-        // single-MPDU does not help. A-MPDU on this VIF requires either
-        // software-side RX reordering (subframe delivery without RX AGG is
-        // unproven on S3 silicon) or resolving the sniffer/RX-BA conflict —
-        // until then the single-MPDU ceiling (~3 Mbps UDP per leg at MCS7,
-        // ACK/backoff airtime-bound) stands.
+        // 1. HW RX BA wedge: with `ampdu_enabled = true` and the hardware RX
+        //    BlockAck engine armed (`ba_hwfail=0`), DL A-MPDU delivered, but
+        //    the first uplink A-MPDU burst wedged `WIFI_MAC_RX_AGG_CTRL`
+        //    against `WIFI_RX_SNIFFER_CTRL` bit 15 (4-addr mesh RX bypass):
+        //    ACKs stopped, both iperf directions collapsed to 0.01 Mbps and
+        //    the client was dropped (`ap_stas=0`). Keeping the mesh VIF
+        //    single-MPDU does NOT avoid it — the conflict is sniffer-config
+        //    vs RX-BA engine, not two concurrent BA sessions.
+        // 2. Software RX reorder probe (`ampdu_rx_hw = false`): the S3 radio
+        //    does NOT deliver A-MPDU subframes when RX AGG is un-armed — the
+        //    AP-side `rxdata` counter stayed frozen through a full 10 s
+        //    uplink run while the client aggregated and stalled. Subframes
+        //    never reach software, so `BaSessionTable::receive_mpdu`
+        //    reordering cannot work on this silicon in this configuration.
+        // 3. Pure-AP control (no mesh VIF, no sniffer bits, HW RX BA armed):
+        //    A-MPDU ran clean (no wedge, `ba_rx` climbing) but moved UDP uplink
+        //    only 3.14 -> 3.49 Mbps and collapsed TCP uplink to 0.17 Mbps.
+        //    At ~3.5 Mbps the client emits one frame per ~3.3 ms — wider than
+        //    the 2 ms collector flush age — so batches never exceed one
+        //    subframe. The ~3.5 Mbps ceiling is the client TX side (rate
+        //    adaptation / per-frame path cost), not airtime; A-MPDU cannot
+        //    lift it, and mesh mode needs the sniffer bits regardless.
+        //
+        // `ampdu_rx_hw` stays false here: with `ampdu_enabled = false` no ADDBA
+        // is ever accepted, and should the AP VIF ever re-enable A-MPDU the
+        // software-reorder path is the only non-wedging option (see 2).
         acfg.ampdu_enabled = false;
+        acfg.ampdu_rx_hw = false;
         // Keep standard 100 TU (102.4 ms) SoftAP beacon period in MeshAp so 1 Mbps DSSS
         // beacons (~1.8 ms TX-deafness each) do not burn 4.5% of shared single-channel
         // airtime while `tx_sw_q_ap` parks `PM=1` frames without dead-air retries.
@@ -1206,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn ap_hw_crypto_disabled_ht_preserved_ampdu_forced_off_and_ba_rx_vif_forwarding() {
+    fn ap_hw_crypto_disabled_ht_preserved_single_mpdu_and_ba_rx_vif_forwarding() {
         let ap_mac: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
         let sta_mac: MacAddr = [0x02, 0x55, 0x66, 0x77, 0x88, 0x01];
 
@@ -1218,10 +1228,11 @@ mod tests {
         let mcfg = MeshApStack::<MockIo>::build_mesh_cfg(&cfg);
         assert!(!acfg.hw_crypto_enabled);
         assert!(acfg.ht_enabled);
-        // A-MPDU stays off on both VIFs: the RX BA engine wedges against
-        // sniffer bit 15 under uplink A-MPDU load (bench-verified Dec 2026,
-        // see build_ap_cfg comment).
+        // Single-MPDU on both VIFs: the hardware RX BA engine wedges against
+        // sniffer bit 15 under uplink A-MPDU load, and subframes are not
+        // delivered without RX AGG (bench-verified Dec 2026, see build_ap_cfg).
         assert!(!acfg.ampdu_enabled);
+        assert!(!acfg.ampdu_rx_hw);
         assert_eq!(acfg.beacon_interval_tu, 100);
         assert_eq!(acfg.hw_filter_slot, 1);
         assert!(!mcfg.hw_crypto_enabled);
