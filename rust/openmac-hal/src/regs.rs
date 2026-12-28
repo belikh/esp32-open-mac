@@ -66,25 +66,50 @@ pub const WIFI_MAC_BA_WIN_CFG: u32 = if IS_ESP32S3 { 0x6003_311c } else { 0x3ff7
 pub const WIFI_MAC_BA_TABLE_BASE: u32 = if IS_ESP32S3 { 0x6003_3120 } else { 0x3ff7_3120 };
 pub const WIFI_MAC_HT40_CTRL: u32 = if IS_ESP32S3 { 0x6003_32b8 } else { 0x3ff7_32b8 };
 
+// Hardware crypto register layout — ground truth recovered by disassembling
+// the ESP-IDF driver (components/esp_wifi/lib/<target>/libpp.a, hal_crypto.o)
+// for BOTH targets and bench-confirmed on ESP32-S3:
+//   base+0x00 / base+0x04 : per-interface crypto control, init value 0x0003_0000
+//   base+0x08 / +0x0c / +0x10 : engine state, initialised to 0
+//   base+0x14 : per-slot key-valid bitmap (bit N = slot N programmed)
+//   base+0x40 : misc control, hal_crypto_init ORs 0x19 into it (NOT a slot mask)
+//   base+0xC00 : key table, 0x28 (40-byte, 10-word) stride per slot:
+//       word0 = MAC low 4 bytes (LE)
+//       word1 = MAC high 2 bytes | cipher field << 18
+//               (cipher field = wifi_cipher_type_t & 7 for plain ciphers;
+//                CCMP-128 = 4; TKIP_CCMP(5) and GCMP256(9) use special forms)
+//       words2..9 = raw key bytes (LE words; CCMP-128 uses the first 4)
+//   base+0xC2c : bits[31:30] = "using key" index (read-only status)
+// The historical base+0x80 / 0x20-stride contiguous layout matched nothing on
+// silicon: with a key "installed" there, `crypto probe` read back 0x00000000
+// and sentinel write/readback failed on every slot, so hardware TX produced
+// frames that failed standard CCMP MIC verification (total MeshAp uplink loss).
 pub const WIFI_CRYPTO_BASE_ADDR: u32 = if IS_ESP32S3 { 0x6003_3800 } else { 0x3ff7_3800 };
-/// WARNING: base + 0x40 is NOT a hardware-crypto slot mask on either target.
-/// ESP-IDF's driver (libpp.a `hal_crypto.o` disassembly) uses base + 0x00 and
-/// base + 0x04 as the per-interface crypto control registers (initialised to
-/// 0x0003_0000 by `hal_crypto_init`, which also ORs 0x19 into base + 0x40),
-/// and base + 0x14 as the per-slot key-valid bitmap. Kept only so existing
-/// host tests and the diagnostic slot probe keep compiling; firmware gating
-/// in `openmac_hw_crypto_set_key` disables hardware CCMP until the port.
+/// Legacy name kept for the diagnostic slot probe and host tests. NOT a slot
+/// mask: hardware crypto control lives at base+0x00/+0x04 (see above).
 pub const WIFI_CRYPTO_CTRL_REG: u32 = if IS_ESP32S3 { 0x6003_3840 } else { 0x3ff7_3840 };
-/// WARNING: the real ESP-IDF key table is at crypto base + 0xC00
-/// (0x6003_4400 on ESP32-S3, 0x3ff7_4400 on ESP32), NOT base + 0x80.
-/// Per-slot stride is 0x28 (40 bytes, 10 words): word0 = MAC low 4 bytes
-/// (LE), word1 = MAC high 2 bytes + cipher/ctrl bits, words 2..9 = the
-/// 16-byte key. The valid bit for slot N lives at base + 0x14 bit N.
-/// The base + 0x80 / 0x20-stride contiguous layout below matches nothing
-/// on silicon — reads there return zero on ESP32-S3 (bench-verified via
-/// `crypto probe` with an installed key). Do not program keys with it.
-pub const WIFI_CRYPTO_KEY_TABLE_BASE: u32 = if IS_ESP32S3 { 0x6003_3880 } else { 0x3ff7_3880 };
-pub const WIFI_CRYPTO_KEY_SLOT_STRIDE: u32 = 0x20;
+pub const WIFI_CRYPTO_KEY_TABLE_BASE: u32 = if IS_ESP32S3 { 0x6003_4400 } else { 0x3ff7_4400 };
+pub const WIFI_CRYPTO_KEY_SLOT_STRIDE: u32 = 0x28;
+/// Offset of the per-slot key-valid bitmap from [`WIFI_CRYPTO_BASE_ADDR`].
+pub const WIFI_CRYPTO_KEY_VALID_OFF: u32 = 0x14;
+/// Value written to base+0x00/+0x04 by `hal_crypto_init`.
+pub const WIFI_CRYPTO_INIT_CTRL_VAL: u32 = 0x0003_0000;
+/// Crypto-enable values `hal_crypto_enable` writes to the per-interface ctrl
+/// registers (recovered from wDev_Insert_KeyEntry -> hal_crypto_enable):
+/// ctrl0 (iface 0) gets bit 0/1/8 added (0x0003_0103); the iface-1 form
+/// additionally sets bit 28 (0x1003_0103). Bit 9 (0x200) is an optional
+/// feature flag the ESP-IDF caller passes per-connection; omitted here.
+/// After the ctrl write, `hal_crypto_enable` masks base+0x10 with
+/// 0xffc0_003f and clears ctrl bit 30 (bit 31 is only set on the a3==4
+/// special path, not used for plain CCMP).
+pub const WIFI_CRYPTO_ENABLE_CTRL_STA: u32 = 0x0003_0103;
+pub const WIFI_CRYPTO_ENABLE_CTRL_AP: u32 = 0x1003_0103;
+pub const WIFI_CRYPTO_ENABLE_STATE10_MASK: u32 = 0xffc0_003f;
+/// Value ORed into base+0x40 by `hal_crypto_init`.
+pub const WIFI_CRYPTO_INIT_MISC_VAL: u32 = 0x19;
+/// Cipher field value (word1 bits[20:18]) for CCMP-128: `wifi_cipher_type_t`
+/// WIFI_CIPHER_TYPE_CCMP = 4 (matches FreeBSD/net80211 CIPHER_CCMP = 4).
+pub const HW_CRYPTO_CIPHER_FIELD_CCMP_128: u32 = 4;
 
 pub const WIFI_TXQ_GET_STATE_ERROR: u32 = if IS_ESP32S3 { 0x6003_3ca8 } else { 0x3ff7_3cc0 };
 pub const WIFI_TXQ_CLR_STATE_ERROR: u32 = if IS_ESP32S3 { 0x6003_3ca4 } else { 0x3ff7_3cbc };

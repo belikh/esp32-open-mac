@@ -787,6 +787,7 @@ impl HwCryptoSlotEntry {
 static S_HW_CRYPTO_SLOTS: SyncCell<[HwCryptoSlotEntry; HW_CRYPTO_MAX_SLOTS]> =
     SyncCell::new([HwCryptoSlotEntry::zeroed(); HW_CRYPTO_MAX_SLOTS]);
 static S_HW_CRYPTO_ACTIVE_MASK: SyncCell<u32> = SyncCell::new(0);
+static S_HW_CRYPTO_INIT_DONE: AtomicBool = AtomicBool::new(false);
 static S_HW_CRYPTO_MUX: Spinlock = Spinlock::new();
 
 #[derive(Clone, Copy)]
@@ -1115,18 +1116,41 @@ pub unsafe extern "C" fn openmac_hw_wait_ready(timeout_ms: u32) -> bool {
 // Operating mode & HW crypto key table
 // ---------------------------------------------------------------------------
 
-unsafe fn refresh_hw_crypto_ctrl_locked() {
-    let mode = mode_from_u8(S_OPERATING_MODE.load(Ordering::Relaxed));
-    let mask = *S_HW_CRYPTO_ACTIVE_MASK.get();
-    // Bench-verified on ESP32-S3: while WIFI_RX_SNIFFER_CTRL bit 15 is set
-    // (required for 4-addr mesh RX in RS_MODE_MESH and RS_MODE_MESH_AP),
-    // hardware RX crypto leaves raw ciphertext untouched with rx_state == 0.
-    // Keep WIFI_CRYPTO_CTRL_REG gated off in all mesh modes.
-    if is_mesh_mode(mode) || mask == 0 {
-        mmio::write32(WIFI_CRYPTO_CTRL_REG, 0);
-    } else {
-        mmio::write32(WIFI_CRYPTO_CTRL_REG, mask);
+/// One-shot mirror of ESP-IDF `hal_crypto_init` (libpp.a hal_crypto.o
+/// disassembly): per-interface ctrl regs <- 0x0003_0000, three engine state
+/// regs <- 0, and base+0x40 |= 0x19. base+0x40 is NOT a slot mask; the
+/// per-slot enable is the valid-bitmap write in `openmac_hw_crypto_set_key`.
+unsafe fn hw_crypto_init_locked() {
+    if S_HW_CRYPTO_INIT_DONE.load(Ordering::Relaxed) {
+        return;
     }
+    let base = WIFI_CRYPTO_BASE_ADDR;
+    // hal_crypto_init baseline.
+    mmio::write32(base + 0x00, WIFI_CRYPTO_INIT_CTRL_VAL);
+    mmio::write32(base + 0x04, WIFI_CRYPTO_INIT_CTRL_VAL);
+    mmio::write32(base + 0x08, 0);
+    mmio::write32(base + 0x0c, 0);
+    mmio::write32(base + 0x10, 0);
+    // hal_crypto_enable equivalent (wDev_Insert_KeyEntry calls it after every
+    // key insert). Bench-verified division of labour on ESP32-S3: WDEV does
+    // NOT encrypt TX data frames from the key table (Protected frames with a
+    // key-slot descriptor go out as raw passthrough — captured on the AP peer
+    // as mic=0000000000000000 + plaintext payload), so the runtime software-
+    // encrypts TX like ESP-IDF's net80211 ccmp_encap does. The engine enable
+    // bits (0x103) arm the RX decryption path, which is what the key table
+    // and valid bitmap feed. ctrl0 = STA iface, ctrl1 carries the bit-28 AP
+    // form; both are written because ESP-IDF selects one by a context flag.
+    mmio::write32(base + 0x00, WIFI_CRYPTO_ENABLE_CTRL_STA);
+    mmio::write32(base + 0x04, WIFI_CRYPTO_ENABLE_CTRL_AP);
+    let st10 = mmio::read32(base + 0x10);
+    mmio::write32(base + 0x10, st10 & WIFI_CRYPTO_ENABLE_STATE10_MASK);
+    let c0 = mmio::read32(base + 0x00);
+    mmio::write32(base + 0x00, c0 & 0x3fff_ffff);
+    let c1 = mmio::read32(base + 0x04);
+    mmio::write32(base + 0x04, c1 & 0x3fff_ffff);
+    let misc = mmio::read32(base + 0x40);
+    mmio::write32(base + 0x40, misc | WIFI_CRYPTO_INIT_MISC_VAL);
+    S_HW_CRYPTO_INIT_DONE.store(true, Ordering::Relaxed);
 }
 
 #[no_mangle]
@@ -1135,9 +1159,6 @@ pub unsafe extern "C" fn openmac_hw_set_operating_mode(mode: rs_operating_mode_t
     if !is_mesh_mode(mode) {
         mmio::clear_bits32(WIFI_RX_SNIFFER_CTRL, (1 << 15) | 0xe0);
     }
-    S_HW_CRYPTO_MUX.enter();
-    refresh_hw_crypto_ctrl_locked();
-    S_HW_CRYPTO_MUX.exit();
 }
 
 #[no_mangle]
@@ -1153,32 +1174,46 @@ pub unsafe extern "C" fn openmac_hw_crypto_set_key(
     key: *const u8,
     is_pairwise: bool,
 ) -> bool {
-    // Hardware CCMP key-table programming is DISABLED on firmware targets
-    // until the register layout is ported. The historical layout below
-    // (WIFI_CRYPTO_KEY_TABLE_BASE = crypto base + 0x80, contiguous 0x20
-    // stride per slot) does not exist on either silicon target: disassembly
-    // of the ESP-IDF driver (libpp.a hal_crypto.o, both esp32 and esp32s3)
-    // shows the real key table lives at crypto base + 0xC00 with a 0x28
-    // (40-byte, 10-word) stride per slot — word0 = MAC low 4 bytes,
-    // word1 = MAC high 2 bytes + cipher/ctrl bits, words 2..9 = the 16-byte
-    // key — plus a mandatory per-slot valid bit at crypto base + 0x14 and
-    // control registers at base + 0x00/+0x04 (base + 0x40 is NOT a slot
-    // mask). Writing the old layout leaves every hardware slot empty, so
-    // hardware CCMP TX silently produces frames that fail standard MIC
-    // verification and hardware RX decrypts nothing — observed live as a
-    // total MeshAp uplink collapse (AP RX dec_mic on every client data
-    // frame) while the WPA2 handshake (software EAPOL on both sides)
-    // still completed. Returning false here makes every runtime path
-    // (STA, AP, mesh) fall back to software CCMP-128, which is the
-    // proven-good path. Host unit tests run off-target and keep exercising
-    // the register sequencing below for the eventual port.
-    if cfg!(target_arch = "xtensa") {
-        return false;
-    }
     if (slot as usize) >= HW_CRYPTO_MAX_SLOTS || mac.is_null() || key.is_null() {
         return false;
     }
     if cipher != rs_key_cipher_t::RS_KEY_CIPHER_CCMP_128 {
+        return false;
+    }
+    // Bench-verified on ESP32-S3: while WIFI_RX_SNIFFER_CTRL bit 15 is set
+    // (required for 4-addr mesh RX in RS_MODE_MESH and RS_MODE_MESH_AP),
+    // hardware RX crypto leaves raw ciphertext untouched with rx_state == 0.
+    // Refuse hardware keys in mesh modes so every runtime path there stays
+    // on software CCMP-128.
+    if is_mesh_mode(mode_from_u8(S_OPERATING_MODE.load(Ordering::Relaxed))) {
+        return false;
+    }
+    // Hardware CCMP is gated OFF on firmware targets until the ESP32-S3
+    // hardware RX decryption arming is proven on silicon. Bench evidence
+    // (dual-ESP32-S3, Dec 2026):
+    //  - TX: WDEV does NOT encrypt data frames from the key table. With the
+    //    key table ported correctly (readback-verified at base+0xC00, valid
+    //    bit set, engine ctrl initialised), hardware TX still emitted the
+    //    frame as raw passthrough — the AP peer captured
+    //    `mic=0000000000000000` plus a plaintext LLC/SNAP+IP payload.
+    //    ESP-IDF's own net80211 software-encrypts TX (ccmp_encap ->
+    //    ccmp_encrypt callback), matching the required policy: software TX.
+    //  - RX: with init (0x0003_0000), the hal_crypto_enable-equivalent
+    //    (0x0003_0103 / 0x1003_0103 + state-mask + bit-30 clears), the
+    //    ported key table and valid bitmap all written and read back,
+    //    hardware RX still did not decrypt: DHCP offers arrived as raw
+    //    ciphertext with rx_state == 0, the shadow-match status heuristic
+    //    reported HW_OK, and the runtime delivered ciphertext as plaintext
+    //    (silent LLC-parse drops, no lease). The pure-software build leases
+    //    instantly on the same bench, isolating the failure to RX arming.
+    //    Unknowns left open: hal_crypto_enable's a3/a5 argument semantics,
+    //    ctrl0-vs-ctrl1 selection, the 0x200 feature bit, and the
+    //    base+0xC2c "using key" register.
+    // Returning false here keeps every runtime path (STA TX/RX, AP RX,
+    // mesh) on software CCMP-128 — the proven-good configuration. The
+    // register port below stays in tree, host-tested against the
+    // ESP-IDF-verified layout, for when RX arming is nailed down.
+    if cfg!(target_arch = "xtensa") {
         return false;
     }
 
@@ -1189,11 +1224,13 @@ pub unsafe extern "C" fn openmac_hw_crypto_set_key(
         | ((mac_s[1] as u32) << 8)
         | ((mac_s[2] as u32) << 16)
         | ((mac_s[3] as u32) << 24);
-    let mac_hi_ctrl = (mac_s[4] as u32)
-        | ((mac_s[5] as u32) << 8)
-        | (3u32 << 16)
-        | (if is_pairwise { 1u32 << 20 } else { 0 })
-        | (1u32 << 24);
+    // ESP-IDF hal_crypto_set_key_entry ground truth (libpp.a disassembly,
+    // full layout documented in regs.rs): word1 = MAC high 2 bytes |
+    // cipher field << 18. The CCMP path of the ESP-IDF encoder writes no
+    // other control bits for a 16-byte CCMP key (the 1<<26 marker is the
+    // GCMP-256 length flag; TKIP_CCMP and GCMP256 use special forms).
+    let mac_hi = (mac_s[4] as u32) | ((mac_s[5] as u32) << 8);
+    let mac_hi_ctrl = mac_hi | (HW_CRYPTO_CIPHER_FIELD_CCMP_128 << 18);
 
     let mut key_words = [0u32; 4];
     for i in 0..4usize {
@@ -1205,16 +1242,25 @@ pub unsafe extern "C" fn openmac_hw_crypto_set_key(
     }
 
     let slot_base = WIFI_CRYPTO_KEY_TABLE_BASE + (slot as u32) * WIFI_CRYPTO_KEY_SLOT_STRIDE;
+    let valid_addr = WIFI_CRYPTO_BASE_ADDR + WIFI_CRYPTO_KEY_VALID_OFF;
 
     S_HW_CRYPTO_MUX.enter();
+    hw_crypto_init_locked();
     mmio::write32(slot_base, mac_lo);
     mmio::write32(slot_base + 0x04, mac_hi_ctrl);
     mmio::write32(slot_base + 0x08, key_words[0]);
     mmio::write32(slot_base + 0x0c, key_words[1]);
     mmio::write32(slot_base + 0x10, key_words[2]);
     mmio::write32(slot_base + 0x14, key_words[3]);
+    // CCMP-128 uses key words 2..5 only; zero the remaining slot words so a
+    // re-used slot never carries stale GCMP-256 material.
     mmio::write32(slot_base + 0x18, 0);
     mmio::write32(slot_base + 0x1c, 0);
+    mmio::write32(slot_base + 0x20, 0);
+    mmio::write32(slot_base + 0x24, 0);
+    // Mandatory per-slot valid bit (hal_crypto_is_key_valid reads this).
+    let valid = mmio::read32(valid_addr);
+    mmio::write32(valid_addr, valid | (1u32 << slot));
 
     let entry = &mut (*S_HW_CRYPTO_SLOTS.get())[slot as usize];
     entry.mac.copy_from_slice(mac_s);
@@ -1222,7 +1268,6 @@ pub unsafe extern "C" fn openmac_hw_crypto_set_key(
     entry.is_pairwise = is_pairwise;
     entry.active = true;
     *S_HW_CRYPTO_ACTIVE_MASK.get() |= 1u32 << slot;
-    refresh_hw_crypto_ctrl_locked();
     S_HW_CRYPTO_MUX.exit();
 
     for w in &mut key_words {
@@ -1304,6 +1349,7 @@ pub unsafe extern "C" fn openmac_hw_crypto_clear_key(slot: u8) {
         return;
     }
     let slot_base = WIFI_CRYPTO_KEY_TABLE_BASE + (slot as u32) * WIFI_CRYPTO_KEY_SLOT_STRIDE;
+    let valid_addr = WIFI_CRYPTO_BASE_ADDR + WIFI_CRYPTO_KEY_VALID_OFF;
 
     S_HW_CRYPTO_MUX.enter();
     let mut off = 0u32;
@@ -1311,9 +1357,10 @@ pub unsafe extern "C" fn openmac_hw_crypto_clear_key(slot: u8) {
         mmio::write32(slot_base + off, 0);
         off += 4;
     }
+    let valid = mmio::read32(valid_addr);
+    mmio::write32(valid_addr, valid & !(1u32 << slot));
     (*S_HW_CRYPTO_SLOTS.get())[slot as usize] = HwCryptoSlotEntry::zeroed();
     *S_HW_CRYPTO_ACTIVE_MASK.get() &= !(1u32 << slot);
-    refresh_hw_crypto_ctrl_locked();
     S_HW_CRYPTO_MUX.exit();
 }
 
@@ -3624,6 +3671,7 @@ pub mod host_test {
     pub unsafe fn reset_crypto_state() {
         *S_HW_CRYPTO_SLOTS.get() = [HwCryptoSlotEntry::zeroed(); HW_CRYPTO_MAX_SLOTS];
         *S_HW_CRYPTO_ACTIVE_MASK.get() = 0;
+        S_HW_CRYPTO_INIT_DONE.store(false, Ordering::Relaxed);
     }
 
     pub unsafe fn reset_ba_state() {
@@ -3941,7 +3989,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_ap_gates_off_hw_crypto_due_to_sniffer_ctrl_bypass() {
+    fn hw_crypto_mesh_gate_and_idf_key_table_layout() {
         let _g = UNIT_LOCK.lock().unwrap();
         mmio::mock_reset();
         unsafe {
@@ -3949,20 +3997,29 @@ mod tests {
             let phone: [u8; 6] = [0x02, 0xa0, 0xb0, 0xc0, 0xd0, 0x35];
             let mesh_peer: [u8; 6] = [0x10, 0x22, 0x33, 0x44, 0x55, 0x66];
             let key: [u8; 16] = [0x42; 16];
+            let base = WIFI_CRYPTO_BASE_ADDR;
+            let slot_base = WIFI_CRYPTO_KEY_TABLE_BASE + 8 * WIFI_CRYPTO_KEY_SLOT_STRIDE;
 
+            // Mesh modes refuse hardware keys: WIFI_RX_SNIFFER_CTRL bit 15
+            // (required for 4-addr mesh RX) leaves RX ciphertext un-decrypted
+            // with rx_state == 0 (bench-verified on ESP32-S3).
             openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH_AP);
-            assert!(openmac_hw_crypto_set_key(
+            assert!(!openmac_hw_crypto_set_key(
                 8,
                 phone.as_ptr(),
                 rs_key_cipher_t::RS_KEY_CIPHER_CCMP_128,
                 key.as_ptr(),
                 true,
             ));
-            // Both RS_MODE_MESH_AP and RS_MODE_MESH must gate WIFI_CRYPTO_CTRL_REG off
-            // because WIFI_RX_SNIFFER_CTRL bit 15 leaves RX ciphertext un-decrypted with rx_state == 0.
-            assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), 0);
             openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH);
-            assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), 0);
+            assert!(!openmac_hw_crypto_set_key(
+                8,
+                phone.as_ptr(),
+                rs_key_cipher_t::RS_KEY_CIPHER_CCMP_128,
+                key.as_ptr(),
+                true,
+            ));
+            assert_eq!(mmio::read32(base + WIFI_CRYPTO_KEY_VALID_OFF), 0);
 
             let mut pkt_buf = [0u8; std::mem::size_of::<wifi_promiscuous_pkt_openmac_t>() + 48];
             let pkt = pkt_buf.as_mut_ptr() as *mut wifi_promiscuous_pkt_openmac_t;
@@ -3982,9 +4039,40 @@ mod tests {
                 rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_NONE
             );
 
-            // In RS_MODE_APSTA (no sniffer bit 15), slot 8 enables HW crypto and returns HW_OK.
+            // Non-mesh mode programs the ESP-IDF-verified key-table layout.
             openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_APSTA);
-            assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), 1u32 << 8);
+            assert!(openmac_hw_crypto_set_key(
+                8,
+                phone.as_ptr(),
+                rs_key_cipher_t::RS_KEY_CIPHER_CCMP_128,
+                key.as_ptr(),
+                true,
+            ));
+            // hal_crypto_init + hal_crypto_enable mirror.
+            assert_eq!(mmio::read32(base + 0x00), WIFI_CRYPTO_ENABLE_CTRL_STA);
+            assert_eq!(mmio::read32(base + 0x04), WIFI_CRYPTO_ENABLE_CTRL_AP);
+            assert_eq!(mmio::read32(base + 0x08), 0);
+            assert_eq!(mmio::read32(base + 0x0c), 0);
+            assert_eq!(mmio::read32(base + 0x10), 0);
+            assert_eq!(
+                mmio::read32(base + 0x40) & WIFI_CRYPTO_INIT_MISC_VAL,
+                WIFI_CRYPTO_INIT_MISC_VAL
+            );
+            // Slot words: MAC lo, MAC hi | cipher field 4 << 18, raw key, zeros.
+            assert_eq!(mmio::read32(slot_base), 0xc0b0_a002);
+            assert_eq!(mmio::read32(slot_base + 0x04), 0x0010_35d0);
+            for w in 0..4 {
+                assert_eq!(mmio::read32(slot_base + 0x08 + w * 4), 0x4242_4242);
+            }
+            for w in 4..10 {
+                assert_eq!(mmio::read32(slot_base + 0x08 + w * 4), 0);
+            }
+            // Mandatory per-slot valid bit.
+            assert_ne!(
+                mmio::read32(base + WIFI_CRYPTO_KEY_VALID_OFF) & (1u32 << 8),
+                0
+            );
+            // Slot 8 active + pairwise + TA match => hardware RX crypto OK.
             assert_eq!(
                 openmac_hw_dma_get_hw_crypto_status(&item),
                 rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_HW_OK
@@ -3998,7 +4086,14 @@ mod tests {
                 rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_NONE
             );
 
+            // Clear removes the valid bit and zeroes the slot.
             openmac_hw_crypto_clear_key(8);
+            assert_eq!(
+                mmio::read32(base + WIFI_CRYPTO_KEY_VALID_OFF) & (1u32 << 8),
+                0
+            );
+            assert_eq!(mmio::read32(slot_base), 0);
+            assert_eq!(mmio::read32(slot_base + 0x04), 0);
         }
     }
 

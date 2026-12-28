@@ -179,20 +179,55 @@ fn test_crypto_slots_and_rx_status() {
             key.as_ptr(),
             false
         ));
-        assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), (1 << 0) | (1 << 15));
-        assert_eq!(mmio::read32(WIFI_CRYPTO_KEY_TABLE_BASE), 0x3322_1102);
+        // ESP-IDF-verified layout (libpp.a hal_crypto.o): per-slot valid
+        // bitmap at base+0x14; key table at base+0xC00 with a 0x28 stride.
+        let base = WIFI_CRYPTO_BASE_ADDR;
         assert_eq!(
-            mmio::read32(WIFI_CRYPTO_KEY_TABLE_BASE + 0x04) & 0x0113_ffff,
-            0x44 | (0x55 << 8) | (3 << 16) | (1 << 20) | (1 << 24)
+            mmio::read32(base + WIFI_CRYPTO_KEY_VALID_OFF),
+            (1 << 0) | (1 << 15)
         );
-        assert_eq!(mmio::read32(WIFI_CRYPTO_KEY_TABLE_BASE + 0x08), 0x0302_0100);
-        assert_eq!(mmio::read32(WIFI_CRYPTO_KEY_TABLE_BASE + 0x14), 0x0f0e_0d0c);
+        // hal_crypto_init + hal_crypto_enable mirror ran on first programming.
+        assert_eq!(mmio::read32(base + 0x00), WIFI_CRYPTO_ENABLE_CTRL_STA);
+        assert_eq!(mmio::read32(base + 0x04), WIFI_CRYPTO_ENABLE_CTRL_AP);
+        assert_eq!(mmio::read32(base + 0x08), 0);
+        assert_eq!(mmio::read32(base + 0x0c), 0);
+        assert_eq!(mmio::read32(base + 0x10), 0);
+        assert_eq!(
+            mmio::read32(base + 0x40) & WIFI_CRYPTO_INIT_MISC_VAL,
+            WIFI_CRYPTO_INIT_MISC_VAL
+        );
+        let slot0 = WIFI_CRYPTO_KEY_TABLE_BASE;
+        assert_eq!(mmio::read32(slot0), 0x3322_1102);
+        // word1 = MAC high 2 bytes | cipher field 4 << 18 (CCMP-128).
+        // is_pairwise no longer touches the register encoding (shadow only).
+        assert_eq!(mmio::read32(slot0 + 0x04), 0x44 | (0x55 << 8) | (4 << 18));
+        assert_eq!(mmio::read32(slot0 + 0x08), 0x0302_0100);
+        assert_eq!(mmio::read32(slot0 + 0x0c), 0x0706_0504);
+        assert_eq!(mmio::read32(slot0 + 0x10), 0x0b0a_0908);
+        assert_eq!(mmio::read32(slot0 + 0x14), 0x0f0e_0d0c);
+        for w in 0..6 {
+            assert_eq!(mmio::read32(slot0 + 0x18 + w * 4), 0);
+        }
+        let slot15 = WIFI_CRYPTO_KEY_TABLE_BASE + 15 * WIFI_CRYPTO_KEY_SLOT_STRIDE;
+        assert_eq!(mmio::read32(slot15), 0x3322_1102);
+        assert_eq!(mmio::read32(slot15 + 0x04), 0x44 | (0x55 << 8) | (4 << 18));
 
-        // Switching to MESH gates off HW RX crypto; switching back restores it
+        // Mesh modes refuse new hardware keys (sniffer bit-15 RX bypass);
+        // previously programmed slots keep their valid bits, and the RX
+        // status function gates mesh frames back to software.
         openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH);
-        assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), 0);
+        assert!(!openmac_hw_crypto_set_key(
+            1,
+            peer.as_ptr(),
+            rs_key_cipher_t::RS_KEY_CIPHER_CCMP_128,
+            key.as_ptr(),
+            true
+        ));
+        assert_eq!(
+            mmio::read32(base + WIFI_CRYPTO_KEY_VALID_OFF),
+            (1 << 0) | (1 << 15)
+        );
         openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_STA);
-        assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), (1 << 0) | (1 << 15));
 
         // RX HW crypto status mapping
         let mut pkt_buf = [0u8; std::mem::size_of::<wifi_promiscuous_pkt_openmac_t>() + 48];
@@ -229,13 +264,24 @@ fn test_crypto_slots_and_rx_status() {
             rs_rx_hw_crypto_status_t::RS_RX_CRYPTO_HW_MIC_ERR
         );
 
-        // Clear keys and verify bounds check on clear
+        // Clear keys: out-of-range slot is a no-op; clear zeroes the slot
+        // words and drops the valid bit.
         openmac_hw_crypto_clear_key(16);
         openmac_hw_crypto_clear_key(0);
         assert_eq!(mmio::read32(WIFI_CRYPTO_KEY_TABLE_BASE + 0x08), 0);
-        assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), 1 << 15);
+        assert_eq!(
+            mmio::read32(WIFI_CRYPTO_BASE_ADDR + WIFI_CRYPTO_KEY_VALID_OFF),
+            1 << 15
+        );
         openmac_hw_crypto_clear_key(15);
-        assert_eq!(mmio::read32(WIFI_CRYPTO_CTRL_REG), 0);
+        assert_eq!(
+            mmio::read32(WIFI_CRYPTO_BASE_ADDR + WIFI_CRYPTO_KEY_VALID_OFF),
+            0
+        );
+        assert_eq!(
+            mmio::read32(WIFI_CRYPTO_KEY_TABLE_BASE + 15 * WIFI_CRYPTO_KEY_SLOT_STRIDE + 0x04),
+            0
+        );
     }
 }
 

@@ -2109,6 +2109,41 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 let Ok(info) = ccmp_decrypt_frame(&tk, None, frame, &mut self.rx_plain_buf) else {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                     self.stats.dec_err_mic = self.stats.dec_err_mic.saturating_add(1);
+                    // Bench debug: dump the trailing 8 bytes (CCMP MIC) and
+                    // the payload head of the first few MIC failures. A zero
+                    // MIC with a recognisable plaintext payload means the TX
+                    // peer's hardware passed the frame through unencrypted
+                    // (engine not armed); a non-zero MIC with random payload
+                    // means it encrypted with non-matching key/nonce material.
+                    if self.stats.dec_err_mic <= 3 && frame.len() >= hdr_len + 24 {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        let mic_off = frame.len() - 8;
+                        let head_off = hdr_len + 8;
+                        let head_end = (head_off + 16).min(mic_off);
+                        let mut buf = [0u8; 80];
+                        let mut p = 0usize;
+                        buf[p..p + 4].copy_from_slice(b"mic=");
+                        p += 4;
+                        for i in 0..8 {
+                            buf[p] = HEX[(frame[mic_off + i] >> 4) as usize];
+                            p += 1;
+                            buf[p] = HEX[(frame[mic_off + i] & 0x0f) as usize];
+                            p += 1;
+                        }
+                        buf[p] = b' ';
+                        p += 1;
+                        buf[p..p + 3].copy_from_slice(b"pl=");
+                        p += 3;
+                        for i in head_off..head_end {
+                            buf[p] = HEX[(frame[i] >> 4) as usize];
+                            p += 1;
+                            buf[p] = HEX[(frame[i] & 0x0f) as usize];
+                            p += 1;
+                        }
+                        if let Ok(msg) = core::str::from_utf8(&buf[..p]) {
+                            io.log(2, "rust_mac", msg);
+                        }
+                    }
                     return;
                 };
                 // Commit PN only after AES-CCM MIC verification succeeds.

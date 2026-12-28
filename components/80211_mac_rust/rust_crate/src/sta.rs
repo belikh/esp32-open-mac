@@ -1558,7 +1558,15 @@ impl<IO: MacBackendIo> StaCore<IO> {
                         ptk.tk.as_bytes(),
                         true,
                     ) {
-                        self.hw_ptk_slot = Some(slot);
+                        // Permanent ESP32-S3 policy: WDEV does NOT encrypt TX
+                        // data frames from the key table (bench-captured:
+                        // mic=0000000000000000 + plaintext payload on the AP
+                        // peer). ESP-IDF's own net80211 software-encrypts TX
+                        // (ccmp_encap -> ccmp_encrypt callback). Mirror that:
+                        // install the key in the table for (future) hardware
+                        // RX, but never arm hw_ptk_slot — data TX always uses
+                        // software CCMP-128.
+                        let _ = slot;
                     }
                 }
                 self.ptk = Some(ptk);
@@ -3262,8 +3270,20 @@ mod tests {
         io.tx_queue.clear();
         assert!(sta.on_tx_ethernet(&eth, t + 100, &mut io));
         let tx_data = io.tx_queue.pop().unwrap();
-        assert_ne!(tx_data.flags & (sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
-        assert_eq!(tx_data.crypto_key_slot, 0);
+        // Software TX policy: ESP32-S3 WDEV does not encrypt TX data from the
+        // key table (bench-captured passthrough: zero MIC + plaintext payload
+        // on the AP peer), so data TX is software-encrypted with no
+        // HW_ENCRYPT flag and no crypto key slot — the same architecture
+        // ESP-IDF's net80211 uses (ccmp_encap -> ccmp_encrypt callback).
+        assert_eq!(tx_data.flags & (sys::RS_TX_FLAG_HW_ENCRYPT as u8), 0);
+        assert_eq!(tx_data.crypto_key_slot, RS_CRYPTO_KEY_SLOT_NONE_U8);
+        // The software-encrypted payload must round-trip through the AP's TK.
+        let mut plain = [0u8; 256];
+        let info = crate::crypto::ccmp_decrypt_frame(&ap_ptk.tk, None, &tx_data.payload, &mut plain)
+            .unwrap();
+        assert!(plain[..info.plain_len]
+            .windows(4)
+            .any(|w| w == [0xde, 0xad, 0xbe, 0xef]));
         assert_eq!(ap_ptk.tk, sta.core.ptk.as_ref().unwrap().tk);
 
         // 5. PMF security check: unprotected unicast Deauth & forged broadcast Deauth MUST be rejected!
