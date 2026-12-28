@@ -86,7 +86,16 @@ All sequence number tracking wraps modulo `4096` (`SEQ_MOD = 4096`, `SEQ_MASK = 
 
 ### RX recipient scoreboard and hardware agreement offload
 
-When `handle_addba_request()` accepts an incoming ADDBA Request for unicast `peer_mac` and `tid < 8`, it frees any prior `RxReorderBuffer` slots, clamps `win_size` to `1..=8` (defaulting `0` to `DEFAULT_BA_WIN_SIZE = 8`), initialises `RxReorderBuffer::new(ssn, win_size)`, sets `RxBaState::Established`, and sets `should_setup_hw = true`. Callers immediately invoke `io.hw_ba_rx_setup(&peer_mac, tid, ssn, win_size)` so WDEV programs one of its `8` hardware RX BA agreement slots (`WIFI_MAC_RX_BA_AGREEMENT_BASE`) to reply with hardware Compressed Block Acks during A-MPDU reception.
+When `handle_addba_request()` accepts an incoming ADDBA Request for unicast `peer_mac` and `tid < 8`, it frees any prior `RxReorderBuffer` slots, clamps `win_size` to `1..=8` (defaulting `0` to `DEFAULT_BA_WIN_SIZE = 8`), initialises `RxReorderBuffer::new(ssn, win_size)`, sets `RxBaState::Established`, and sets `should_setup_hw = true`. Callers immediately invoke `io.hw_ba_rx_setup(&peer_mac, tid, ssn, win_size)` so WDEV programs one of its `8` hardware RX BA agreement slots (`WIFI_MAC_RX_BA_AGREEMENT_BASE`) to reply with hardware Compressed Block Acks during A-MPDU reception. The SoftAP path uses `hw_ba_rx_setup_vif()` with an explicit VIF index, and `ApConfig::ampdu_rx_hw` (default `true`) can suppress the hardware arm while still answering ADDBA with SUCCESS for software reorder experiments.
+
+> [!NOTE]
+> **MeshAp runs single-MPDU**
+>
+> In `OperatingMode::MeshAp` the SoftAP VIF is built with `ampdu_enabled = false`, so client ADDBA requests are declined with `BA_STATUS_DECLINED`. Bench verification on the dual-ESP32-S3 rig (Dec 2026) showed A-MPDU cannot work in this mode:
+>
+> 1. With the hardware RX BA engine armed (`ba_hwfail=0`), DL A-MPDU delivered, but the first uplink A-MPDU burst wedged `WIFI_MAC_RX_AGG_CTRL` against `WIFI_RX_SNIFFER_CTRL` bit 15 (the 4-addr mesh RX bypass requires it). ACKs stopped, both iperf directions collapsed to 0.01 Mbps, and the client was dropped (`ap_stas=0`). Keeping the mesh VIF single-MPDU does not avoid the wedge.
+> 2. The software reorder fallback is unavailable: the S3 radio does not deliver A-MPDU subframes to the RX path when RX AGG is un-armed. The AP-side `rxdata` counter stayed frozen through a full 10 s uplink run while the client aggregated and stalled.
+> 3. A pure-AP control (no mesh VIF, no sniffer bits, hardware RX BA armed) ran A-MPDU clean, but moved uplink UDP only from 3.14 to 3.49 Mbps and collapsed uplink TCP to 0.17 Mbps. At ~3.5 Mbps the client emits one frame per ~3.3 ms, wider than the collector's 2 ms flush age, so batches never exceed one subframe. The ceiling is the client TX side, not airtime.
 
 Incoming QoS unicast MPDUs route through `receive_mpdu()` (`RxReorderBuffer::insert()`), returning one of six `ReorderOutcome` variants:
 

@@ -29,7 +29,7 @@
 | `WIFI_PWR_INT_STATUS` / `CLR` | `0x6003_5118` / `511c` | `0x3ff7_5118` / `511c` | Wi-Fi power interrupt status and W1C clear register. |
 | `WIFI_TXQ_GET` / `CLR_STATE_ERROR` | `0x6003_3ca8` / `3ca4` | `0x3ff7_3cc0` / `3cbc` | TX slot error bits (`1<<s`) and DMA error bits (`1<<(16+s)`). |
 | `WIFI_TXQ_GET` / `CLR_STATE_COMPLETE` | `0x6003_3cb0` / `3cac` | `0x3ff7_3cc8` / `3cc4` | TX slot completion bits (`0..TX_SLOT_CNT-1`), W1C clear. |
-| `WIFI_CRYPTO_BASE_ADDR` / `CTRL` / `KEY_TABLE` | `0x6003_3800` / `3840` / `3880` | `0x3ff7_3800` / `3840` / `3880` | Crypto engine zeroed at boot; 16 key slots (`0x20` B stride) and enable bitmask. |
+| `WIFI_CRYPTO_BASE_ADDR` / key table | `0x6003_3800` / `0x6003_4400` | `0x3ff7_3800` / `0x3ff7_4400` | Verified crypto map (bench-confirmed): ctrl at base+`0x00`/`0x04`, valid bitmap at base+`0x14`, key table at base+`0xC00` with `0x28` stride per slot. |
 | `WIFI_MAC_HT40_CTRL` | `0x6003_32b8` | `0x3ff7_32b8` | `HT40_EN` (`1<<0`), `HT_MODE` (`1<<1`), `HT40_SEC_BELOW` (`1<<2`). |
 | `WIFI_MAC_RX_BA_AGREEMENT_BASE` | `0x6003_3274` (`-36` stride) | `0x3ff7_3250` (`-32` stride) | 8 hardware RX Block Ack scoreboard slots (`HW_BA_RX_HW_SLOTS = 8`). |
 | `MAC_CTRL_REG` | `0x6003_3ca0` | `0x3ff7_3cb8` | MAC pause/reset bits (`0x00ff_1000` S3, `0x17ff` ESP32) polled during channel changes. |
@@ -108,20 +108,27 @@ Four exported filter functions configure the two hardware address/BSSID filter s
 
 ## Hardware crypto key slots and RX BA scoreboard
 
-`openmac-hal` manages both the 16-slot hardware CCMP-128 engine and the 8-slot hardware RX Block Ack scoreboard under dedicated spinlocks (`S_HW_CRYPTO_MUX`, `S_BA_RX_MUX`).
+`openmac-hal` manages both the 16-slot hardware CCMP-128 key table and the 8-slot hardware RX Block Ack scoreboard under dedicated spinlocks (`S_HW_CRYPTO_MUX`, `S_BA_RX_MUX`).
 
-### 16-slot CCMP-128 key table
+### Key table layout and firmware gating
 
-`openmac_hw_crypto_set_key(slot, mac, cipher, key, is_pairwise)` accepts `slot < 16` and `RS_KEY_CIPHER_CCMP_128` (`1`), writing eight 32-bit words at `WIFI_CRYPTO_KEY_TABLE_BASE + slot * 0x20`:
+`openmac_hw_crypto_set_key(slot, mac, cipher, key, is_pairwise)` accepts `slot < 16` and `RS_KEY_CIPHER_CCMP_128`, but returns `false` on every firmware (Xtensa) target: hardware CCMP is gated off until the ESP32-S3 RX arming is proven on silicon, and every runtime path uses software `ccmp_encrypt_frame()` / `ccmp_decrypt_frame()` instead. Host unit tests exercise the register programming below against the ESP-IDF-verified layout.
 
-| Word offset | Contents | Bit layout |
-| --- | --- | --- |
-| `+0x00` | `mac_lo` | `mac[0] \| (mac[1] << 8) \| (mac[2] << 16) \| (mac[3] << 24)`. |
-| `+0x04` | `mac_hi_ctrl` | `mac[4] \| (mac[5] << 8) \| (3 << 16) \| (is_pairwise << 20) \| (1 << 24)`. |
-| `+0x08..+0x14` | `key_words[0..3]` | 16-byte AES-128 TK in four little-endian words (zeroed on stack after write). |
-| `+0x18..+0x1c` | Reserved | Written `0`. |
+The layout was recovered by disassembling the ESP-IDF driver (`libpp.a`: `hal_crypto.o`, `wDev_Insert_KeyEntry`, `mac_tx_set_plcp1`) for both targets and read back on the bench via the `crypto probe` CLI. A historical layout at base+`0x80` with `0x20` stride matches nothing on silicon: writes there read back zero.
 
-`refresh_hw_crypto_ctrl_locked()` updates `WIFI_CRYPTO_CTRL_REG` (`*S_HW_CRYPTO_ACTIVE_MASK`), forcing `0` whenever `S_OPERATING_MODE == RS_MODE_MESH` so 4-address mesh frames stay in software CCMP.
+| Offset (slot base = `WIFI_CRYPTO_KEY_TABLE_BASE + slot * 0x28`) | Contents |
+| --- | --- |
+| `+0x00` | MAC low 4 bytes, little-endian word. |
+| `+0x04` | `mac[4] \| (mac[5] << 8) \| (4 << 18)`: MAC high 2 bytes plus cipher field `4` (CCMP-128 per `wifi_cipher_type_t`) in bits `[20:18]`. |
+| `+0x08..+0x14` | 16-byte TK as four little-endian words (zeroed on stack after write). |
+| `+0x18..+0x24` | Remaining slot words, written `0` for CCMP-128. |
+
+A one-shot engine init (`hw_crypto_init_locked`) runs before the first key write. It gives ctrl regs base+`0x00`/`0x04` the `hal_crypto_enable` values `0x0003_0103` / `0x1003_0103`; `0x0003_0000` alone leaves bits `0`, `1` and `8` unset. State regs base+`0x08..0x10` are masked with `0xffc0_003f`, and base+`0x40` gets `0x19` OR-ed in. Base+`0x40` is not a slot mask. The key write then sets the per-slot valid bit at `WIFI_CRYPTO_BASE_ADDR + 0x14`, bit `slot`; ESP-IDF `hal_crypto_is_key_valid` reads this bitmap.
+
+Two bench findings drove the gate (dual-ESP32-S3, Dec 2026):
+
+- ESP32-S3 WDEV does not encrypt TX data frames from the key table. With the table, valid bit and engine init all verified by readback, hardware TX emitted Protected frames as raw passthrough; the AP peer captured `mic=0000000000000000` plus a plaintext LLC/SNAP payload. ESP-IDF's own net80211 software-encrypts TX (`ieee80211_output` -> `ccmp_encap` -> `ccmp_encrypt` callback) and `StaCore` follows that policy: it never arms `hw_ptk_slot`, so data TX is always software CCMP-128.
+- Hardware RX decryption did not arm with any register combination derived from the blob (init only, init plus enable, table plus valid bit plus enable): RX frames arrived as ciphertext with `rx_state == 0`. The pure-software build associates, leases and passes traffic instantly on the same bench, isolating the failure to RX arming. Open unknowns: `hal_crypto_enable` argument semantics, ctrl0 vs ctrl1 selection, the `0x200` feature bit, and the base+`0xC2c` "using key" register.
 
 `openmac_hw_dma_get_hw_crypto_status(item)` classifies encrypted RX frames (`fc1 & 0x40 != 0`):
 
@@ -165,7 +172,7 @@ The transmit path uses a fixed array of `TX_SLOT_CNT` (`4` on S3, `5` on ESP32) 
 
 ### Invalid hardware crypto slot guard
 
-When `RS_TX_FLAG_HW_ENCRYPT` is clear (for example on software-encrypted 802.11s 4-address frames or software-encrypted Group/Management frames that already set `FC.Protected = 1`), `program_tx_slot_hw()` writes `hw_key_slot = 0x1f` into `MAC_TX_PLCP1[21:17]`. Leaving `0` in that field would cause WDEV hardware to match pairwise key slot `0` and double-encrypt or corrupt the frame.
+When `RS_TX_FLAG_HW_ENCRYPT` is clear (for example on software-encrypted 802.11s 4-address frames or software-encrypted Group/Management frames that already set `FC.Protected = 1`), `program_tx_slot_hw()` writes `hw_key_slot = 0x1f` (the invalid slot index) into `MAC_TX_PLCP1[21:17]`, selecting "no hardware key match" for the frame. Bench capture on ESP32-S3 showed WDEV does not encrypt TX data frames from the key table at all. Protected frames with a valid key and slot requested go out as passthrough with a zero MIC, so the field never arms TX encryption on this silicon. The historically documented double-encryption behaviour was never observed.
 
 ### A-MPDU staging and two-descriptor fallback
 

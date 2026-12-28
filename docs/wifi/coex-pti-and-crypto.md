@@ -174,7 +174,7 @@ During the four-message exchange, `prepare_commit()` draws secret scalars `rand_
 - Commit body: writes `group = 19` (`u16`), optional anti-clogging `token` (`<= 64` bytes when `status_code == 76`), `own_scalar` (`32` B), and `own_element` (`64` B). Rejected groups return `STATUS_UNSUPPORTED_GROUP` (`77`) without scalar or element fields.
 - Confirm body: writes `send_confirm` (`u16`) followed by the `32`-byte HMAC-SHA256 tag.
 
-Across the MAC data plane, STA and SoftAP attempt hardware `CCMP-128` offload via `openmac_hw_crypto_set_key()` (`16` pairwise key slots) and fall back transparently to software `ccmp_encrypt_frame()` / `ccmp_decrypt_frame()` whenever hardware slots fail allocation or report `RS_RX_CRYPTO_HW_KEY_MISS` (`2`). Broadcast GTK traffic, protected Management frames, and 4-address 802.11s mesh frames stay in software CCMP-128 and BIP-CMAC-128 unconditionally.
+Across the MAC data plane, every unicast and group data frame is encrypted and decrypted in software (`ccmp_encrypt_frame()` / `ccmp_decrypt_frame()`). The hardware key-table path (`openmac_hw_crypto_set_key()`, `16` pairwise slots, ESP-IDF-verified register layout) is gated off on firmware targets. Bench evidence shows ESP32-S3 WDEV does not encrypt TX frames from the key table, and hardware RX decryption did not arm with any derived register combination. See [HAL DMA rings and TX hardening](hal-dma-and-tx-hardening.md). The runtime still treats `RS_RX_CRYPTO_HW_KEY_MISS` (`2`) as the software-fallback trigger whenever the hardware RX path reports a key miss. Broadcast GTK traffic, protected Management frames, and 4-address 802.11s mesh frames stay in software CCMP-128 and BIP-CMAC-128 unconditionally.
 
 **See also**
 
