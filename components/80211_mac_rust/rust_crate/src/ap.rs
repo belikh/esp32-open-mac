@@ -356,6 +356,9 @@ pub struct ApStats {
     pub dec_err_nokey: u32,
     /// Software CCMP MIC verification failure.
     pub dec_err_mic: u32,
+    /// ADDBA accepted in software but the hardware RX BlockAck engine
+    /// refused to arm the session (A-MPDU reassembly unavailable for that peer).
+    pub ba_hw_setup_fail: u32,
     pub wrong_password_events: u32,
     pub addba_tx: u32,
     pub addba_rx: u32,
@@ -491,6 +494,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 dec_err_replay: 0,
                 dec_err_nokey: 0,
                 dec_err_mic: 0,
+                ba_hw_setup_fail: 0,
                 wrong_password_events: 0,
                 addba_tx: 0,
                 addba_rx: 0,
@@ -2346,13 +2350,21 @@ impl<IO: MacBackendIo> ApCore<IO> {
                     now_us,
                 );
                 if resp.should_setup_hw {
-                    let _ = io.hw_ba_rx_setup_vif(
+                    let hw_ok = io.hw_ba_rx_setup_vif(
                         self.cfg.hw_filter_slot,
                         &hdr.addr2,
                         resp.tid,
                         ssn,
                         resp.win_size,
                     );
+                    if !hw_ok {
+                        // The software BA session is still established (the
+                        // client was answered with SUCCESS), but the hardware
+                        // RX BlockAck engine refused the session — A-MPDU
+                        // subframes will not be reassembled for this peer.
+                        self.stats.ba_hw_setup_fail =
+                            self.stats.ba_hw_setup_fail.saturating_add(1);
+                    }
                 }
                 self.stats.addba_rx = self.stats.addba_rx.saturating_add(1);
                 let seq = self.clients[idx].next_mgmt_seq();

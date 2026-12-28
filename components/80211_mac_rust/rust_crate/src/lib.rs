@@ -2795,6 +2795,12 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                 write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_unauth);
                 write_str(&mut line, &mut p, " dec_short=");
                 write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_short);
+                write_str(&mut line, &mut p, " addba_tx=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.addba_tx);
+                write_str(&mut line, &mut p, " addba_rx=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.addba_rx);
+                write_str(&mut line, &mut p, " ba_hwfail=");
+                write_u32_dec(&mut line, &mut p, ma.ap.stats.ba_hw_setup_fail);
                 write_str(&mut line, &mut p, " m_tx_fail=");
                 write_u32_dec(&mut line, &mut p, ma.mesh_tx_fail);
                 write_str(&mut line, &mut p, " ap_tx_fail=");
@@ -4184,6 +4190,14 @@ mod tests {
         client_cfg.mode = OperatingMode::Sta;
         client_cfg.channel = 11;
         client_cfg.ampdu_enabled = false;
+        // Non-HT client: the MeshAp AP now initiates an ADDBA exchange with
+        // HT-capable clients at authorization (DL A-MPDU), and a real client
+        // stack answers it — which would route the DL frames below through the
+        // A-MPDU collector instead of the single-MPDU TX path this test pins
+        // (HW-slot limiting + tx_sw_q_ap parking + PS-pool drain ordering).
+        // With no HT caps the AP never initiates ADDBA, so the client exercises
+        // the legacy single-MPDU flow exactly as before.
+        client_cfg.ht_enabled = false;
         client_cfg.sta_ssid[..6].copy_from_slice(b"psq-ap");
         client_cfg.sta_ssid_len = 6;
         client_cfg.sta_passphrase[..12].copy_from_slice(b"ap-wpa2-pass");
