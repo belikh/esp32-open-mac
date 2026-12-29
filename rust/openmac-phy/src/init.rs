@@ -484,7 +484,14 @@ pub unsafe extern "C" fn esp_phy_disable(modem: u32) {
 
 #[no_mangle]
 pub extern "C" fn esp_phy_update_country_info(_country: *const c_char) -> i32 {
-    0
+    #[cfg(any(target_arch = "xtensa", target_os = "none"))]
+    {
+        idf::ESP_ERR_NOT_SUPPORTED as i32
+    }
+    #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+    {
+        0x106
+    }
 }
 
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]

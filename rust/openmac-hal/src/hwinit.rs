@@ -278,6 +278,49 @@ pub unsafe extern "C" fn hal_mac_tsf_reset_openmac(mode: u8) {
     }
 }
 
+/// Reads the MAC TSF for `interface`, mirroring ESP-IDF `hal_mac_tsf_get_time`.
+///
+/// Register select field (per the IDF blob disassembly):
+/// - ESP32-S3: `0x6003500c` bit 1 selects the interface-0 counter (32-bit at
+///   `0x60035018`, no high word); bit 2 selects the interface-1 counter
+///   (64-bit at `0x6003501c:0x60035018`). Only interfaces 0 and 1 exist.
+/// - ESP32: `0x3ff75010` bit 1 selects the interface-0 counter (32-bit at
+///   `0x3ff75054`, no high word); bit 2 selects the interface-1/2 counter
+///   (64-bit at `0x3ff75094:0x3ff75090`).
+///
+/// The select bit is cleared after the read, as IDF does.
+pub unsafe fn hal_mac_tsf_get_time_openmac(interface: u8) -> u64 {
+    if openmac_idf_sys::IS_ESP32S3 {
+        if interface == 0 {
+            mmio::set_bits32(0x6003_500c, 2);
+            let low = mmio::read32(0x6003_5018);
+            mmio::clear_bits32(0x6003_500c, 2);
+            low as u64
+        } else if interface == 1 {
+            mmio::set_bits32(0x6003_500c, 4);
+            let high = mmio::read32(0x6003_501c);
+            let low = mmio::read32(0x6003_5018);
+            mmio::clear_bits32(0x6003_500c, 4);
+            ((high as u64) << 32) | low as u64
+        } else {
+            0
+        }
+    } else if interface == 0 {
+        mmio::set_bits32(0x3ff7_5010, 2);
+        let low = mmio::read32(0x3ff7_5054);
+        mmio::clear_bits32(0x3ff7_5010, 2);
+        low as u64
+    } else if interface == 1 || interface == 2 {
+        mmio::set_bits32(0x3ff7_5010, 4);
+        let high = mmio::read32(0x3ff7_5094);
+        let low = mmio::read32(0x3ff7_5090);
+        mmio::clear_bits32(0x3ff7_5010, 4);
+        ((high as u64) << 32) | low as u64
+    } else {
+        0
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hwinit() {
     #[cfg(any(target_arch = "xtensa", target_os = "none"))]

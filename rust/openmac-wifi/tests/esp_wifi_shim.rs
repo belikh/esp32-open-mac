@@ -1,5 +1,6 @@
 use core::ffi::c_void;
 use core::ptr;
+use openmac_idf_sys::mmio;
 use openmac_wifi::bindings::*;
 use openmac_wifi::platform::{reset_mocks, rs_wifi_scan_record_t, with_mock};
 use openmac_wifi::*;
@@ -30,6 +31,54 @@ fn test_init_deinit_mode_and_config() {
         assert_eq!(esp_wifi_get_mode(&mut mode), OPENMAC_ESP_ERR_WIFI_NOT_INIT);
         assert_eq!(esp_wifi_start(), OPENMAC_ESP_ERR_WIFI_NOT_INIT);
         assert_eq!(esp_wifi_deinit(), OPENMAC_ESP_ERR_WIFI_NOT_INIT);
+        assert_eq!(
+            esp_wifi_set_storage(wifi_storage_t_WIFI_STORAGE_RAM),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        let mut band = wifi_band_t_WIFI_BAND_2G;
+        let mut band_mode = wifi_band_mode_t_WIFI_BAND_MODE_2G_ONLY;
+        assert_eq!(
+            esp_wifi_set_band(wifi_band_t_WIFI_BAND_2G),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(esp_wifi_get_band(&mut band), OPENMAC_ESP_ERR_WIFI_NOT_INIT);
+        assert_eq!(
+            esp_wifi_set_band_mode(wifi_band_mode_t_WIFI_BAND_MODE_2G_ONLY),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_get_band_mode(&mut band_mode),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_clear_fast_connect(),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_internal_set_sta_ip(),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_config_11b_rate(wifi_interface_t_WIFI_IF_STA, false),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_set_vendor_ie(
+                true,
+                wifi_vendor_ie_type_t_WIFI_VND_IE_TYPE_BEACON,
+                wifi_vendor_ie_id_t_WIFI_VND_IE_ID_0,
+                ptr::null(),
+            ),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_internal_reg_rxcb(wifi_interface_t_WIFI_IF_STA, None),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_set_rssi_threshold(-50),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
 
         /* Invalid init config rejected */
         let mut bad_cfg = wifi_init_config_default();
@@ -42,10 +91,64 @@ fn test_init_deinit_mode_and_config() {
         assert_eq!(init_cfg.magic, OPENMAC_WIFI_INIT_CONFIG_MAGIC);
         assert_eq!(init_cfg.osi_funcs, core::ptr::addr_of_mut!(g_wifi_osi_funcs));
         assert_eq!(esp_wifi_init(&init_cfg), OPENMAC_ESP_OK);
+        assert_eq!(
+            esp_wifi_set_storage(wifi_storage_t_WIFI_STORAGE_FLASH),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_set_storage(wifi_storage_t_WIFI_STORAGE_RAM),
+            OPENMAC_ESP_OK
+        );
         with_mock(|m| {
             assert_eq!(m.hw_started_calls, 1);
             assert_eq!(m.last_event_id, wifi_event_t_WIFI_EVENT_WIFI_READY as i32);
         });
+        assert_eq!(esp_wifi_get_band(&mut band), OPENMAC_ESP_OK);
+        assert_eq!(band, wifi_band_t_WIFI_BAND_2G);
+        assert_eq!(esp_wifi_get_band_mode(&mut band_mode), OPENMAC_ESP_OK);
+        assert_eq!(band_mode, wifi_band_mode_t_WIFI_BAND_MODE_2G_ONLY);
+        assert_eq!(
+            esp_wifi_set_band(wifi_band_t_WIFI_BAND_2G),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_set_band_mode(wifi_band_mode_t_WIFI_BAND_MODE_2G_ONLY),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_internal_set_sta_ip(),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_config_11b_rate(wifi_interface_t_WIFI_IF_STA, false),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_set_vendor_ie(
+                true,
+                wifi_vendor_ie_type_t_WIFI_VND_IE_TYPE_BEACON,
+                wifi_vendor_ie_id_t_WIFI_VND_IE_ID_0,
+                ptr::null(),
+            ),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_set_vendor_ie_cb(None, ptr::null_mut()),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(esp_wifi_clear_fast_connect(), OPENMAC_ESP_OK);
+        assert_eq!(
+            esp_wifi_internal_reg_rxcb(wifi_interface_t_WIFI_IF_STA, None),
+            OPENMAC_ESP_OK
+        );
+        assert_eq!(
+            esp_wifi_set_rssi_threshold(-55),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_set_rssi_threshold(11),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
 
         /* MAC address get/set + multicast rejection */
         let mut mac = [0u8; 6];
@@ -158,7 +261,270 @@ fn test_init_deinit_mode_and_config() {
 }
 
 #[test]
-fn test_start_stop_connect_scan_channel_and_events() {
+fn test_power_and_inactivity_controls_report_lifecycle_and_support() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_state_for_test();
+    reset_mocks();
+
+    unsafe {
+        let mut ps = wifi_ps_type_t_WIFI_PS_MIN_MODEM;
+        let mut tx_power = 0i8;
+        let mut inactive = 0u16;
+        let mut country: wifi_country_t = core::mem::zeroed();
+        country.cc = [b'U' as i8, b'S' as i8, b' ' as i8];
+        country.schan = 1;
+        country.nchan = 11;
+        country.max_tx_power = 20;
+        country.policy = wifi_country_policy_t_WIFI_COUNTRY_POLICY_AUTO;
+        let country_code = b"US \0";
+        assert_eq!(
+            esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(esp_wifi_get_ps(&mut ps), OPENMAC_ESP_ERR_WIFI_NOT_INIT);
+        assert_eq!(
+            esp_wifi_set_max_tx_power(40),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_get_max_tx_power(&mut tx_power),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_set_inactive_time(wifi_interface_t_WIFI_IF_STA, 6),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_get_inactive_time(wifi_interface_t_WIFI_IF_STA, &mut inactive),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_set_country(&country),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_set_country_code(country_code.as_ptr() as *const core::ffi::c_char, false),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_get_country(&mut country),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+
+        let init_cfg = wifi_init_config_default();
+        assert_eq!(esp_wifi_init(&init_cfg), OPENMAC_ESP_OK);
+        assert_eq!(
+            esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(esp_wifi_get_ps(&mut ps), OPENMAC_ESP_ERR_NOT_SUPPORTED);
+        assert_eq!(
+            esp_wifi_set_country(&country),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_set_country_code(country_code.as_ptr() as *const core::ffi::c_char, false),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(esp_wifi_get_country(&mut country), OPENMAC_ESP_OK);
+        assert_eq!(country.cc[0] as u8, b'0');
+        assert_eq!(
+            esp_wifi_set_country(ptr::null()),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            esp_wifi_set_max_tx_power(40),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_get_max_tx_power(&mut tx_power),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_set_inactive_time(wifi_interface_t_WIFI_IF_STA, 6),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_get_inactive_time(wifi_interface_t_WIFI_IF_STA, &mut inactive),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+
+        assert_eq!(esp_wifi_start(), OPENMAC_ESP_OK);
+        assert_eq!(
+            esp_wifi_set_max_tx_power(40),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_get_max_tx_power(&mut tx_power),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_set_inactive_time(wifi_interface_t_WIFI_IF_STA, 6),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_set_inactive_time(wifi_interface_t_WIFI_IF_AP, 9),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_MAX_MODEM + 1),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+        assert_eq!(esp_wifi_stop(), OPENMAC_ESP_OK);
+        assert_eq!(esp_wifi_deinit(), OPENMAC_ESP_OK);
+    }
+}
+
+#[test]
+fn test_promiscuous_shims_report_missing_backend() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_state_for_test();
+    reset_mocks();
+
+    unsafe {
+        let mut promiscuous = false;
+        let mut filter = wifi_promiscuous_filter_t { filter_mask: 0 };
+        assert_eq!(
+            esp_wifi_set_promiscuous_rx_cb(None),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_set_promiscuous(true),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_get_promiscuous(&mut promiscuous),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_set_promiscuous_filter(&filter),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+        assert_eq!(
+            esp_wifi_set_promiscuous_ctrl_filter(&filter),
+            OPENMAC_ESP_ERR_WIFI_NOT_INIT
+        );
+
+        let init_cfg = wifi_init_config_default();
+        assert_eq!(esp_wifi_init(&init_cfg), OPENMAC_ESP_OK);
+        assert_eq!(
+            esp_wifi_set_promiscuous_rx_cb(None),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_set_promiscuous(true),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_get_promiscuous(&mut promiscuous),
+            OPENMAC_ESP_OK
+        );
+        assert!(!promiscuous);
+        assert_eq!(
+            esp_wifi_set_promiscuous_filter(&filter),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_get_promiscuous_filter(&mut filter),
+            OPENMAC_ESP_OK
+        );
+        assert_eq!(filter.filter_mask, OPENMAC_WIFI_PROMIS_FILTER_MASK_ALL);
+        assert_eq!(
+            esp_wifi_set_promiscuous_ctrl_filter(&filter),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_get_promiscuous_ctrl_filter(&mut filter),
+            OPENMAC_ESP_OK
+        );
+        assert_eq!(filter.filter_mask, 0);
+        assert_eq!(
+            esp_wifi_get_promiscuous(ptr::null_mut()),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+    }
+}
+
+#[test]
+fn test_tsf_api_reads_mac_counter_and_mac_time_update_accumulates() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_state_for_test();
+    reset_mocks();
+
+    unsafe {
+        assert_eq!(esp_wifi_get_tsf_time(wifi_interface_t_WIFI_IF_STA), 0);
+        assert_eq!(esp_wifi_get_tsf_time(wifi_interface_t_WIFI_IF_MAX), 0);
+
+        let init_cfg = wifi_init_config_default();
+        assert_eq!(esp_wifi_init(&init_cfg), OPENMAC_ESP_OK);
+        assert_eq!(esp_wifi_start(), OPENMAC_ESP_OK);
+        assert_eq!(
+            esp_wifi_internal_set_sta_ip(),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_config_11b_rate(wifi_interface_t_WIFI_IF_STA, false),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_config_11b_rate(wifi_interface_t_WIFI_IF_MAX, false),
+            OPENMAC_ESP_FAIL
+        );
+
+        // interface 1 (AP): 64-bit counter. ESP32-S3 reads 0x6003501c:18;
+        // ESP32 reads 0x3ff75094:90 (per the IDF blob disassembly).
+        let (low, high, low_sta) = if openmac_idf_sys::IS_ESP32S3 {
+            (0x6003_5018, 0x6003_501c, 0x6003_5018)
+        } else {
+            (0x3ff7_5090, 0x3ff7_5094, 0x3ff7_5054)
+        };
+        mmio::mock_set_reg(low, 0x89ab_cdef);
+        mmio::mock_set_reg(high, 0x0123_4567);
+        let clock_addr = if openmac_idf_sys::IS_ESP32S3 {
+            0x6003_5000
+        } else {
+            0x3ff7_3c00
+        };
+        mmio::mock_set_reg(clock_addr, 0x1000);
+        assert_eq!(
+            esp_wifi_get_tsf_time(wifi_interface_t_WIFI_IF_AP),
+            0x0123_4567_89ab_cdef
+        );
+
+        // interface 0 (STA): 32-bit counter only; the high word must stay
+        // zero even though the interface-1 high register still holds
+        // 0x01234567 on ESP32-S3.
+        mmio::mock_set_reg(low_sta, 0x7654_3210);
+        assert_eq!(
+            esp_wifi_get_tsf_time(wifi_interface_t_WIFI_IF_STA),
+            0x7654_3210
+        );
+
+        let before = openmac_hal::g_wifi_mac_time_delta_openmac
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let clock_before = if openmac_idf_sys::IS_ESP32S3 {
+            0x1000
+        } else {
+            0x1000u32.wrapping_add(before)
+        };
+        assert_eq!(esp_wifi_internal_get_mac_clock_time(), clock_before);
+        assert_eq!(esp_wifi_internal_update_mac_time(17), OPENMAC_ESP_OK);
+        let clock_after = if openmac_idf_sys::IS_ESP32S3 {
+            0x1000
+        } else {
+            0x1000u32.wrapping_add(before).wrapping_add(17)
+        };
+        assert_eq!(esp_wifi_internal_get_mac_clock_time(), clock_after);
+        assert_eq!(
+            openmac_hal::g_wifi_mac_time_delta_openmac
+                .load(std::sync::atomic::Ordering::Relaxed),
+            before.wrapping_add(17)
+        );
+    }
+}
+
+#[test]
+fn test_start_stop_report_command_queue_failure() {
     let _guard = TEST_LOCK.lock().unwrap();
     reset_state_for_test();
     reset_mocks();
@@ -167,15 +533,84 @@ fn test_start_stop_connect_scan_channel_and_events() {
         let init_cfg = wifi_init_config_default();
         assert_eq!(esp_wifi_init(&init_cfg), OPENMAC_ESP_OK);
 
+        with_mock(|m| m.push_cmd_ok = false);
+        assert_eq!(esp_wifi_start(), OPENMAC_ESP_ERR_WIFI_POST);
+
+        with_mock(|m| m.push_cmd_ok = true);
+        assert_eq!(esp_wifi_start(), OPENMAC_ESP_OK);
+
+        with_mock(|m| m.push_cmd_ok = false);
+        assert_eq!(esp_wifi_stop(), OPENMAC_ESP_ERR_WIFI_POST);
+
+        with_mock(|m| m.push_cmd_ok = true);
+        assert_eq!(esp_wifi_stop(), OPENMAC_ESP_OK);
+
+        assert_eq!(esp_wifi_start(), OPENMAC_ESP_OK);
+        with_mock(|m| m.push_cmd_ok = false);
+        assert_eq!(esp_wifi_deinit(), OPENMAC_ESP_ERR_WIFI_POST);
+
+        with_mock(|m| m.push_cmd_ok = true);
+        assert_eq!(esp_wifi_deinit(), OPENMAC_ESP_OK);
+    }
+}
+
+#[test]
+fn test_start_stop_connect_scan_channel_and_events() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_state_for_test();
+    reset_mocks();
+
+    unsafe {
+        let init_cfg = wifi_init_config_default();
+        assert_eq!(esp_wifi_init(&init_cfg), OPENMAC_ESP_OK);
+        let mut scan_params: wifi_scan_default_params_t = core::mem::zeroed();
+        assert_eq!(
+            esp_wifi_set_scan_parameters(&scan_params),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_get_scan_parameters(&mut scan_params),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_get_scan_parameters(ptr::null_mut()),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+
         /* Connect/scan fail before start */
         assert_eq!(esp_wifi_connect(), OPENMAC_ESP_ERR_WIFI_NOT_STARTED);
         assert_eq!(
             esp_wifi_scan_start(ptr::null(), false),
             OPENMAC_ESP_ERR_WIFI_NOT_STARTED
         );
+        assert_eq!(
+            esp_wifi_scan_get_ap_num(ptr::null_mut()),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_scan_get_ap_records(ptr::null_mut(), ptr::null_mut()),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
+        assert_eq!(
+            esp_wifi_scan_get_ap_record(ptr::null_mut()),
+            OPENMAC_ESP_ERR_WIFI_NOT_STARTED
+        );
 
         assert_eq!(esp_wifi_set_mode(wifi_mode_t_WIFI_MODE_STA), OPENMAC_ESP_OK);
         assert_eq!(esp_wifi_start(), OPENMAC_ESP_OK);
+        assert_eq!(
+            esp_wifi_set_scan_parameters(&scan_params),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            esp_wifi_scan_get_ap_num(ptr::null_mut()),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+        let mut empty_num = 0;
+        assert_eq!(
+            esp_wifi_scan_get_ap_records(&mut empty_num, ptr::null_mut()),
+            OPENMAC_ESP_OK
+        );
 
         /* Connect & disconnect push commands */
         with_mock(|m| m.cmd_count = 0);
@@ -193,6 +628,31 @@ fn test_start_stop_connect_scan_channel_and_events() {
         /* Scan: non-blocking timeout vs blocking completion, RSSI sorting, and record consumption */
         let mut scan_cfg: wifi_scan_config_t = core::mem::zeroed();
         scan_cfg.channel = 0;
+        scan_cfg.scan_type = wifi_scan_type_t_WIFI_SCAN_TYPE_ACTIVE;
+        let ssid_filter = b"target";
+        scan_cfg.ssid = ssid_filter.as_ptr() as *mut u8;
+        assert_eq!(
+            esp_wifi_scan_start(&scan_cfg, false),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        scan_cfg.ssid = ptr::null_mut();
+        scan_cfg.scan_time.active.max = 120;
+        assert_eq!(
+            esp_wifi_scan_start(&scan_cfg, false),
+            OPENMAC_ESP_ERR_NOT_SUPPORTED
+        );
+        scan_cfg.scan_time.active.max = 0;
+        scan_cfg.channel = 14;
+        assert_eq!(
+            esp_wifi_scan_start(&scan_cfg, false),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
+        scan_cfg.channel = 0;
+        scan_cfg.scan_type = 99 as wifi_scan_type_t;
+        assert_eq!(
+            esp_wifi_scan_start(&scan_cfg, false),
+            OPENMAC_ESP_ERR_INVALID_ARG
+        );
         scan_cfg.scan_type = wifi_scan_type_t_WIFI_SCAN_TYPE_ACTIVE;
         with_mock(|m| m.auto_complete_scan = false);
         assert_eq!(
@@ -241,6 +701,24 @@ fn test_start_stop_connect_scan_channel_and_events() {
         /* Second query reports 0 until next scan */
         assert_eq!(esp_wifi_scan_get_ap_num(&mut ap_num), OPENMAC_ESP_OK);
         assert_eq!(ap_num, 0);
+
+        with_mock(|m| m.auto_complete_scan = true);
+        assert_eq!(esp_wifi_scan_start(&scan_cfg, false), OPENMAC_ESP_OK);
+        let mut single_record: wifi_ap_record_t = core::mem::zeroed();
+        assert_eq!(
+            esp_wifi_scan_get_ap_record(&mut single_record),
+            OPENMAC_ESP_OK
+        );
+        assert_eq!(cstr_bytes(&single_record.ssid), b"strong-ap");
+        assert_eq!(
+            esp_wifi_scan_get_ap_record(&mut single_record),
+            OPENMAC_ESP_OK
+        );
+        assert_eq!(cstr_bytes(&single_record.ssid), b"weak-ap");
+        assert_eq!(
+            esp_wifi_scan_get_ap_record(&mut single_record),
+            OPENMAC_ESP_ERR_NOT_FOUND
+        );
 
         /* STA AP info + RSSI before and after association */
         let mut cur_ap: wifi_ap_record_t = core::mem::zeroed();
