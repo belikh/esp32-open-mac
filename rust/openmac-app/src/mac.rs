@@ -645,6 +645,54 @@ pub mod device {
         openmac_netif_transmit(h, buffer, len)
     }
 
+    /// Sets a static IPv4 configuration on the STA netif (bench CLI
+    /// `static <ip> <mask> <gw>`). Used when the mesh uplink — and with it
+    /// the upstream DHCP server — is unreachable, so the bench can still
+    /// route between the boards over the AP bridge.
+    #[no_mangle]
+    pub unsafe extern "C" fn openmac_netif_set_sta_static_ip(
+        ip: *const c_char,
+        netmask: *const c_char,
+        gateway: *const c_char,
+    ) -> bool {
+        let netif = *S_STA_NETIF.get();
+        if netif.is_null() {
+            bindings::esp_log_write(
+                bindings::esp_log_level_t_ESP_LOG_INFO,
+                TAG,
+                c"static ip: STA netif not created\n".as_ptr(),
+            );
+            return false;
+        }
+        if ip.is_null() || netmask.is_null() {
+            bindings::esp_log_write(
+                bindings::esp_log_level_t_ESP_LOG_INFO,
+                TAG,
+                c"static ip: null argument\n".as_ptr(),
+            );
+            return false;
+        }
+        let mut ip_info: bindings::esp_netif_ip_info_t = mem::zeroed();
+        ip_info.ip.addr = bindings::ipaddr_addr(ip);
+        ip_info.netmask.addr = bindings::ipaddr_addr(netmask);
+        if !gateway.is_null() {
+            ip_info.gw.addr = bindings::ipaddr_addr(gateway);
+        }
+        // set_ip_info is refused while the DHCP client is running
+        // (ESP_ERR_ESP_NETIF_DHCP_NOT_STOPPED); stop it first.
+        let _ = bindings::esp_netif_dhcpc_stop(netif);
+        let err = bindings::esp_netif_set_ip_info(netif, &ip_info);
+        if err != bindings::APP_ESP_OK {
+            bindings::esp_log_write(
+                bindings::esp_log_level_t_ESP_LOG_INFO,
+                TAG,
+                c"static ip: set_ip_info failed err=%d\n".as_ptr(),
+                err as c_int,
+            );
+        }
+        err == bindings::APP_ESP_OK
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn openmac_netif_set_mesh_active(active: bool) {
         let mesh_netif = *S_MESH_NETIF.get();

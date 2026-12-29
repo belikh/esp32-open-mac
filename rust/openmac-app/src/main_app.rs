@@ -643,6 +643,7 @@ pub mod device {
   deauth [aid]\n\
   scan [ch]\n\
   chan <1..13> [20|40+|40-]\n\
+  static <ip> <mask> <gw>\n\
   csa <1..13> [20|40+|40-]\n\
   mesh <id> [pass|-] [root|nonroot]\n\
   dhcp <on|off>\n\
@@ -1211,6 +1212,19 @@ pub mod device {
                 c"esp_wifi_deauth_sta(%u): %s\n".as_ptr(),
                 aid as c_uint,
                 bindings::esp_err_to_name(esp_wifi_deauth_sta(aid)),
+            );
+        } else if strcmp(argv[0], c"static".as_ptr()) == 0 && argc >= 4 {
+            // Bench fallback when the mesh uplink (and upstream DHCP) is
+            // unreachable: pin the STA netif to a static address so the two
+            // boards can still route over the AP bridge.
+            let ok =
+                crate::mac::device::openmac_netif_set_sta_static_ip(argv[1], argv[2], argv[3]);
+            printf(
+                c"static %s %s %s -> %d\n".as_ptr(),
+                argv[1],
+                argv[2],
+                argv[3],
+                ok as c_int,
             );
         } else if strcmp(argv[0], c"scan".as_ptr()) == 0 {
             cli_handle_scan(argc, &argv);
