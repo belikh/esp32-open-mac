@@ -2414,6 +2414,15 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
 
     #[inline(never)]
     pub fn on_tx_status(&mut self, status: &TxOutcome, now_us: i64, io: &mut IO) {
+        // TX outcome telemetry: retry pressure and un-acked outcomes explain
+        // the arm-to-complete latency seen on the stats lines.
+        TX_RETRY_TOTAL.fetch_add(status.retry_count as u32, Ordering::Relaxed);
+        if status.retry_count > 0 {
+            TX_RETRY_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+        if !status.acked {
+            TX_ACK_FAIL.fetch_add(1, Ordering::Relaxed);
+        }
         // Immediately refill the hardware TX slot freed by this completion before
         // processing link-metric / Minstrel updates.
         self.drain_tx_queues(now_us, io);
@@ -2702,11 +2711,17 @@ fn log_bad_rx_state(count: u32, rx_state: u8, sig_len: usize, fc0: u8, fc1: u8) 
     }
 }
 
-#[inline(never)]
+/// TX outcome telemetry accumulated across all modes for the stats lines:
+/// total hardware retries, frames that needed at least one retry, and
+/// completions that never got an ACK.
+static TX_RETRY_TOTAL: AtomicU32 = AtomicU32::new(0);
+static TX_RETRY_FRAMES: AtomicU32 = AtomicU32::new(0);
+static TX_ACK_FAIL: AtomicU32 = AtomicU32::new(0);
+
 /// Appends full TX-pipeline telemetry (target builds only): hardware
-/// arm-to-complete latency and slot pressure, software CCMP encrypt/decrypt
-/// cost, and the current MAC event queue depth. Used to localise the
-/// single-MPDU throughput ceiling (host builds emit nothing).
+/// arm-to-complete latency, slot pressure, software CCMP encrypt cost and
+/// TX retry/ack-fail counts. Used to localise the single-MPDU throughput
+/// ceiling (host builds emit nothing).
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]
 unsafe fn write_tx_telemetry(line: &mut [u8; 512], p: &mut usize) {
     extern "C" {
@@ -2730,17 +2745,15 @@ unsafe fn write_tx_telemetry(line: &mut [u8; 512], p: &mut usize) {
     let mut sf = 0u32;
     let mut fail = 0u32;
     openmac_hw_tx_stats(&mut n, &mut sum, &mut mx, &mut sf, &mut fail);
+    // Field budget: the log layer truncates around 256 bytes, so the STA
+    // line keeps only the load-bearing telemetry (slot pressure, completion
+    // latency, encrypt cost, retry/ack-fail).
+    let _ = (mx, fail);
     write_str(line, p, " slotsfull=");
     write_u32_dec(line, p, sf);
-    write_str(line, p, " subfail=");
-    write_u32_dec(line, p, fail);
     if n > 0 {
-        write_str(line, p, " cmpl_n=");
-        write_u32_dec(line, p, n);
         write_str(line, p, " cmpl_avg=");
         write_u32_dec(line, p, sum / n);
-        write_str(line, p, " cmpl_max=");
-        write_u32_dec(line, p, mx);
     }
     let mut en = 0u32;
     let mut esum = 0u32;
@@ -2748,25 +2761,21 @@ unsafe fn write_tx_telemetry(line: &mut [u8; 512], p: &mut usize) {
     let mut dsum = 0u32;
     openmac_crypto_stats(&mut en, &mut esum, &mut dn, &mut dsum);
     if en > 0 {
-        write_str(line, p, " enc_n=");
-        write_u32_dec(line, p, en);
         write_str(line, p, " enc_avg=");
         write_u32_dec(line, p, esum / en);
     }
-    if dn > 0 {
-        write_str(line, p, " dec_n=");
-        write_u32_dec(line, p, dn);
-        write_str(line, p, " dec_avg=");
-        write_u32_dec(line, p, dsum / dn);
-    }
-    write_str(line, p, " evq=");
-    write_u32_dec(line, p, ffi::sys::rs_mac_event_queue_depth());
+    write_str(line, p, " retry=");
+    write_u32_dec(line, p, TX_RETRY_TOTAL.load(Ordering::Relaxed));
+    write_str(line, p, " retryf=");
+    write_u32_dec(line, p, TX_RETRY_FRAMES.load(Ordering::Relaxed));
+    write_str(line, p, " ackfail=");
+    write_u32_dec(line, p, TX_ACK_FAIL.load(Ordering::Relaxed));
 }
 
-/// Compact telemetry for the already-long Mesh+AP second stats line:
-/// crypto cost, completion latency, and slot pressure only.
+/// Telemetry for the dedicated Mesh+AP third stats line: completion
+/// latency, slot pressure, crypto cost and TX retry/ack-fail counts.
 #[cfg(any(target_arch = "xtensa", target_os = "none"))]
-unsafe fn write_tx_telemetry_compact(line: &mut [u8; 512], p: &mut usize) {
+unsafe fn write_tx_telemetry_ap3(line: &mut [u8; 512], p: &mut usize) {
     extern "C" {
         fn openmac_hw_tx_stats(
             complete_count: *mut u32,
@@ -2811,14 +2820,19 @@ unsafe fn write_tx_telemetry_compact(line: &mut [u8; 512], p: &mut usize) {
         write_str(line, p, " dec_avg=");
         write_u32_dec(line, p, dsum / dn);
     }
+    write_str(line, p, " retry=");
+    write_u32_dec(line, p, TX_RETRY_TOTAL.load(Ordering::Relaxed));
+    write_str(line, p, " ackfail=");
+    write_u32_dec(line, p, TX_ACK_FAIL.load(Ordering::Relaxed));
 }
 
 #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
 unsafe fn write_tx_telemetry(_line: &mut [u8; 512], _p: &mut usize) {}
 
 #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
-unsafe fn write_tx_telemetry_compact(_line: &mut [u8; 512], _p: &mut usize) {}
+unsafe fn write_tx_telemetry_ap3(_line: &mut [u8; 512], _p: &mut usize) {}
 
+#[inline(never)]
 fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
     let mut line = [0u8; 512];
     let mut p = 0usize;
@@ -2939,7 +2953,14 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                     write_str(&mut line, &mut p, " txq_drop=");
                     write_u32_dec(&mut line, &mut p, txq_drops);
                 }
-                unsafe { write_tx_telemetry_compact(&mut line, &mut p) };
+                // The ap2 line is already long; log it first, then emit the
+                // telemetry on a dedicated third line so neither truncates.
+                if let Ok(msg) = core::str::from_utf8(&line[..p]) {
+                    ffi::log_msg(3, "rust_mac", msg);
+                }
+                p = 0;
+                write_str(&mut line, &mut p, "mode=mesh+ap3 ");
+                unsafe { write_tx_telemetry_ap3(&mut line, &mut p) };
             }
         }
         OperatingMode::Sta => {
