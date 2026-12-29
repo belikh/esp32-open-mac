@@ -1168,7 +1168,7 @@ pub unsafe extern "C" fn esp_wifi_disconnect() -> bindings::esp_err_t {
 }
 
 #[no_mangle]
-pub extern "C" fn esp_wifi_clear_fast_connect() -> bindings::esp_err_t {
+pub unsafe extern "C" fn esp_wifi_clear_fast_connect() -> bindings::esp_err_t {
     S_WIFI_MUX.enter();
     let initialized = (*S_WIFI.0.get()).initialized;
     S_WIFI_MUX.exit();
@@ -2225,7 +2225,9 @@ pub unsafe extern "C" fn esp_wifi_get_tsf_time(interface: bindings::wifi_interfa
         return 0;
     }
 
-    openmac_hal::hal_mac_tsf_get_time_openmac(1) as i64
+    // IDF passes the requested interface through to hal_mac_tsf_get_time;
+    // WIFI_IF_STA (0) and WIFI_IF_AP (1) map to hal interfaces 0 and 1.
+    openmac_hal::hal_mac_tsf_get_time_openmac(interface as u8) as i64
 }
 
 #[no_mangle]
@@ -2307,7 +2309,7 @@ pub unsafe extern "C" fn esp_wifi_get_band_mode(
 }
 
 #[no_mangle]
-pub extern "C" fn esp_wifi_set_rssi_threshold(rssi: i32) -> bindings::esp_err_t {
+pub unsafe extern "C" fn esp_wifi_set_rssi_threshold(rssi: i32) -> bindings::esp_err_t {
     S_WIFI_MUX.enter();
     let state = &*S_WIFI.0.get();
     if !state.initialized {
@@ -2370,7 +2372,7 @@ pub unsafe extern "C" fn esp_wifi_disable_pmf_config(
 }
 
 #[no_mangle]
-pub extern "C" fn esp_wifi_set_promiscuous_rx_cb(
+pub unsafe extern "C" fn esp_wifi_set_promiscuous_rx_cb(
     _cb: bindings::wifi_promiscuous_cb_t,
 ) -> bindings::esp_err_t {
     S_WIFI_MUX.enter();

@@ -469,39 +469,52 @@ fn test_hwinit_s3_and_esp32() {
 fn test_mac_tsf_get_time() {
     let _guard = TEST_LOCK.lock().unwrap();
     mmio_reset();
-    let (control, low0, high0, low1, high1) = if openmac_idf_sys::IS_ESP32S3 {
-        (
-            0x6003_500c,
-            0x6003_5018,
-            0x6003_501c,
-            0x6003_5018,
-            0x6003_501c,
-        )
+    // IDF blob register map for hal_mac_tsf_get_time: the select bit is
+    // cleared after the read; the interface-0 counter is 32-bit (no high
+    // word). ESP32-S3: control 0x6003500c (bit 1 = if0, bit 2 = if1), lo
+    // 0x60035018, hi 0x6003501c. ESP32: control 0x3ff75010, if0 lo
+    // 0x3ff75054, if1/2 lo 0x3ff75090 + hi 0x3ff75094.
+    let (control, lo0, hi1, lo1) = if openmac_idf_sys::IS_ESP32S3 {
+        (0x6003_500c, 0x6003_5018, 0x6003_501c, 0x6003_5018)
     } else {
-        (
-            0x3ff7_5010,
-            0x3ff7_5018,
-            0x3ff7_5014,
-            0x3ff7_5054,
-            0x3ff7_5058,
-        )
+        (0x3ff7_5010, 0x3ff7_5054, 0x3ff7_5094, 0x3ff7_5090)
     };
-    mmio::mock_set_reg(control, 0x40);
-    mmio::mock_set_reg(low0, 0x7654_3210);
-    mmio::mock_set_reg(high0, 0x89ab_cdef);
-    mmio::mock_set_reg(low1, 0x89ab_cdef);
-    mmio::mock_set_reg(high1, 0x0123_4567);
 
+    // interface 0: 32-bit counter, high word zero. On S3 the high register
+    // address is shared with if1; the sentinel proves the if0 path never
+    // reads it.
+    mmio::mock_set_reg(control, 0x40);
+    mmio::mock_set_reg(lo0, 0x7654_3210);
+    if openmac_idf_sys::IS_ESP32S3 {
+        mmio::mock_set_reg(hi1, 0xdead_beef);
+    }
     assert_eq!(
         unsafe { hal_mac_tsf_get_time_openmac(0) },
-        0x89ab_cdef_7654_3210
+        0x0000_0000_7654_3210
     );
-    assert_eq!(mmio::read32(control), 0x40);
+    assert_eq!(unsafe { mmio::read32(control) }, 0x40);
+
+    // interface 1: 64-bit counter, read high then low.
+    mmio::mock_set_reg(control, 0x40);
+    mmio::mock_set_reg(hi1, 0x0123_4567);
+    mmio::mock_set_reg(lo1, 0x89ab_cdef);
     assert_eq!(
         unsafe { hal_mac_tsf_get_time_openmac(1) },
         0x0123_4567_89ab_cdef
     );
-    assert_eq!(mmio::read32(control), 0x40);
+    assert_eq!(unsafe { mmio::read32(control) }, 0x40);
+
+    // Unknown interfaces return 0. On ESP32-S3 only 0/1 exist; on ESP32
+    // interface 2 shares the interface-1 counter.
+    assert_eq!(unsafe { hal_mac_tsf_get_time_openmac(3) }, 0);
+    if openmac_idf_sys::IS_ESP32S3 {
+        assert_eq!(unsafe { hal_mac_tsf_get_time_openmac(2) }, 0);
+    } else {
+        assert_eq!(
+            unsafe { hal_mac_tsf_get_time_openmac(2) },
+            0x0123_4567_89ab_cdef
+        );
+    }
 }
 
 fn make_smart_frame(

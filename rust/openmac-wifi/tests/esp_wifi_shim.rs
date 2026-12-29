@@ -471,10 +471,12 @@ fn test_tsf_api_reads_mac_counter_and_mac_time_update_accumulates() {
             OPENMAC_ESP_FAIL
         );
 
-        let (low, high) = if openmac_idf_sys::IS_ESP32S3 {
-            (0x6003_5018, 0x6003_501c)
+        // interface 1 (AP): 64-bit counter. ESP32-S3 reads 0x6003501c:18;
+        // ESP32 reads 0x3ff75094:90 (per the IDF blob disassembly).
+        let (low, high, low_sta) = if openmac_idf_sys::IS_ESP32S3 {
+            (0x6003_5018, 0x6003_501c, 0x6003_5018)
         } else {
-            (0x3ff7_5054, 0x3ff7_5058)
+            (0x3ff7_5090, 0x3ff7_5094, 0x3ff7_5054)
         };
         mmio::mock_set_reg(low, 0x89ab_cdef);
         mmio::mock_set_reg(high, 0x0123_4567);
@@ -487,6 +489,15 @@ fn test_tsf_api_reads_mac_counter_and_mac_time_update_accumulates() {
         assert_eq!(
             esp_wifi_get_tsf_time(wifi_interface_t_WIFI_IF_AP),
             0x0123_4567_89ab_cdef
+        );
+
+        // interface 0 (STA): 32-bit counter only; the high word must stay
+        // zero even though the interface-1 high register still holds
+        // 0x01234567 on ESP32-S3.
+        mmio::mock_set_reg(low_sta, 0x7654_3210);
+        assert_eq!(
+            esp_wifi_get_tsf_time(wifi_interface_t_WIFI_IF_STA),
+            0x7654_3210
         );
 
         let before = openmac_hal::g_wifi_mac_time_delta_openmac
