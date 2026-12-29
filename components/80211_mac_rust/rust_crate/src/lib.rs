@@ -2735,7 +2735,7 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                     write_str(&mut line, &mut p, " | peer=");
                     write_hex_u8(&mut line, &mut p, mac[4]);
                     write_hex_u8(&mut line, &mut p, mac[5]);
-                    write_str(&mut line, &mut p, " rate=0x");
+                    write_str(&mut line, &mut p, " rate=");
                     write_hex_u8(&mut line, &mut p, rd.phy_rate as u8);
                     write_str(&mut line, &mut p, " ht40=");
                     write_u32_dec(&mut line, &mut p, rd.ht40 as u32);
@@ -2843,6 +2843,14 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                 write_u32_dec(&mut line, &mut p, sta.stats.addba_tx);
                 write_str(&mut line, &mut p, " addba_rx=");
                 write_u32_dec(&mut line, &mut p, sta.stats.addba_rx);
+                if let Some(infra) = rt.infra() {
+                    if let Some((_, rd, rssi, _)) = infra.rates.active_peer_info(0) {
+                        write_str(&mut line, &mut p, " rate=");
+                        write_hex_u8(&mut line, &mut p, rd.phy_rate as u8);
+                        write_str(&mut line, &mut p, " rssi=-");
+                        write_u32_dec(&mut line, &mut p, (rssi as i32).unsigned_abs());
+                    }
+                }
             }
         }
         OperatingMode::Ap => {
