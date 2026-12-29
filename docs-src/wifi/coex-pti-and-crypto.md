@@ -112,6 +112,8 @@ All integer-returning primitives use four shared return codes: `RS_CRYPTO_OK = 0
 
 `AesCipher` implements `128`, `192`, and `256`-bit keys (`10`, `12`, and `14` rounds) and scrubs its `rk: [u32; 60]` round-key array with volatile writes in `Drop`. `encrypt_block()` looks up a compile-time `1 KiB` `AES_TE0: [u32; 256]` table combined with word rotations, eliminating per-byte S-box and MixColumns loops. That optimisation reduces block cost from ~8,000 CPU cycles down to compact table lookups, removing the throughput bottleneck that previously held software CCMP on 802.11s mesh near 1 Mbps on a 160 MHz Xtensa core.
 
+The CCM wrappers in `rust/openmac-crypto` route Xtensa firmware through ESP-IDF Mbed TLS. With `CONFIG_MBEDTLS_HARDWARE_AES=y`, `esp_config.h` selects `MBEDTLS_AES_ALT`, so CCM uses the ESP32/ESP32-S3 AES peripheral for AES block operations. This is distinct from the Wi-Fi MAC key-slot offload, which remains disabled because the current RX path is not reliable. Host and non-Xtensa builds keep the zero-allocation software CCM implementation, which processes complete blocks with unaligned word loads/stores and supports exact in-place operation.
+
 Five `#![no_std]` key-derivation and wrapping primitives sit above MbedTLS and `AesCipher`:
 
 - `hkdf_extract()` and `hkdf_expand()`: RFC 5869 SHA-256 extract and multi-block expand.

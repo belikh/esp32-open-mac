@@ -6,7 +6,7 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_PHY_ENABLE_USB=y
 
-# 240 MHz CPU for continuous circular-ring SDR decimation & faster DSP
+# 240 MHz CPU for Wi-Fi software crypto and continuous SDR/DSP workloads
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
 # Optional 8 MB Octal PSRAM for gapless multi-frame LTE captures (safe if absent)

@@ -643,6 +643,96 @@ fn ccm_inc_counter(ctr_blk: &mut [u8; 16], l: usize) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
+unsafe fn ccm_encrypt_with_idf(
+    key: *const u8,
+    nonce: *const u8,
+    nonce_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    plain: *const u8,
+    plain_len: usize,
+    cipher_out: *mut u8,
+    tag_out: *mut u8,
+    tag_len: usize,
+) -> i32 {
+    // ESP-IDF's MBEDTLS_AES_ALT routes these CCM AES blocks through the
+    // ESP32/ESP32-S3 AES peripheral when CONFIG_MBEDTLS_HARDWARE_AES is set.
+    let mut ctx = MaybeUninit::<mbedtls_ccm_context>::uninit();
+    mbedtls_ccm_init(ctx.as_mut_ptr());
+    let mut rc = mbedtls_ccm_setkey(
+        ctx.as_mut_ptr(),
+        mbedtls_cipher_id_t_MBEDTLS_CIPHER_ID_AES,
+        key,
+        128,
+    );
+    if rc == 0 {
+        rc = mbedtls_ccm_encrypt_and_tag(
+            ctx.as_mut_ptr(),
+            plain_len,
+            nonce,
+            nonce_len,
+            aad,
+            aad_len,
+            plain,
+            cipher_out,
+            tag_out,
+            tag_len,
+        );
+    }
+    mbedtls_ccm_free(ctx.as_mut_ptr());
+    if rc == 0 {
+        RS_CRYPTO_OK
+    } else {
+        RS_CRYPTO_ERR_INTERNAL
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+unsafe fn ccm_decrypt_with_idf(
+    key: *const u8,
+    nonce: *const u8,
+    nonce_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    cipher: *const u8,
+    cipher_len: usize,
+    tag: *const u8,
+    tag_len: usize,
+    plain_out: *mut u8,
+) -> i32 {
+    let mut ctx = MaybeUninit::<mbedtls_ccm_context>::uninit();
+    mbedtls_ccm_init(ctx.as_mut_ptr());
+    let mut rc = mbedtls_ccm_setkey(
+        ctx.as_mut_ptr(),
+        mbedtls_cipher_id_t_MBEDTLS_CIPHER_ID_AES,
+        key,
+        128,
+    );
+    if rc == 0 {
+        rc = mbedtls_ccm_auth_decrypt(
+            ctx.as_mut_ptr(),
+            cipher_len,
+            nonce,
+            nonce_len,
+            aad,
+            aad_len,
+            cipher,
+            plain_out,
+            tag,
+            tag_len,
+        );
+    }
+    mbedtls_ccm_free(ctx.as_mut_ptr());
+    if rc == 0 {
+        RS_CRYPTO_OK
+    } else if rc == MBEDTLS_ERR_CCM_AUTH_FAILED {
+        RS_CRYPTO_ERR_AUTH
+    } else {
+        RS_CRYPTO_ERR_INTERNAL
+    }
+}
+
 #[no_mangle]
 #[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 pub unsafe extern "C" fn rs_crypto_aes_ccm_encrypt(
@@ -669,6 +759,16 @@ pub unsafe extern "C" fn rs_crypto_aes_ccm_encrypt(
         return RS_CRYPTO_ERR_ARG;
     };
 
+    #[cfg(target_arch = "xtensa")]
+    {
+        let _ = l;
+        return ccm_encrypt_with_idf(
+            key, nonce, nonce_len, aad, aad_len, plain, plain_len, cipher_out, tag_out, tag_len,
+        );
+    }
+
+    #[cfg(not(target_arch = "xtensa"))]
+    {
     let mut key_arr = [0u8; 16];
     ptr::copy_nonoverlapping(key, key_arr.as_mut_ptr(), 16);
     let mut rk = [0u32; 44];
@@ -696,40 +796,49 @@ pub unsafe extern "C" fn rs_crypto_aes_ccm_encrypt(
     ));
 
     let mut ks = Aligned16([0u8; 16]);
-    let mut chunk_buf = Aligned16([0u8; 16]);
     let mut offset = 0usize;
-    // Full 16-byte blocks: stage the plaintext in an aligned stack buffer and
-    // XOR mac/keystream as words (four u32 ops instead of sixteen byte ops).
+    let (mut p0, mut p1, mut p2, mut p3) = (0u32, 0u32, 0u32, 0u32);
+    // Load each complete block before writing so exact in-place encryption is
+    // safe, while avoiding a separate copy through an aligned staging buffer.
     while offset + 16 <= plain_len {
-        ptr::copy_nonoverlapping(plain.add(offset), chunk_buf.0.as_mut_ptr(), 16);
+        p0 = ptr::read_unaligned(plain.add(offset).cast::<u32>());
+        p1 = ptr::read_unaligned(plain.add(offset + 4).cast::<u32>());
+        p2 = ptr::read_unaligned(plain.add(offset + 8).cast::<u32>());
+        p3 = ptr::read_unaligned(plain.add(offset + 12).cast::<u32>());
         ccm_inc_counter(&mut ctr_blk.0, l);
         ks = Aligned16(aes128_encrypt_block(&rk, &ctr_blk.0));
-        let cw = &mut *(chunk_buf.0.as_mut_ptr() as *mut [u32; 4]);
         let kw = &*(ks.0.as_ptr() as *const [u32; 4]);
         let mw = &mut *(mac.0.as_mut_ptr() as *mut [u32; 4]);
-        for w in 0..4 {
-            let p = cw[w];
-            mw[w] ^= p;
-            cw[w] = p ^ kw[w];
-        }
-        ptr::copy_nonoverlapping(chunk_buf.0.as_ptr(), cipher_out.add(offset), 16);
+        mw[0] ^= p0;
+        mw[1] ^= p1;
+        mw[2] ^= p2;
+        mw[3] ^= p3;
+        ptr::write_unaligned(cipher_out.add(offset).cast::<u32>(), p0 ^ kw[0]);
+        ptr::write_unaligned(cipher_out.add(offset + 4).cast::<u32>(), p1 ^ kw[1]);
+        ptr::write_unaligned(cipher_out.add(offset + 8).cast::<u32>(), p2 ^ kw[2]);
+        ptr::write_unaligned(cipher_out.add(offset + 12).cast::<u32>(), p3 ^ kw[3]);
         mac = Aligned16(aes128_encrypt_block(&rk, &mac.0));
         offset += 16;
     }
-    // Final partial block (byte-wise, runs at most once).
+    // The final partial block is byte-wise and runs at most once.
+    let mut p = 0u8;
     if offset < plain_len {
         let chunk_len = plain_len - offset;
-        ptr::copy_nonoverlapping(plain.add(offset), chunk_buf.0.as_mut_ptr(), chunk_len);
         ccm_inc_counter(&mut ctr_blk.0, l);
         ks = Aligned16(aes128_encrypt_block(&rk, &ctr_blk.0));
         for j in 0..chunk_len {
-            let p = chunk_buf.0[j];
+            p = *plain.add(offset + j);
             mac.0[j] ^= p;
             *cipher_out.add(offset + j) = p ^ ks.0[j];
         }
         mac = Aligned16(aes128_encrypt_block(&rk, &mac.0));
     }
 
+    ptr::write_volatile(&mut p0, 0);
+    ptr::write_volatile(&mut p1, 0);
+    ptr::write_volatile(&mut p2, 0);
+    ptr::write_volatile(&mut p3, 0);
+    ptr::write_volatile(&mut p, 0);
     for j in 0..tag_len {
         *tag_out.add(j) = mac.0[j] ^ s0[j];
     }
@@ -739,8 +848,8 @@ pub unsafe extern "C" fn rs_crypto_aes_ccm_encrypt(
     volatile_zeroize_u8(&mut s0);
     volatile_zeroize_u8(&mut ctr_blk.0);
     volatile_zeroize_u8(&mut ks.0);
-    volatile_zeroize_u8(&mut chunk_buf.0);
     RS_CRYPTO_OK
+    }
 }
 
 #[no_mangle]
@@ -769,6 +878,22 @@ pub unsafe extern "C" fn rs_crypto_aes_ccm_decrypt(
         return RS_CRYPTO_ERR_ARG;
     };
 
+    #[cfg(target_arch = "xtensa")]
+    {
+        let _ = l;
+        let rc = ccm_decrypt_with_idf(
+            key, nonce, nonce_len, aad, aad_len, cipher, cipher_len, tag, tag_len, plain_out,
+        );
+        if rc != RS_CRYPTO_OK {
+            for i in 0..cipher_len {
+                ptr::write_volatile(plain_out.add(i), 0);
+            }
+        }
+        return rc;
+    }
+
+    #[cfg(not(target_arch = "xtensa"))]
+    {
     let mut key_arr = [0u8; 16];
     ptr::copy_nonoverlapping(key, key_arr.as_mut_ptr(), 16);
     let mut rk = [0u32; 44];
@@ -796,39 +921,53 @@ pub unsafe extern "C" fn rs_crypto_aes_ccm_decrypt(
     ));
 
     let mut ks = Aligned16([0u8; 16]);
-    let mut chunk_buf = Aligned16([0u8; 16]);
     let mut offset = 0usize;
-    // Full 16-byte blocks: word-wise XOR (see the encrypt loop).
+    let (mut p0, mut p1, mut p2, mut p3) = (0u32, 0u32, 0u32, 0u32);
+    // Read all ciphertext words before writing so exact in-place decryption
+    // is safe and the block needs no temporary staging copy.
     while offset + 16 <= cipher_len {
-        ptr::copy_nonoverlapping(cipher.add(offset), chunk_buf.0.as_mut_ptr(), 16);
+        let c0 = ptr::read_unaligned(cipher.add(offset).cast::<u32>());
+        let c1 = ptr::read_unaligned(cipher.add(offset + 4).cast::<u32>());
+        let c2 = ptr::read_unaligned(cipher.add(offset + 8).cast::<u32>());
+        let c3 = ptr::read_unaligned(cipher.add(offset + 12).cast::<u32>());
         ccm_inc_counter(&mut ctr_blk.0, l);
         ks = Aligned16(aes128_encrypt_block(&rk, &ctr_blk.0));
-        let cw = &mut *(chunk_buf.0.as_mut_ptr() as *mut [u32; 4]);
         let kw = &*(ks.0.as_ptr() as *const [u32; 4]);
         let mw = &mut *(mac.0.as_mut_ptr() as *mut [u32; 4]);
-        for w in 0..4 {
-            let p = cw[w] ^ kw[w];
-            cw[w] = p;
-            mw[w] ^= p;
-        }
-        ptr::copy_nonoverlapping(chunk_buf.0.as_ptr(), plain_out.add(offset), 16);
+        p0 = c0 ^ kw[0];
+        p1 = c1 ^ kw[1];
+        p2 = c2 ^ kw[2];
+        p3 = c3 ^ kw[3];
+        mw[0] ^= p0;
+        mw[1] ^= p1;
+        mw[2] ^= p2;
+        mw[3] ^= p3;
+        ptr::write_unaligned(plain_out.add(offset).cast::<u32>(), p0);
+        ptr::write_unaligned(plain_out.add(offset + 4).cast::<u32>(), p1);
+        ptr::write_unaligned(plain_out.add(offset + 8).cast::<u32>(), p2);
+        ptr::write_unaligned(plain_out.add(offset + 12).cast::<u32>(), p3);
         mac = Aligned16(aes128_encrypt_block(&rk, &mac.0));
         offset += 16;
     }
     // Final partial block (byte-wise, runs at most once).
+    let mut p = 0u8;
     if offset < cipher_len {
         let chunk_len = cipher_len - offset;
-        ptr::copy_nonoverlapping(cipher.add(offset), chunk_buf.0.as_mut_ptr(), chunk_len);
         ccm_inc_counter(&mut ctr_blk.0, l);
         ks = Aligned16(aes128_encrypt_block(&rk, &ctr_blk.0));
         for j in 0..chunk_len {
-            let p = chunk_buf.0[j] ^ ks.0[j];
+            p = *cipher.add(offset + j) ^ ks.0[j];
             mac.0[j] ^= p;
             *plain_out.add(offset + j) = p;
         }
         mac = Aligned16(aes128_encrypt_block(&rk, &mac.0));
     }
 
+    ptr::write_volatile(&mut p0, 0);
+    ptr::write_volatile(&mut p1, 0);
+    ptr::write_volatile(&mut p2, 0);
+    ptr::write_volatile(&mut p3, 0);
+    ptr::write_volatile(&mut p, 0);
     let mut calc_tag = [0u8; 16];
     for j in 0..tag_len {
         calc_tag[j] = mac.0[j] ^ s0[j];
@@ -853,9 +992,9 @@ pub unsafe extern "C" fn rs_crypto_aes_ccm_decrypt(
     volatile_zeroize_u8(&mut s0);
     volatile_zeroize_u8(&mut ctr_blk.0);
     volatile_zeroize_u8(&mut ks.0);
-    volatile_zeroize_u8(&mut chunk_buf.0);
     volatile_zeroize_u8(&mut calc_tag);
     rc
+    }
 }
 
 #[no_mangle]
@@ -1557,6 +1696,58 @@ mod tests {
                 RS_CRYPTO_OK
             );
             assert_eq!(rs_dec, plain);
+
+            let mut in_place = std::vec![0u8; payload_len + 1];
+            in_place[1..].copy_from_slice(&plain);
+            let mut in_place_tag = std::vec![0u8; tag_len];
+            let in_place_ptr = if payload_len == 0 {
+                ptr::null_mut()
+            } else {
+                unsafe { in_place.as_mut_ptr().add(1) }
+            };
+            assert_eq!(
+                unsafe {
+                    rs_crypto_aes_ccm_encrypt(
+                        key.as_ptr(),
+                        nonce.as_ptr(),
+                        nonce_len,
+                        aad_ptr,
+                        aad_len,
+                        in_place_ptr,
+                        payload_len,
+                        in_place_ptr,
+                        in_place_tag.as_mut_ptr(),
+                        tag_len,
+                    )
+                },
+                RS_CRYPTO_OK
+            );
+            assert_eq!(&in_place[1..], rs_ct);
+            assert_eq!(in_place_tag, rs_tag);
+
+            let in_place_ptr = if payload_len == 0 {
+                ptr::null_mut()
+            } else {
+                unsafe { in_place.as_mut_ptr().add(1) }
+            };
+            assert_eq!(
+                unsafe {
+                    rs_crypto_aes_ccm_decrypt(
+                        key.as_ptr(),
+                        nonce.as_ptr(),
+                        nonce_len,
+                        aad_ptr,
+                        aad_len,
+                        in_place_ptr,
+                        payload_len,
+                        in_place_tag.as_ptr(),
+                        tag_len,
+                        in_place_ptr,
+                    )
+                },
+                RS_CRYPTO_OK
+            );
+            assert_eq!(&in_place[1..], plain);
         }
     }
 }
