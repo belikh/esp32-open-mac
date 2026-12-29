@@ -16,6 +16,7 @@ use rust_crate::ffi::{
     NUM_VIRTUAL_INTERFACES, RS_AMPDU_MAX_SUBFRAMES, RS_TX_FLAG_AMPDU, RS_TX_FLAG_HT40,
     RS_TX_FLAG_HW_ENCRYPT, RS_TX_FLAG_NO_ACK, RS_TX_FLAG_REPORT_STATUS,
 };
+use rust_crate::frame::{write_hw_ccmp_tx_frame, MacHeader};
 
 use crate::hwinit::{hal_mac_tsf_reset_openmac, hwinit};
 use crate::regs::*;
@@ -135,6 +136,7 @@ mod platform {
         pub fn heap_caps_free(ptr: *mut c_void);
 
         pub fn c_recycle_tx_smart_frame(frame: *mut rs_smart_frame_t);
+        pub fn rs_get_smart_frame(size_required: usize) -> *mut rs_smart_frame_t;
         pub fn c_post_tx_status(status: *const rs_tx_status_t);
         pub fn c_hand_rx_to_mac_stack(item: *mut dma_list_item);
         pub fn c_mac_task();
@@ -602,6 +604,9 @@ pub mod platform {
     pub unsafe fn c_recycle_tx_smart_frame(frame: *mut rs_smart_frame_t) {
         HOST_MOCK.lock().unwrap().recycled_frames.push(frame as usize);
     }
+    pub unsafe fn rs_get_smart_frame(_size_required: usize) -> *mut rs_smart_frame_t {
+        ptr::null_mut()
+    }
     pub unsafe fn c_post_tx_status(status: *const rs_tx_status_t) {
         if !status.is_null() {
             let s = &*status;
@@ -763,6 +768,93 @@ static S_AMPDU_STAGE: SyncCell<[[*mut u8; AMPDU_MAX_SUBFRAMES]; TX_SLOT_CNT]> =
     SyncCell::new([[ptr::null_mut(); AMPDU_MAX_SUBFRAMES]; TX_SLOT_CNT]);
 static S_AMPDU_STAGE_INITED: AtomicBool = AtomicBool::new(false);
 static S_TX_SLOTS_FULL_COUNT: AtomicU32 = AtomicU32::new(0);
+/// TX completion telemetry: count of successful (non-retry, ACKed)
+/// completions with a frame, plus accumulated/max arm-to-complete latency
+/// in microseconds. Distinct from `TX_COMPLETE_COUNT`, which also counts
+/// retry-exhausted completions.
+static TX_OK_COMPLETE_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Wrapping microsecond sum (the xtensa core has no `AtomicU64`); averages
+/// stay exact for runs well under the ~3 h wrap horizon, matching the
+/// `g_wifi_mac_time_delta_openmac` precedent.
+static TX_COMPLETE_LAT_SUM_US: AtomicU32 = AtomicU32::new(0);
+static TX_COMPLETE_LAT_MAX_US: AtomicU32 = AtomicU32::new(0);
+/// Count of `submit_tx_frames` rejections other than slot-full (validation,
+/// paused TX). Slot-full rejections are tracked by `S_TX_SLOTS_FULL_COUNT`.
+static TX_SUBMIT_FAIL_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Cumulative software-CCMP encrypt/decrypt timing noted by `rust_crate`
+/// (see `crypto::crypto_timing`). Accumulators live here because the
+/// rust_crate target core configuration does not expose `AtomicU64`.
+static CRYPTO_ENC_N: AtomicU32 = AtomicU32::new(0);
+/// Wrapping microsecond sum; see `TX_COMPLETE_LAT_SUM_US`.
+static CRYPTO_ENC_SUM_US: AtomicU32 = AtomicU32::new(0);
+static CRYPTO_DEC_N: AtomicU32 = AtomicU32::new(0);
+/// Wrapping microsecond sum; see `TX_COMPLETE_LAT_SUM_US`.
+static CRYPTO_DEC_SUM_US: AtomicU32 = AtomicU32::new(0);
+
+/// Notes one software-CCMP encrypt of `dt_us` microseconds (called from the
+/// rust_crate crypto wrapper).
+#[no_mangle]
+pub unsafe extern "C" fn openmac_crypto_note_enc(dt_us: i64) {
+    CRYPTO_ENC_N.fetch_add(1, Ordering::Relaxed);
+    CRYPTO_ENC_SUM_US.fetch_add(dt_us.max(0) as u32, Ordering::Relaxed);
+}
+
+/// Notes one software-CCMP decrypt of `dt_us` microseconds (called from the
+/// rust_crate crypto wrapper).
+#[no_mangle]
+pub unsafe extern "C" fn openmac_crypto_note_dec(dt_us: i64) {
+    CRYPTO_DEC_N.fetch_add(1, Ordering::Relaxed);
+    CRYPTO_DEC_SUM_US.fetch_add(dt_us.max(0) as u32, Ordering::Relaxed);
+}
+
+/// Reads the cumulative software-CCMP timing counters for the stats line.
+#[no_mangle]
+pub unsafe extern "C" fn openmac_crypto_stats(
+    enc_n: *mut u32,
+    enc_sum_us: *mut u32,
+    dec_n: *mut u32,
+    dec_sum_us: *mut u32,
+) {
+    if !enc_n.is_null() {
+        *enc_n = CRYPTO_ENC_N.load(Ordering::Relaxed);
+    }
+    if !enc_sum_us.is_null() {
+        *enc_sum_us = CRYPTO_ENC_SUM_US.load(Ordering::Relaxed);
+    }
+    if !dec_n.is_null() {
+        *dec_n = CRYPTO_DEC_N.load(Ordering::Relaxed);
+    }
+    if !dec_sum_us.is_null() {
+        *dec_sum_us = CRYPTO_DEC_SUM_US.load(Ordering::Relaxed);
+    }
+}
+
+/// Reads the TX pipeline telemetry counters for the periodic stats line.
+#[no_mangle]
+pub unsafe extern "C" fn openmac_hw_tx_stats(
+    complete_count: *mut u32,
+    lat_sum_us: *mut u32,
+    lat_max_us: *mut u32,
+    slots_full: *mut u32,
+    submit_fail: *mut u32,
+) {
+    if !complete_count.is_null() {
+        *complete_count = TX_OK_COMPLETE_COUNT.load(Ordering::Relaxed);
+    }
+    if !lat_sum_us.is_null() {
+        *lat_sum_us = TX_COMPLETE_LAT_SUM_US.load(Ordering::Relaxed);
+    }
+    if !lat_max_us.is_null() {
+        *lat_max_us = TX_COMPLETE_LAT_MAX_US.load(Ordering::Relaxed);
+    }
+    if !slots_full.is_null() {
+        *slots_full = S_TX_SLOTS_FULL_COUNT.load(Ordering::Relaxed);
+    }
+    if !submit_fail.is_null() {
+        *submit_fail = TX_SUBMIT_FAIL_COUNT.load(Ordering::Relaxed);
+    }
+}
 static S_TX_BA_RETRY_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
@@ -1287,6 +1379,210 @@ pub struct HwCryptoSlotProbe {
     pub rw_ok: bool,
     pub gcmp128_bits: u8,
     pub gcmp256_bits: u8,
+}
+
+/// Bench experiment (CLI `crypto hwtx`): program a test key into a hardware
+/// crypto key-table slot, arm the CCMP engine exactly the way the decoded
+/// ESP-IDF `wDev_Insert_KeyEntry` + `hal_crypto_enable(ifx, 4, flag)` path
+/// does (libpp.a disassembly), transmit one hardware-encrypted CCMP frame,
+/// then disarm the engine and clear the valid bit again.
+///
+/// Register sequence:
+/// - key-table entry at base+0xC00 (stride 0x28) + valid bit at base+0x14
+/// - ctrl0/ctrl1 |= 0x8000_0000 (bit 31) when `arm_ctrl31`
+/// - state10 (base+0x10) |= 0x003f_ffc0 (16-slot bitmap) when `arm_bitmap`
+/// - ctrl0/ctrl1 |= 0x0000_0200 (bit 9) when `feat_bit9`
+///
+/// The frame carries [`RS_TX_FLAG_HW_ENCRYPT`] and `slot`. A peer without the
+/// test key reports a MIC failure over a ciphertext payload when the S3 WDEV
+/// really encrypts (the AP's first-failure dump shows `mic!=0` plus a
+/// random-looking payload); an unarmed passthrough shows `mic=0` plus the
+/// plaintext payload. The engine is armed only for the ~10 ms the test frame
+/// needs to reach the air, so live software-CCMP traffic is not disturbed.
+///
+/// Bench-proven ESP32-S3 TX-crypto rules (Dec 2026):
+/// 1. No valid key in the table: protected frames transmit with the invalid
+///    PLCP key slot 0x1f (raw passthrough) — the normal software-encryption
+///    configuration.
+/// 2. A valid key present + protected frame + PLCP slot 0x1f: the hardware
+///    rejects the frame — normal traffic collapses to ~0 Mbps. Any experiment
+///    must clear the valid bit when done (this function does; `hwdisarm`
+///    clears the whole bitmap).
+/// 3. Valid key + valid PLCP slot + engine unarmed: raw passthrough
+///    (mic=0 + plaintext observed at the AP).
+/// 4. Valid key + valid PLCP slot + engine armed (ctrl bit 31 + state10
+///    bitmap, the decoded `hal_crypto_enable(ifx, 4, flag)` form): the frame
+///    never reaches the air (no completion, no ACK) with the key-table
+///    layout openmac programs — either the entry layout is incomplete
+///    (IDF's word1 carries slot/param-dependent fields beyond
+///    `mac_hi | cipher << 18`) or the S3 engine does not service TX at all.
+///    ESP-IDF's own net80211 software-encrypts TX (ccmp_encap), which is
+///    consistent with an RX-only hardware engine.
+#[no_mangle]
+pub unsafe extern "C" fn openmac_hw_crypto_tx_test(
+    slot: u8,
+    src_mac: *const u8,
+    dst_mac: *const u8,
+    key: *const u8,
+    pn: u32,
+    arm_ctrl31: bool,
+    arm_bitmap: bool,
+    feat_bit9: bool,
+    mode: u8,
+) -> bool {
+    if (slot as usize) >= HW_CRYPTO_MAX_SLOTS
+        || src_mac.is_null()
+        || dst_mac.is_null()
+        || ((mode != 0) && key.is_null())
+    {
+        return false;
+    }
+    let base = WIFI_CRYPTO_BASE_ADDR;
+    let slot_base = WIFI_CRYPTO_KEY_TABLE_BASE + (slot as u32) * WIFI_CRYPTO_KEY_SLOT_STRIDE;
+    let valid_addr = base + WIFI_CRYPTO_KEY_VALID_OFF;
+
+    S_HW_CRYPTO_MUX.enter();
+    hw_crypto_init_locked();
+
+    // mode 0: plain QoS data frame (no key, no engine arm, no protection) —
+    // exercises the direct-submit path alone.
+    // mode 1: Protected + CCMP header, no key programmed, no arm, no
+    // HW_ENCRYPT flag (key slot stays invalid 0x1f) — the unarmed-passthrough
+    // control.
+    // mode 2: key programmed + engine armed + HW_ENCRYPT flag with the key
+    // slot — the hardware-TX-encryption experiment.
+    if mode != 0 {
+        // Key-table entry, same layout as openmac_hw_crypto_set_key: w0 = MAC
+        // low, w1 = MAC high | CCMP cipher field << 18, w2..w4 = key material.
+        let mac_s = core::slice::from_raw_parts(src_mac, 6);
+        let key_s = core::slice::from_raw_parts(key, 16);
+        let mac_lo = (mac_s[0] as u32)
+            | ((mac_s[1] as u32) << 8)
+            | ((mac_s[2] as u32) << 16)
+            | ((mac_s[3] as u32) << 24);
+        let mac_hi = (mac_s[4] as u32) | ((mac_s[5] as u32) << 8);
+        mmio::write32(slot_base, mac_lo);
+        mmio::write32(
+            slot_base + 0x04,
+            mac_hi | (HW_CRYPTO_CIPHER_FIELD_CCMP_128 << 18),
+        );
+        for i in 0..4usize {
+            let b = i * 4;
+            mmio::write32(
+                slot_base + 0x08 + (i as u32) * 4,
+                (key_s[b] as u32)
+                    | ((key_s[b + 1] as u32) << 8)
+                    | ((key_s[b + 2] as u32) << 16)
+                    | ((key_s[b + 3] as u32) << 24),
+            );
+        }
+        mmio::set_bits32(valid_addr, 1u32 << slot);
+
+        // Arm the engine the way hal_crypto_enable(ifx, 4, flag) arms CCMP
+        // (mode 2 only; modes 0/1 leave the engine as initialised).
+        if mode == 2 {
+            if arm_ctrl31 {
+                mmio::set_bits32(base + 0x00, 0x8000_0000);
+                mmio::set_bits32(base + 0x04, 0x8000_0000);
+            }
+            if arm_bitmap {
+                mmio::set_bits32(base + 0x10, 0x003f_ffc0);
+            }
+            if feat_bit9 {
+                mmio::set_bits32(base + 0x00, 0x0000_0200);
+                mmio::set_bits32(base + 0x04, 0x0000_0200);
+            }
+        }
+    }
+    S_HW_CRYPTO_MUX.exit();
+
+    // STA -> AP QoS data frame (from_ds = 1). Modes 1/2 go through
+    // write_hw_ccmp_tx_frame, which forces Protected = 1, inserts the CCMP
+    // header and reserves 8 zero MIC bytes for the engine. The frame is
+    // written straight into a pool-allocated smart frame: the TX completion
+    // path recycles it through c_recycle_tx_smart_frame, which aborts on
+    // pointers outside the pool.
+    let smart = platform::rs_get_smart_frame(320);
+    if smart.is_null() {
+        return false;
+    }
+    let s = &mut *smart;
+    let src6: [u8; 6] = ptr::read_unaligned(src_mac as *const [u8; 6]);
+    let dst6: [u8; 6] = ptr::read_unaligned(dst_mac as *const [u8; 6]);
+    let plain = [0x41u8; 200];
+    let out = core::slice::from_raw_parts_mut(s.payload, s.payload_size);
+    let frame_len = if mode == 0 {
+        let hdr = MacHeader::data_3addr(Some(0), false, true, dst6, src6, dst6, 1);
+        let mut w = rust_crate::frame::BufWriter::new(out);
+        if hdr.write(&mut w).is_err() || w.write_bytes(&plain).is_err() {
+            return false;
+        }
+        w.written().len()
+    } else {
+        let hdr = MacHeader::data_3addr(Some(0), false, true, dst6, src6, dst6, 1);
+        match write_hw_ccmp_tx_frame(out, &hdr, pn as u64, 0, &plain) {
+            Ok(n) => n,
+            Err(_) => return false,
+        }
+    };
+    // Reserve the 4-byte hardware FCS exactly like populate_smart_frame:
+    // payload_length must include the FCS space or the peer's hardware drops
+    // the frame on the FCS check before any RX indication.
+    ptr::write_bytes(s.payload.add(frame_len), 0, 4);
+    s.payload_length = frame_len + 4;
+    s.rate = 0x1f;
+    s.flags = if mode == 2 { RS_TX_FLAG_HW_ENCRYPT as u8 } else { 0 };
+    s.crypto_key_slot = if mode == 2 { slot } else { 0 };
+    s.tid = 0;
+    s.tx_retries_limit = 3;
+    s.tx_ctx = ptr::null_mut();
+    let ok = transmit_80211_frame(smart);
+
+    if mode != 0 {
+        // Let the frame reach the air before disarming the engine, then make
+        // the experiment self-cleaning: a residual valid key bit makes the
+        // hardware reject every later protected frame whose PLCP key slot is
+        // the invalid 0x1f (bench-proven: normal software-encrypted traffic
+        // collapses to ~0 Mbps while a valid key sits in the table), so the
+        // valid bit must not outlive the test.
+        if mode == 2 {
+            platform::task_delay_ms(10);
+        }
+        S_HW_CRYPTO_MUX.enter();
+        if mode == 2 {
+            if arm_ctrl31 {
+                mmio::clear_bits32(base + 0x00, 0x8000_0000);
+                mmio::clear_bits32(base + 0x04, 0x8000_0000);
+            }
+            if arm_bitmap {
+                mmio::clear_bits32(base + 0x10, 0x003f_ffc0);
+            }
+            if feat_bit9 {
+                mmio::clear_bits32(base + 0x00, 0x0000_0200);
+                mmio::clear_bits32(base + 0x04, 0x0000_0200);
+            }
+        }
+        mmio::clear_bits32(valid_addr, 1u32 << slot);
+        S_HW_CRYPTO_MUX.exit();
+    }
+    ok
+}
+
+/// Disarms the CCMP engine and clears the whole key-valid bitmap (CLI
+/// `crypto hwdisarm`). Clearing the valid bitmap matters beyond tidiness:
+/// while any key slot is valid, the hardware rejects protected frames whose
+/// PLCP key slot is the invalid 0x1f, which collapses normal software-
+/// encrypted traffic to ~0 Mbps (bench-proven on ESP32-S3). Key-table
+/// entry bytes stay behind but are inert without their valid bit.
+#[no_mangle]
+pub unsafe extern "C" fn openmac_hw_crypto_disarm() {
+    let base = WIFI_CRYPTO_BASE_ADDR;
+    S_HW_CRYPTO_MUX.enter();
+    mmio::clear_bits32(base + 0x00, 0x8000_0000 | 0x0000_0200);
+    mmio::clear_bits32(base + 0x04, 0x8000_0000 | 0x0000_0200);
+    mmio::clear_bits32(base + 0x10, 0x003f_ffc0);
+    mmio::write32(base + 0x14, 0);
+    S_HW_CRYPTO_MUX.exit();
 }
 
 /// Non-destructively probes a hardware crypto key slot (`0..=31`).
@@ -2012,6 +2308,7 @@ unsafe fn submit_tx_frames(
     tx_ctx: *mut c_void,
 ) -> bool {
     if frames.is_null() || count == 0 || (count as usize) > AMPDU_MAX_SUBFRAMES {
+        TX_SUBMIT_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
         return false;
     }
 
@@ -2023,6 +2320,7 @@ unsafe fn submit_tx_frames(
             || (*f).payload_length > (*f).payload_size
             || (*f).payload_length > 4063
         {
+            TX_SUBMIT_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         assert_dma_internal_ptr((*f).payload);
@@ -2090,6 +2388,7 @@ unsafe fn submit_tx_frames(
         sl.last_tx_was_ampdu = false;
         sl.dma_desc_count = 0;
         TX_SLOTS_MUX.exit();
+        TX_SUBMIT_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
         if coex_req_evt != 0 {
             platform::coex_tx_complete(coex_req_evt);
         }
@@ -2504,6 +2803,14 @@ unsafe fn process_tx_complete_inner(allow_inline_pwctrl: bool) {
                         ack_failed = tx_failed;
                         snap = *sl;
                         had_frame = snap.frame_count > 0;
+                        // Telemetry: accumulate arm-to-complete latency for
+                        // successful (non-retry, ACKed) completions only.
+                        if !tx_failed && had_frame && snap.tx_start_us != 0 {
+                            let lat_us = (platform::time_us() - snap.tx_start_us).max(0) as u32;
+                            TX_OK_COMPLETE_COUNT.fetch_add(1, Ordering::Relaxed);
+                            TX_COMPLETE_LAT_SUM_US.fetch_add(lat_us, Ordering::Relaxed);
+                            TX_COMPLETE_LAT_MAX_US.fetch_max(lat_us, Ordering::Relaxed);
+                        }
                         sl.in_use = false;
                         sl.hw_armed = false;
                         sl.frame_count = 0;

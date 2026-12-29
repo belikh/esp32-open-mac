@@ -23,6 +23,36 @@ pub const CCMP_NONCE_LEN: usize = 13;
 pub const CCMP_MAX_PN: u64 = 0xFFFF_FFFF_FFFE;
 pub const SAE_KEY_LEN: usize = 32;
 
+/// Cumulative software-CCMP timing for the periodic stats lines (target
+/// builds only; host test builds are unaffected). The accumulators live in
+/// `openmac-hal` (`openmac_crypto_note_enc/dec`, `openmac_crypto_stats`)
+/// because this crate's target core configuration does not expose
+/// `AtomicU64`; the HAL resolves the symbols at final link, mirroring the
+/// `transmit_80211_frame` pattern.
+#[cfg(any(target_arch = "xtensa", target_os = "none"))]
+pub mod crypto_timing {
+    #[inline(always)]
+    pub unsafe fn now_us() -> i64 {
+        esp_timer_get_time()
+    }
+
+    #[inline(always)]
+    pub unsafe fn note_enc(dt_us: i64) {
+        openmac_crypto_note_enc(dt_us)
+    }
+
+    #[inline(always)]
+    pub unsafe fn note_dec(dt_us: i64) {
+        openmac_crypto_note_dec(dt_us)
+    }
+
+    extern "C" {
+        fn esp_timer_get_time() -> i64;
+        pub fn openmac_crypto_note_enc(dt_us: i64);
+        pub fn openmac_crypto_note_dec(dt_us: i64);
+    }
+}
+
 /// Allocates the next strictly-increasing 48-bit CCMP/BIP packet number,
 /// returning `None` if the counter has reached `CCMP_MAX_PN` to prevent nonce reuse.
 #[inline]
@@ -1198,7 +1228,27 @@ pub fn ccmp_decrypt_raw(
     }
 }
 
+/// Public CCMP-128 encrypt entry point; accumulates cumulative software
+/// timing on target builds (see [`crypto_timing`]).
 pub fn ccmp_encrypt_frame(
+    key: &Key16,
+    pn: u64,
+    key_id: u8,
+    hdr_bytes: &[u8],
+    plain: &[u8],
+    out_frame: &mut [u8],
+) -> Result<usize, CryptoError> {
+    #[cfg(any(target_arch = "xtensa", target_os = "none"))]
+    let t0 = unsafe { crypto_timing::now_us() };
+    let result = ccmp_encrypt_frame_impl(key, pn, key_id, hdr_bytes, plain, out_frame);
+    #[cfg(any(target_arch = "xtensa", target_os = "none"))]
+    unsafe {
+        crypto_timing::note_enc(crypto_timing::now_us() - t0);
+    }
+    result
+}
+
+fn ccmp_encrypt_frame_impl(
     key: &Key16,
     pn: u64,
     key_id: u8,
@@ -1257,7 +1307,25 @@ pub struct CcmpDecryptInfo {
     pub key_id: u8,
 }
 
+/// Public CCMP-128 decrypt entry point; accumulates cumulative software
+/// timing on target builds (see [`crypto_timing`]).
 pub fn ccmp_decrypt_frame(
+    key: &Key16,
+    replay: Option<&mut ReplayCounter>,
+    frame: &[u8],
+    plain_out: &mut [u8],
+) -> Result<CcmpDecryptInfo, CryptoError> {
+    #[cfg(any(target_arch = "xtensa", target_os = "none"))]
+    let t0 = unsafe { crypto_timing::now_us() };
+    let result = ccmp_decrypt_frame_impl(key, replay, frame, plain_out);
+    #[cfg(any(target_arch = "xtensa", target_os = "none"))]
+    unsafe {
+        crypto_timing::note_dec(crypto_timing::now_us() - t0);
+    }
+    result
+}
+
+fn ccmp_decrypt_frame_impl(
     key: &Key16,
     replay: Option<&mut ReplayCounter>,
     frame: &[u8],
@@ -2355,6 +2423,35 @@ mod tests {
             72
         );
         assert_eq!(long_dec, long_pt);
+    }
+
+    #[test]
+    fn bench_ccmp_encrypt_1460() {
+        let key = Key16::new([0x33; 16]);
+        let a1 = [0x02, 0, 0, 0, 0, 1];
+        let a2 = [0x02, 0, 0, 0, 0, 2];
+        let a3 = [0x02, 0, 0, 0, 0, 3];
+        let hdr = MacHeader::data_3addr(Some(2), true, false, a1, a2, a3, 1);
+        let mut hdr_buf = [0u8; 32];
+        let mut w = crate::frame::BufWriter::new(&mut hdr_buf);
+        hdr.write(&mut w).unwrap();
+        let hdr_slice = w.written();
+        let plain = vec![0xA5u8; 1460];
+        let mut enc = vec![0u8; 1600];
+        for _ in 0..10 {
+            ccmp_encrypt_frame(&key, 1, 0, hdr_slice, &plain, &mut enc).unwrap();
+        }
+        let n = 300u32;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            ccmp_encrypt_frame(&key, i as u64 + 1, 0, hdr_slice, &plain, &mut enc).unwrap();
+        }
+        let dt = t0.elapsed();
+        println!(
+            "BENCH ccmp_encrypt_frame 1460B: {:.1} us/frame, {} MB/s",
+            dt.as_micros() as f64 / n as f64,
+            (1460 * n as u64) as f64 / dt.as_secs_f64() / 1e6
+        );
     }
 
     #[test]

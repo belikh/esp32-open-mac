@@ -2703,6 +2703,122 @@ fn log_bad_rx_state(count: u32, rx_state: u8, sig_len: usize, fc0: u8, fc1: u8) 
 }
 
 #[inline(never)]
+/// Appends full TX-pipeline telemetry (target builds only): hardware
+/// arm-to-complete latency and slot pressure, software CCMP encrypt/decrypt
+/// cost, and the current MAC event queue depth. Used to localise the
+/// single-MPDU throughput ceiling (host builds emit nothing).
+#[cfg(any(target_arch = "xtensa", target_os = "none"))]
+unsafe fn write_tx_telemetry(line: &mut [u8; 512], p: &mut usize) {
+    extern "C" {
+        fn openmac_hw_tx_stats(
+            complete_count: *mut u32,
+            lat_sum_us: *mut u32,
+            lat_max_us: *mut u32,
+            slots_full: *mut u32,
+            submit_fail: *mut u32,
+        );
+        fn openmac_crypto_stats(
+            enc_n: *mut u32,
+            enc_sum_us: *mut u32,
+            dec_n: *mut u32,
+            dec_sum_us: *mut u32,
+        );
+    }
+    let mut n = 0u32;
+    let mut sum = 0u32;
+    let mut mx = 0u32;
+    let mut sf = 0u32;
+    let mut fail = 0u32;
+    openmac_hw_tx_stats(&mut n, &mut sum, &mut mx, &mut sf, &mut fail);
+    write_str(line, p, " slotsfull=");
+    write_u32_dec(line, p, sf);
+    write_str(line, p, " subfail=");
+    write_u32_dec(line, p, fail);
+    if n > 0 {
+        write_str(line, p, " cmpl_n=");
+        write_u32_dec(line, p, n);
+        write_str(line, p, " cmpl_avg=");
+        write_u32_dec(line, p, sum / n);
+        write_str(line, p, " cmpl_max=");
+        write_u32_dec(line, p, mx);
+    }
+    let mut en = 0u32;
+    let mut esum = 0u32;
+    let mut dn = 0u32;
+    let mut dsum = 0u32;
+    openmac_crypto_stats(&mut en, &mut esum, &mut dn, &mut dsum);
+    if en > 0 {
+        write_str(line, p, " enc_n=");
+        write_u32_dec(line, p, en);
+        write_str(line, p, " enc_avg=");
+        write_u32_dec(line, p, esum / en);
+    }
+    if dn > 0 {
+        write_str(line, p, " dec_n=");
+        write_u32_dec(line, p, dn);
+        write_str(line, p, " dec_avg=");
+        write_u32_dec(line, p, dsum / dn);
+    }
+    write_str(line, p, " evq=");
+    write_u32_dec(line, p, ffi::sys::rs_mac_event_queue_depth());
+}
+
+/// Compact telemetry for the already-long Mesh+AP second stats line:
+/// crypto cost, completion latency, and slot pressure only.
+#[cfg(any(target_arch = "xtensa", target_os = "none"))]
+unsafe fn write_tx_telemetry_compact(line: &mut [u8; 512], p: &mut usize) {
+    extern "C" {
+        fn openmac_hw_tx_stats(
+            complete_count: *mut u32,
+            lat_sum_us: *mut u32,
+            lat_max_us: *mut u32,
+            slots_full: *mut u32,
+            submit_fail: *mut u32,
+        );
+        fn openmac_crypto_stats(
+            enc_n: *mut u32,
+            enc_sum_us: *mut u32,
+            dec_n: *mut u32,
+            dec_sum_us: *mut u32,
+        );
+    }
+    let mut n = 0u32;
+    let mut sum = 0u32;
+    let mut mx = 0u32;
+    let mut sf = 0u32;
+    let mut fail = 0u32;
+    openmac_hw_tx_stats(&mut n, &mut sum, &mut mx, &mut sf, &mut fail);
+    if n > 0 {
+        write_str(line, p, " cmpl_avg=");
+        write_u32_dec(line, p, sum / n);
+        write_str(line, p, " cmpl_max=");
+        write_u32_dec(line, p, mx);
+    }
+    write_str(line, p, " slotsfull=");
+    write_u32_dec(line, p, sf);
+    write_str(line, p, " subfail=");
+    write_u32_dec(line, p, fail);
+    let mut en = 0u32;
+    let mut esum = 0u32;
+    let mut dn = 0u32;
+    let mut dsum = 0u32;
+    openmac_crypto_stats(&mut en, &mut esum, &mut dn, &mut dsum);
+    if en > 0 {
+        write_str(line, p, " enc_avg=");
+        write_u32_dec(line, p, esum / en);
+    }
+    if dn > 0 {
+        write_str(line, p, " dec_avg=");
+        write_u32_dec(line, p, dsum / dn);
+    }
+}
+
+#[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+unsafe fn write_tx_telemetry(_line: &mut [u8; 512], _p: &mut usize) {}
+
+#[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
+unsafe fn write_tx_telemetry_compact(_line: &mut [u8; 512], _p: &mut usize) {}
+
 fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
     let mut line = [0u8; 512];
     let mut p = 0usize;
@@ -2823,6 +2939,7 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                     write_str(&mut line, &mut p, " txq_drop=");
                     write_u32_dec(&mut line, &mut p, txq_drops);
                 }
+                unsafe { write_tx_telemetry_compact(&mut line, &mut p) };
             }
         }
         OperatingMode::Sta => {
@@ -2851,6 +2968,7 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                         write_u32_dec(&mut line, &mut p, (rssi as i32).unsigned_abs());
                     }
                 }
+                unsafe { write_tx_telemetry(&mut line, &mut p) };
             }
         }
         OperatingMode::Ap => {

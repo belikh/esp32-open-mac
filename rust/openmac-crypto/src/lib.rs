@@ -425,6 +425,7 @@ fn volatile_zeroize_u32(buf: &mut [u32]) {
 }
 
 #[inline]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 fn aes128_expand_key(key: &[u8; 16], rk: &mut [u32; 44]) {
     rk[0] = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
     rk[1] = u32::from_be_bytes([key[4], key[5], key[6], key[7]]);
@@ -449,41 +450,61 @@ fn aes128_expand_key(key: &[u8; 16], rk: &mut [u32; 44]) {
 }
 
 #[inline(always)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 fn aes128_encrypt_block(rk: &[u32; 44], input: &[u8; 16]) -> [u8; 16] {
     let mut s0 = u32::from_be_bytes([input[0], input[1], input[2], input[3]]) ^ rk[0];
     let mut s1 = u32::from_be_bytes([input[4], input[5], input[6], input[7]]) ^ rk[1];
     let mut s2 = u32::from_be_bytes([input[8], input[9], input[10], input[11]]) ^ rk[2];
     let mut s3 = u32::from_be_bytes([input[12], input[13], input[14], input[15]]) ^ rk[3];
 
-    let mut r = 1usize;
-    while r < 10 {
-        let k = r * 4;
-        let t0 = TE0[(s0 >> 24) as usize]
-            ^ TE1[((s1 >> 16) & 0xff) as usize]
-            ^ TE2[((s2 >> 8) & 0xff) as usize]
-            ^ TE3[(s3 & 0xff) as usize]
-            ^ rk[k];
-        let t1 = TE0[(s1 >> 24) as usize]
-            ^ TE1[((s2 >> 16) & 0xff) as usize]
-            ^ TE2[((s3 >> 8) & 0xff) as usize]
-            ^ TE3[(s0 & 0xff) as usize]
-            ^ rk[k + 1];
-        let t2 = TE0[(s2 >> 24) as usize]
-            ^ TE1[((s3 >> 16) & 0xff) as usize]
-            ^ TE2[((s0 >> 8) & 0xff) as usize]
-            ^ TE3[(s1 & 0xff) as usize]
-            ^ rk[k + 2];
-        let t3 = TE0[(s3 >> 24) as usize]
-            ^ TE1[((s0 >> 16) & 0xff) as usize]
-            ^ TE2[((s1 >> 8) & 0xff) as usize]
-            ^ TE3[(s2 & 0xff) as usize]
-            ^ rk[k + 3];
-        s0 = t0;
-        s1 = t1;
-        s2 = t2;
-        s3 = t3;
-        r += 1;
+    // Rounds 1-9 unrolled with unchecked T-table indexing: every index is
+    // masked to 8 bits, so the bounds check is provably dead weight on the
+    // in-order xtensa core.
+    macro_rules! aes_round {
+        ($k:expr) => {{
+            let t0 = unsafe {
+                *TE0.get_unchecked((s0 >> 24) as usize)
+                    ^ *TE1.get_unchecked(((s1 >> 16) & 0xff) as usize)
+                    ^ *TE2.get_unchecked(((s2 >> 8) & 0xff) as usize)
+                    ^ *TE3.get_unchecked((s3 & 0xff) as usize)
+                    ^ rk[$k]
+            };
+            let t1 = unsafe {
+                *TE0.get_unchecked((s1 >> 24) as usize)
+                    ^ *TE1.get_unchecked(((s2 >> 16) & 0xff) as usize)
+                    ^ *TE2.get_unchecked(((s3 >> 8) & 0xff) as usize)
+                    ^ *TE3.get_unchecked((s0 & 0xff) as usize)
+                    ^ rk[$k + 1]
+            };
+            let t2 = unsafe {
+                *TE0.get_unchecked((s2 >> 24) as usize)
+                    ^ *TE1.get_unchecked(((s3 >> 16) & 0xff) as usize)
+                    ^ *TE2.get_unchecked(((s0 >> 8) & 0xff) as usize)
+                    ^ *TE3.get_unchecked((s1 & 0xff) as usize)
+                    ^ rk[$k + 2]
+            };
+            let t3 = unsafe {
+                *TE0.get_unchecked((s3 >> 24) as usize)
+                    ^ *TE1.get_unchecked(((s0 >> 16) & 0xff) as usize)
+                    ^ *TE2.get_unchecked(((s1 >> 8) & 0xff) as usize)
+                    ^ *TE3.get_unchecked((s2 & 0xff) as usize)
+                    ^ rk[$k + 3]
+            };
+            s0 = t0;
+            s1 = t1;
+            s2 = t2;
+            s3 = t3;
+        }};
     }
+    aes_round!(4);
+    aes_round!(8);
+    aes_round!(12);
+    aes_round!(16);
+    aes_round!(20);
+    aes_round!(24);
+    aes_round!(28);
+    aes_round!(32);
+    aes_round!(36);
 
     let o0 = (((AES_SBOX[(s0 >> 24) as usize] as u32) << 24)
         | ((AES_SBOX[((s1 >> 16) & 0xff) as usize] as u32) << 16)
@@ -532,6 +553,7 @@ fn ccm_validate_params(nonce_len: usize, tag_len: usize, msg_len: usize) -> Opti
 }
 
 #[inline]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 fn ccm_init_mac_and_s0(
     rk: &[u32; 44],
     nonce: &[u8],
@@ -603,7 +625,14 @@ fn ccm_init_mac_and_s0(
     mac
 }
 
+/// 16-byte stack buffer with u32 alignment so the CCM payload loops can XOR
+/// state as words instead of bytes (byte-position preserving on any
+/// endianness, because both operands and the result share one interpretation).
+#[repr(C, align(4))]
+struct Aligned16([u8; 16]);
+
 #[inline(always)]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 fn ccm_inc_counter(ctr_blk: &mut [u8; 16], l: usize) {
     for idx in (16 - l..16).rev() {
         let (v, carry) = ctr_blk[idx].overflowing_add(1);
@@ -615,6 +644,7 @@ fn ccm_inc_counter(ctr_blk: &mut [u8; 16], l: usize) {
 }
 
 #[no_mangle]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 pub unsafe extern "C" fn rs_crypto_aes_ccm_encrypt(
     key: *const u8,
     nonce: *const u8,
@@ -652,41 +682,69 @@ pub unsafe extern "C" fn rs_crypto_aes_ccm_encrypt(
         &[]
     };
 
-    let mut ctr_blk = [0u8; 16];
+    let mut ctr_blk = Aligned16([0u8; 16]);
     let mut s0 = [0u8; 16];
-    let mut mac = ccm_init_mac_and_s0(&rk, nonce_slice, aad_slice, plain_len, tag_len, l, &mut ctr_blk, &mut s0);
+    let mut mac = Aligned16(ccm_init_mac_and_s0(
+        &rk,
+        nonce_slice,
+        aad_slice,
+        plain_len,
+        tag_len,
+        l,
+        &mut ctr_blk.0,
+        &mut s0,
+    ));
 
-    let mut ks = [0u8; 16];
-    let mut chunk_buf = [0u8; 16];
+    let mut ks = Aligned16([0u8; 16]);
+    let mut chunk_buf = Aligned16([0u8; 16]);
     let mut offset = 0usize;
-    while offset < plain_len {
-        let chunk_len = (plain_len - offset).min(16);
-        ptr::copy_nonoverlapping(plain.add(offset), chunk_buf.as_mut_ptr(), chunk_len);
-        ccm_inc_counter(&mut ctr_blk, l);
-        ks = aes128_encrypt_block(&rk, &ctr_blk);
-        for j in 0..chunk_len {
-            let p = chunk_buf[j];
-            mac[j] ^= p;
-            *cipher_out.add(offset + j) = p ^ ks[j];
+    // Full 16-byte blocks: stage the plaintext in an aligned stack buffer and
+    // XOR mac/keystream as words (four u32 ops instead of sixteen byte ops).
+    while offset + 16 <= plain_len {
+        ptr::copy_nonoverlapping(plain.add(offset), chunk_buf.0.as_mut_ptr(), 16);
+        ccm_inc_counter(&mut ctr_blk.0, l);
+        ks = Aligned16(aes128_encrypt_block(&rk, &ctr_blk.0));
+        let cw = &mut *(chunk_buf.0.as_mut_ptr() as *mut [u32; 4]);
+        let kw = &*(ks.0.as_ptr() as *const [u32; 4]);
+        let mw = &mut *(mac.0.as_mut_ptr() as *mut [u32; 4]);
+        for w in 0..4 {
+            let p = cw[w];
+            mw[w] ^= p;
+            cw[w] = p ^ kw[w];
         }
-        mac = aes128_encrypt_block(&rk, &mac);
-        offset += chunk_len;
+        ptr::copy_nonoverlapping(chunk_buf.0.as_ptr(), cipher_out.add(offset), 16);
+        mac = Aligned16(aes128_encrypt_block(&rk, &mac.0));
+        offset += 16;
+    }
+    // Final partial block (byte-wise, runs at most once).
+    if offset < plain_len {
+        let chunk_len = plain_len - offset;
+        ptr::copy_nonoverlapping(plain.add(offset), chunk_buf.0.as_mut_ptr(), chunk_len);
+        ccm_inc_counter(&mut ctr_blk.0, l);
+        ks = Aligned16(aes128_encrypt_block(&rk, &ctr_blk.0));
+        for j in 0..chunk_len {
+            let p = chunk_buf.0[j];
+            mac.0[j] ^= p;
+            *cipher_out.add(offset + j) = p ^ ks.0[j];
+        }
+        mac = Aligned16(aes128_encrypt_block(&rk, &mac.0));
     }
 
     for j in 0..tag_len {
-        *tag_out.add(j) = mac[j] ^ s0[j];
+        *tag_out.add(j) = mac.0[j] ^ s0[j];
     }
 
     volatile_zeroize_u32(&mut rk);
-    volatile_zeroize_u8(&mut mac);
+    volatile_zeroize_u8(&mut mac.0);
     volatile_zeroize_u8(&mut s0);
-    volatile_zeroize_u8(&mut ctr_blk);
-    volatile_zeroize_u8(&mut ks);
-    volatile_zeroize_u8(&mut chunk_buf);
+    volatile_zeroize_u8(&mut ctr_blk.0);
+    volatile_zeroize_u8(&mut ks.0);
+    volatile_zeroize_u8(&mut chunk_buf.0);
     RS_CRYPTO_OK
 }
 
 #[no_mangle]
+#[cfg_attr(target_arch = "xtensa", link_section = ".iram1.openmac")]
 pub unsafe extern "C" fn rs_crypto_aes_ccm_decrypt(
     key: *const u8,
     nonce: *const u8,
@@ -724,30 +782,56 @@ pub unsafe extern "C" fn rs_crypto_aes_ccm_decrypt(
         &[]
     };
 
-    let mut ctr_blk = [0u8; 16];
+    let mut ctr_blk = Aligned16([0u8; 16]);
     let mut s0 = [0u8; 16];
-    let mut mac = ccm_init_mac_and_s0(&rk, nonce_slice, aad_slice, cipher_len, tag_len, l, &mut ctr_blk, &mut s0);
+    let mut mac = Aligned16(ccm_init_mac_and_s0(
+        &rk,
+        nonce_slice,
+        aad_slice,
+        cipher_len,
+        tag_len,
+        l,
+        &mut ctr_blk.0,
+        &mut s0,
+    ));
 
-    let mut ks = [0u8; 16];
-    let mut chunk_buf = [0u8; 16];
+    let mut ks = Aligned16([0u8; 16]);
+    let mut chunk_buf = Aligned16([0u8; 16]);
     let mut offset = 0usize;
-    while offset < cipher_len {
-        let chunk_len = (cipher_len - offset).min(16);
-        ptr::copy_nonoverlapping(cipher.add(offset), chunk_buf.as_mut_ptr(), chunk_len);
-        ccm_inc_counter(&mut ctr_blk, l);
-        ks = aes128_encrypt_block(&rk, &ctr_blk);
+    // Full 16-byte blocks: word-wise XOR (see the encrypt loop).
+    while offset + 16 <= cipher_len {
+        ptr::copy_nonoverlapping(cipher.add(offset), chunk_buf.0.as_mut_ptr(), 16);
+        ccm_inc_counter(&mut ctr_blk.0, l);
+        ks = Aligned16(aes128_encrypt_block(&rk, &ctr_blk.0));
+        let cw = &mut *(chunk_buf.0.as_mut_ptr() as *mut [u32; 4]);
+        let kw = &*(ks.0.as_ptr() as *const [u32; 4]);
+        let mw = &mut *(mac.0.as_mut_ptr() as *mut [u32; 4]);
+        for w in 0..4 {
+            let p = cw[w] ^ kw[w];
+            cw[w] = p;
+            mw[w] ^= p;
+        }
+        ptr::copy_nonoverlapping(chunk_buf.0.as_ptr(), plain_out.add(offset), 16);
+        mac = Aligned16(aes128_encrypt_block(&rk, &mac.0));
+        offset += 16;
+    }
+    // Final partial block (byte-wise, runs at most once).
+    if offset < cipher_len {
+        let chunk_len = cipher_len - offset;
+        ptr::copy_nonoverlapping(cipher.add(offset), chunk_buf.0.as_mut_ptr(), chunk_len);
+        ccm_inc_counter(&mut ctr_blk.0, l);
+        ks = Aligned16(aes128_encrypt_block(&rk, &ctr_blk.0));
         for j in 0..chunk_len {
-            let p = chunk_buf[j] ^ ks[j];
-            mac[j] ^= p;
+            let p = chunk_buf.0[j] ^ ks.0[j];
+            mac.0[j] ^= p;
             *plain_out.add(offset + j) = p;
         }
-        mac = aes128_encrypt_block(&rk, &mac);
-        offset += chunk_len;
+        mac = Aligned16(aes128_encrypt_block(&rk, &mac.0));
     }
 
     let mut calc_tag = [0u8; 16];
     for j in 0..tag_len {
-        calc_tag[j] = mac[j] ^ s0[j];
+        calc_tag[j] = mac.0[j] ^ s0[j];
     }
 
     let mut diff: u8 = 0;
@@ -765,11 +849,11 @@ pub unsafe extern "C" fn rs_crypto_aes_ccm_decrypt(
     };
 
     volatile_zeroize_u32(&mut rk);
-    volatile_zeroize_u8(&mut mac);
+    volatile_zeroize_u8(&mut mac.0);
     volatile_zeroize_u8(&mut s0);
-    volatile_zeroize_u8(&mut ctr_blk);
-    volatile_zeroize_u8(&mut ks);
-    volatile_zeroize_u8(&mut chunk_buf);
+    volatile_zeroize_u8(&mut ctr_blk.0);
+    volatile_zeroize_u8(&mut ks.0);
+    volatile_zeroize_u8(&mut chunk_buf.0);
     volatile_zeroize_u8(&mut calc_tag);
     rc
 }

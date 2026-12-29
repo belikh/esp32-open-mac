@@ -654,7 +654,7 @@ pub mod device {
   csi rate <peer_ms> [global_ms] | filter probe|ht|all | beacon <ms> | probe [ht20|ht40] [n]\n\
   ota status | confirm\n\
   ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on|off|list\n\
-  crypto probe\n\
+  crypto probe | hwtx <slot> <pn> <mode> [feat9|noarm] | hwdisarm\n\
   sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0\n\
   sdr cap [n] [0|1|6] | spec [n] [0|1|6] | lte <mhz> | ctdo [apply] | vco\n\
   sdr probe regs | lanes | ctrl | coex | deep\n\
@@ -1480,8 +1480,66 @@ pub mod device {
                         );
                     }
                 }
+            } else if argc >= 4 && strcmp(argv[1], c"hwtx".as_ptr()) == 0 {
+                // crypto hwtx <slot> <pn> [feat9]
+                //
+                // Bench experiment for hardware TX encryption: programs a
+                // test key, arms the CCMP engine per the decoded IDF
+                // hal_crypto_enable(ifx, 4, flag) sequence, sends one
+                // hardware-encrypted frame, then disarms. Watch the AP peer
+                // for the MIC-failure dump: mic=0 + plaintext payload means
+                // passthrough; mic!=0 + random-looking payload means the
+                // S3 WDEV really encrypted.
+                let slot = atoi(argv[2]);
+                let pn = atoi(argv[3]);
+                let mode = if argc >= 5 { atoi(argv[4]) } else { 2 };
+                let feat9 = argc >= 6 && strcmp(argv[5], c"feat9".as_ptr()) == 0;
+                let noarm = argc >= 6 && strcmp(argv[5], c"noarm".as_ptr()) == 0;
+                if slot < 0 || slot > 24 || pn <= 0 || mode < 0 || mode > 2 {
+                    printf(
+                        c"usage: crypto hwtx <slot 0..24> <pn> <mode 0|1|2> [feat9|noarm]\n"
+                            .as_ptr(),
+                    );
+                } else {
+                    // Bench MACs: board 0's AP (14:c1:9f:cf:1f:09) is the
+                    // fixed destination; the source is this board's own STA
+                    // MAC so the AP client lookup matches.
+                    let mut src = [0u8; 6];
+                    let _ = esp_wifi_get_mac(bindings::wifi_interface_t_WIFI_IF_STA, src.as_mut_ptr());
+                    let dst: [u8; 6] = [0x14, 0xc1, 0x9f, 0xcf, 0x1f, 0x09];
+                    let key: [u8; 16] = [0x33; 16];
+                    let ok = openmac_hal::openmac_hw_crypto_tx_test(
+                        slot as u8,
+                        src.as_ptr(),
+                        dst.as_ptr(),
+                        key.as_ptr(),
+                        pn as u32,
+                        !noarm,
+                        !noarm,
+                        feat9,
+                        mode as u8,
+                    );
+                    printf(
+                        c"crypto hwtx slot=%d pn=%d mode=%d feat9=%d -> %d (src %02x:%02x:%02x:%02x:%02x:%02x)\n"
+                            .as_ptr(),
+                        slot as c_int,
+                        pn as c_int,
+                        mode as c_int,
+                        feat9 as c_int,
+                        ok as c_int,
+                        src[0] as c_uint,
+                        src[1] as c_uint,
+                        src[2] as c_uint,
+                        src[3] as c_uint,
+                        src[4] as c_uint,
+                        src[5] as c_uint,
+                    );
+                }
+            } else if argc >= 2 && strcmp(argv[1], c"hwdisarm".as_ptr()) == 0 {
+                openmac_hal::openmac_hw_crypto_disarm();
+                printf(c"crypto hwdisarm done\n".as_ptr());
             } else {
-                printf(c"usage: crypto probe\n".as_ptr());
+                printf(c"usage: crypto probe | hwtx <slot> <pn> [feat9] | hwdisarm\n".as_ptr());
             }
         } else if strcmp(argv[0], c"sdr".as_ptr()) == 0 {
             cli_handle_sdr(argc, &argv);
