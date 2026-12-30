@@ -1106,6 +1106,38 @@ fn validate_channel_bw_raw(primary_channel: u8, bw_raw: u32) -> Option<rs_chan_b
     }
 }
 
+/// Maps `(primary_channel, bw)` to the `(rf_channel, phy_bw)` arguments
+/// expected by the target PHY channel switch entry point:
+/// - ESP32-S3 (`chip_v7_set_chan`, matching `chm_set_current_channel` ->
+///   `set_chanfreq` in `esp32s3/libnet80211.a` and ROM `rom_bb_bss_cbw40`):
+///   `RS_BW_20` -> `(primary_channel, 0)`,
+///   `RS_BW_40_ABOVE` -> `(primary_channel + 2, 2)` (`+10 MHz` centre, 40 MHz lower primary),
+///   `RS_BW_40_BELOW` -> `(primary_channel - 2, 3)` (`-10 MHz` centre, 40 MHz upper primary).
+/// - Classic ESP32 (`chip_v7_set_chan_nomac`):
+///   `RS_BW_20` -> `(primary_channel, 0)`,
+///   `RS_BW_40_ABOVE` -> `(primary_channel, 1)`,
+///   `RS_BW_40_BELOW` -> `(primary_channel, 0xff)` (`-1i8`).
+#[inline(always)]
+pub const fn phy_chan_and_bw_for_target(
+    is_esp32s3: bool,
+    primary_channel: u8,
+    bw: rs_chan_bw_t,
+) -> (u8, u8) {
+    if is_esp32s3 {
+        match bw {
+            rs_chan_bw_t::RS_BW_40_ABOVE => (primary_channel.saturating_add(2), 2),
+            rs_chan_bw_t::RS_BW_40_BELOW => (primary_channel.saturating_sub(2), 3),
+            _ => (primary_channel, 0),
+        }
+    } else {
+        match bw {
+            rs_chan_bw_t::RS_BW_40_ABOVE => (primary_channel, 1),
+            rs_chan_bw_t::RS_BW_40_BELOW => (primary_channel, 0xff),
+            _ => (primary_channel, 0),
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn openmac_hw_change_channel_ex(primary_channel: u8, bw: u32) {
     let Some(bw) = validate_channel_bw_raw(primary_channel, bw) else {
@@ -2626,35 +2658,40 @@ pub unsafe fn change_channel_to_ex(primary_channel: u8, bw: rs_chan_bw_t) {
         return;
     }
 
-    let phy_bw: u8 = match bw {
-        rs_chan_bw_t::RS_BW_40_ABOVE => 1,
-        rs_chan_bw_t::RS_BW_40_BELOW => 0xff,
-        _ => 0,
-    };
+    let (phy_chan, phy_bw) = phy_chan_and_bw_for_target(IS_ESP32S3, primary_channel, bw);
 
     S_TX_PAUSED.store(true, Ordering::Release);
     quiesce_tx_slots_for_channel_switch();
 
     deinit_mac();
 
-    if !S_HT40_CTRL_SAVED.load(Ordering::Relaxed) {
-        S_HT40_CTRL_DEFAULT.store(
-            mmio::read32(WIFI_MAC_HT40_CTRL) | WIFI_MAC_HT_MODE_BIT,
-            Ordering::Relaxed,
-        );
-        S_HT40_CTRL_SAVED.store(true, Ordering::Relaxed);
+    if !IS_ESP32S3 {
+        // Classic ESP32 calls `chip_v7_set_chan_nomac` (skipping ROM MAC offset).
+        // On ESP32-S3, `chip_v7_set_chan` invokes ROM `rom_mac_tx_chan_offset` on
+        // `0x6003_3400`, whereas `0x6003_32b8` sits inside RX BA slot 1 (`0x6003_3298..0x6003_32bc`).
+        if !S_HT40_CTRL_SAVED.load(Ordering::Relaxed) {
+            S_HT40_CTRL_DEFAULT.store(
+                mmio::read32(WIFI_MAC_HT40_CTRL) | WIFI_MAC_HT_MODE_BIT,
+                Ordering::Relaxed,
+            );
+            S_HT40_CTRL_SAVED.store(true, Ordering::Relaxed);
+        }
+        let def = S_HT40_CTRL_DEFAULT.load(Ordering::Relaxed);
+        let ht40_val = match bw {
+            rs_chan_bw_t::RS_BW_20 => def,
+            rs_chan_bw_t::RS_BW_40_ABOVE => {
+                (def | WIFI_MAC_HT40_EN_BIT) & !WIFI_MAC_HT40_SEC_BELOW_BIT
+            }
+            rs_chan_bw_t::RS_BW_40_BELOW => {
+                def | WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT
+            }
+            #[allow(unreachable_patterns)]
+            _ => def,
+        };
+        mmio::write32(WIFI_MAC_HT40_CTRL, ht40_val);
     }
-    let def = S_HT40_CTRL_DEFAULT.load(Ordering::Relaxed);
-    let ht40_val = match bw {
-        rs_chan_bw_t::RS_BW_20 => def,
-        rs_chan_bw_t::RS_BW_40_ABOVE => (def | WIFI_MAC_HT40_EN_BIT) & !WIFI_MAC_HT40_SEC_BELOW_BIT,
-        rs_chan_bw_t::RS_BW_40_BELOW => def | WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT,
-        #[allow(unreachable_patterns)]
-        _ => def,
-    };
-    mmio::write32(WIFI_MAC_HT40_CTRL, ht40_val);
 
-    platform::phy_set_chan_and_agc(primary_channel, phy_bw, init_mac);
+    platform::phy_set_chan_and_agc(phy_chan, phy_bw, init_mac);
 
     S_BA_RX_MUX.enter();
     sync_hw_ba_rx_agg_ctrl_locked();
@@ -3634,12 +3671,8 @@ pub unsafe fn check_rx_idle_watchdog(now_us: i64) -> bool {
     {
         let ch = S_CURRENT_CHANNEL.load(Ordering::Relaxed).clamp(1, 13);
         let bw = bw_from_u8(S_CURRENT_BW.load(Ordering::Relaxed));
-        let phy_bw: u8 = match bw {
-            rs_chan_bw_t::RS_BW_40_ABOVE => 1,
-            rs_chan_bw_t::RS_BW_40_BELOW => 0xff,
-            _ => 0,
-        };
-        platform::phy_set_chan_and_agc(ch, phy_bw, init_mac);
+        let (phy_chan, phy_bw) = phy_chan_and_bw_for_target(IS_ESP32S3, ch, bw);
+        platform::phy_set_chan_and_agc(phy_chan, phy_bw, init_mac);
     }
     #[cfg(not(any(target_arch = "xtensa", target_os = "none")))]
     {

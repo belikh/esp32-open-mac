@@ -56,7 +56,7 @@ fn test_channel_and_bw_bounds() {
         assert_eq!(first.content.change_channel.channel, 1);
         while host_test::pop_event_queue().is_some() {}
 
-        // Direct change_channel_to_ex mapping: RS_BW_40_BELOW -> 0xff (-1)
+        // Direct change_channel_to_ex mapping (ESP32-S3 vs classic ESP32):
         change_channel_to_ex(6, rs_chan_bw_t::RS_BW_20);
         {
             let st = HOST_MOCK.lock().unwrap();
@@ -64,42 +64,90 @@ fn test_channel_and_bw_bounds() {
             assert_eq!(st.phy_last_chan, 6);
             assert_eq!(st.phy_last_bw, 0x00);
         }
-        assert_eq!(
-            mmio::read32(WIFI_MAC_HT40_CTRL)
-                & (WIFI_MAC_HT_MODE_BIT | WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT),
-            WIFI_MAC_HT_MODE_BIT
-        );
+        if openmac_idf_sys::IS_ESP32S3 {
+            // ESP32-S3 must not touch 0x6003_32b8 (overlaps RX BA agreement slot 1).
+            assert_eq!(mmio::read32(WIFI_MAC_HT40_CTRL), 0);
+        } else {
+            assert_eq!(
+                mmio::read32(WIFI_MAC_HT40_CTRL)
+                    & (WIFI_MAC_HT_MODE_BIT | WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT),
+                WIFI_MAC_HT_MODE_BIT
+            );
+        }
 
         change_channel_to_ex(9, rs_chan_bw_t::RS_BW_40_ABOVE);
         {
             let st = HOST_MOCK.lock().unwrap();
-            assert_eq!(st.phy_last_chan, 9);
-            assert_eq!(st.phy_last_bw, 0x01);
+            if openmac_idf_sys::IS_ESP32S3 {
+                assert_eq!(st.phy_last_chan, 11);
+                assert_eq!(st.phy_last_bw, 0x02);
+            } else {
+                assert_eq!(st.phy_last_chan, 9);
+                assert_eq!(st.phy_last_bw, 0x01);
+            }
         }
-        assert_eq!(
-            mmio::read32(WIFI_MAC_HT40_CTRL) & (WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT),
-            WIFI_MAC_HT40_EN_BIT
-        );
+        if openmac_idf_sys::IS_ESP32S3 {
+            assert_eq!(mmio::read32(WIFI_MAC_HT40_CTRL), 0);
+        } else {
+            assert_eq!(
+                mmio::read32(WIFI_MAC_HT40_CTRL)
+                    & (WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT),
+                WIFI_MAC_HT40_EN_BIT
+            );
+        }
 
         change_channel_to_ex(5, rs_chan_bw_t::RS_BW_40_BELOW);
         {
             let st = HOST_MOCK.lock().unwrap();
-            assert_eq!(st.phy_last_chan, 5);
-            assert_eq!(st.phy_last_bw, 0xff);
+            if openmac_idf_sys::IS_ESP32S3 {
+                assert_eq!(st.phy_last_chan, 3);
+                assert_eq!(st.phy_last_bw, 0x03);
+            } else {
+                assert_eq!(st.phy_last_chan, 5);
+                assert_eq!(st.phy_last_bw, 0xff);
+            }
             assert_eq!(st.coex_last_chan, 5);
             assert!(st.agc_disable_calls >= 3 && st.agc_enable_calls >= 3);
         }
-        assert_eq!(
-            mmio::read32(WIFI_MAC_HT40_CTRL) & (WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT),
-            WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT
-        );
+        if openmac_idf_sys::IS_ESP32S3 {
+            assert_eq!(mmio::read32(WIFI_MAC_HT40_CTRL), 0);
+        } else {
+            assert_eq!(
+                mmio::read32(WIFI_MAC_HT40_CTRL)
+                    & (WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT),
+                WIFI_MAC_HT40_EN_BIT | WIFI_MAC_HT40_SEC_BELOW_BIT
+            );
+        }
 
         change_channel_to_ex(13, rs_chan_bw_t::RS_BW_40_BELOW);
         {
             let st = HOST_MOCK.lock().unwrap();
-            assert_eq!(st.phy_last_chan, 13);
-            assert_eq!(st.phy_last_bw, 0xff);
+            if openmac_idf_sys::IS_ESP32S3 {
+                assert_eq!(st.phy_last_chan, 11);
+                assert_eq!(st.phy_last_bw, 0x03);
+            } else {
+                assert_eq!(st.phy_last_chan, 13);
+                assert_eq!(st.phy_last_bw, 0xff);
+            }
         }
+
+        // ESP32-S3 `chip_v7_set_chan` centre-channel and `rom_bb_bss_cbw40` `phy_bw` mapping:
+        assert_eq!(
+            phy_chan_and_bw_for_target(true, 11, rs_chan_bw_t::RS_BW_20),
+            (11, 0)
+        );
+        assert_eq!(
+            phy_chan_and_bw_for_target(true, 6, rs_chan_bw_t::RS_BW_40_ABOVE),
+            (8, 2)
+        );
+        assert_eq!(
+            phy_chan_and_bw_for_target(true, 11, rs_chan_bw_t::RS_BW_40_BELOW),
+            (9, 3)
+        );
+        assert_eq!(
+            phy_chan_and_bw_for_target(false, 11, rs_chan_bw_t::RS_BW_40_BELOW),
+            (11, 0xff)
+        );
     }
 }
 
