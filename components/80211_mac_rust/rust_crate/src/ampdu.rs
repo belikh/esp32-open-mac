@@ -19,23 +19,26 @@ pub const MAX_BA_SESSIONS: usize = 4;
 #[cfg(not(openmac_target_esp32))]
 pub const MAX_BA_SESSIONS: usize = 8;
 
-/// Maximum supported Block Ack reordering window size (8 MPDUs).
-#[cfg(openmac_target_esp32)]
-pub const MAX_BA_WIN_SIZE: usize = 8;
-#[cfg(not(openmac_target_esp32))]
+/// Maximum supported Block Ack reordering window size (32 MPDUs on ESP32-S3, 8 on ESP32).
+#[cfg(openmac_target_esp32s3)]
+pub const MAX_BA_WIN_SIZE: usize = 32;
+#[cfg(not(openmac_target_esp32s3))]
 pub const MAX_BA_WIN_SIZE: usize = 8;
 
 /// Default Block Ack window size negotiated when none is specified.
-pub const DEFAULT_BA_WIN_SIZE: u8 = 8;
+pub const DEFAULT_BA_WIN_SIZE: u8 = MAX_BA_WIN_SIZE as u8;
+
+/// Hardware RX Block Ack scoreboard window size programmed on ESP32-S3 resync (`ic_reset_rx_ba`).
+pub const HW_BA_RX_SCOREBOARD_WIN_SIZE: u8 = 64;
 
 /// Maximum 802.11 MPDU/MSDU frame length buffered in TX/RX A-MPDU pools.
 pub const MAX_AMPDU_FRAME_LEN: usize = 1600;
 
 /// Total shared RX reordering buffer slots across active RX BA sessions.
-#[cfg(openmac_target_esp32)]
+#[cfg(openmac_target_esp32s3)]
+pub const RX_REORDER_POOL_SIZE: usize = 32;
+#[cfg(not(openmac_target_esp32s3))]
 pub const RX_REORDER_POOL_SIZE: usize = 8;
-#[cfg(not(openmac_target_esp32))]
-pub const RX_REORDER_POOL_SIZE: usize = 12;
 
 /// Maximum concurrent `(peer_mac, tid)` TX A-MPDU batch queues.
 #[cfg(openmac_target_esp32)]
@@ -816,6 +819,7 @@ struct RxBaSession {
     peer_mac: MacAddr,
     tid: u8,
     state: RxBaState,
+    hw_resync_pending: bool,
     timeout_tu: u16,
     last_activity_us: i64,
     reorder: RxReorderBuffer,
@@ -828,6 +832,7 @@ impl RxBaSession {
             peer_mac: ZERO_MAC,
             tid: 0,
             state: RxBaState::Idle,
+            hw_resync_pending: false,
             timeout_tu: 0,
             last_activity_us: 0,
             reorder: RxReorderBuffer::empty(),
@@ -1206,6 +1211,7 @@ impl BaSessionTable {
         // Release any previous reorder slots if peer is re-establishing the session.
         self.rx_sessions[idx].reorder.clear(&mut self.rx_pool);
         self.rx_sessions[idx].state = RxBaState::Established;
+        self.rx_sessions[idx].hw_resync_pending = false;
         self.rx_sessions[idx].timeout_tu = timeout_tu;
         self.rx_sessions[idx].last_activity_us = now_us;
         self.rx_sessions[idx].reorder = RxReorderBuffer::new(ssn & SEQ_MASK, win_size);
@@ -1379,12 +1385,16 @@ impl BaSessionTable {
             return None;
         }
         self.rx_sessions[idx].last_activity_us = now_us;
+        let prev_win = self.rx_sessions[idx].reorder.win_start();
         let (ba_ssn, bitmap, delivered) = self.rx_sessions[idx].reorder.process_bar(
             &mut self.rx_pool,
             bar_ssn,
             now_us,
             deliver,
         );
+        if self.rx_sessions[idx].reorder.win_start() != prev_win {
+            self.rx_sessions[idx].hw_resync_pending = true;
+        }
         Some((
             BlockAckParams {
                 peer_mac: *peer_mac,
@@ -1394,6 +1404,79 @@ impl BaSessionTable {
             },
             delivered,
         ))
+    }
+
+    /// Queues pending Compressed BAR targets in `ampdu_tx` for every `Established`
+    /// TX Block Ack session with `peer_mac` (e.g. after hardware retry exhaustion
+    /// drops an A-MPDU batch over the air).
+    pub fn record_pending_bars_for_established_tx(
+        &self,
+        peer_mac: &MacAddr,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) {
+        let mut i = 0;
+        while i < MAX_BA_SESSIONS {
+            if self.tx_sessions[i].active
+                && self.tx_sessions[i].state == TxBaState::Established
+                && self.tx_sessions[i].peer_mac == *peer_mac
+            {
+                ampdu_tx.record_pending_bar(*peer_mac, self.tx_sessions[i].tid);
+            }
+            i += 1;
+        }
+    }
+
+    /// Invokes `f(tid, new_win_start)` for each established RX BA session of `peer_mac`
+    /// whose `win_start` advanced via gap ageing (`flush_aged`) or `BAR` (`handle_bar`),
+    /// clearing the pending hardware scoreboard resync flag.
+    pub fn drain_peer_rx_hw_resync<F: FnMut(u8, u16)>(&mut self, peer_mac: &MacAddr, mut f: F) {
+        let mut i = 0;
+        while i < MAX_BA_SESSIONS {
+            if self.rx_sessions[i].active
+                && self.rx_sessions[i].state == RxBaState::Established
+                && self.rx_sessions[i].hw_resync_pending
+                && self.rx_sessions[i].peer_mac == *peer_mac
+            {
+                self.rx_sessions[i].hw_resync_pending = false;
+                f(
+                    self.rx_sessions[i].tid,
+                    self.rx_sessions[i].reorder.win_start(),
+                );
+            }
+            i += 1;
+        }
+    }
+
+    /// Clears pending hardware RX BA scoreboard resync flags for `peer_mac`
+    /// when hardware RX BA offload is disabled (`ampdu_rx_hw == false`).
+    pub fn clear_peer_rx_hw_resync(&mut self, peer_mac: &MacAddr) {
+        let mut i = 0;
+        while i < MAX_BA_SESSIONS {
+            if self.rx_sessions[i].active && self.rx_sessions[i].peer_mac == *peer_mac {
+                self.rx_sessions[i].hw_resync_pending = false;
+            }
+            i += 1;
+        }
+    }
+
+    /// Invokes `f(peer_mac, tid, new_win_start)` for every established RX BA session
+    /// with a pending hardware scoreboard resync, clearing each flag.
+    pub fn drain_all_rx_hw_resync<F: FnMut(MacAddr, u8, u16)>(&mut self, mut f: F) {
+        let mut i = 0;
+        while i < MAX_BA_SESSIONS {
+            if self.rx_sessions[i].active
+                && self.rx_sessions[i].state == RxBaState::Established
+                && self.rx_sessions[i].hw_resync_pending
+            {
+                self.rx_sessions[i].hw_resync_pending = false;
+                f(
+                    self.rx_sessions[i].peer_mac,
+                    self.rx_sessions[i].tid,
+                    self.rx_sessions[i].reorder.win_start(),
+                );
+            }
+            i += 1;
+        }
     }
 
     /// Periodic tick advancing aged RX reorder gaps, expiring stale BA sessions,
@@ -1417,6 +1500,7 @@ impl BaSessionTable {
             if self.rx_sessions[i].active && self.rx_sessions[i].state == RxBaState::Established {
                 let peer = self.rx_sessions[i].peer_mac;
                 let tid = self.rx_sessions[i].tid;
+                let prev_win = self.rx_sessions[i].reorder.win_start();
 
                 let delivered = self.rx_sessions[i].reorder.flush_aged(
                     &mut self.rx_pool,
@@ -1424,6 +1508,9 @@ impl BaSessionTable {
                     reorder_timeout,
                     |seq, payload| on_deliver(&peer, tid, seq, payload),
                 );
+                if self.rx_sessions[i].reorder.win_start() != prev_win {
+                    self.rx_sessions[i].hw_resync_pending = true;
+                }
                 total_delivered += delivered;
 
                 let tu = self.rx_sessions[i].timeout_tu;
@@ -1617,7 +1704,7 @@ impl TxAmpduCollector {
         Some(target)
     }
 
-    fn record_pending_bar(&mut self, peer_mac: MacAddr, tid: u8) {
+    pub fn record_pending_bar(&mut self, peer_mac: MacAddr, tid: u8) {
         let cnt = self.pending_bar_count as usize;
         let mut i = 0;
         while i < cnt {
@@ -2159,7 +2246,7 @@ mod tests {
         assert_eq!(ba.assign_tx_seq(&PEER_1, 0), 0);
 
         assert_eq!(ba.next_tx_seq(&PEER_1, 0), 1);
-        let req = ba.initiate_addba(PEER_1, 0, 16, 100, 10_000).unwrap();
+        let req = ba.initiate_addba(PEER_1, 0, 64, 100, 10_000).unwrap();
         assert_eq!(ba.tx_state(&PEER_1, 0), TxBaState::AddbaSent);
         assert_eq!(req.win_size, MAX_BA_WIN_SIZE as u8);
         assert_eq!(req.ssn, 1);
@@ -2686,5 +2773,61 @@ mod tests {
         assert_eq!(&out[..n], &[11, 13]);
         assert_eq!(ba.rx_win_start(&PEER_1, 0), Some(14));
         assert_eq!(ba.rx_pool_used(), 0);
+    }
+
+    #[test]
+    fn rx_hw_resync_flags_only_on_gap_ageing_or_bar_advancement() {
+        let mut ba = BaSessionTable::new();
+        ba.set_reorder_timeout_us(15_000);
+        ba.handle_addba_request(PEER_1, 0, 1, 50, DEFAULT_BA_WIN_SIZE, 0, 1_000);
+
+        #[cfg(openmac_target_esp32s3)]
+        {
+            assert_eq!(MAX_BA_WIN_SIZE, 32);
+            assert_eq!(RX_REORDER_POOL_SIZE, 32);
+            assert_eq!(DEFAULT_BA_WIN_SIZE, 32);
+        }
+
+        // In-order packet delivery advances win_start normally without requesting HW resync.
+        assert_eq!(
+            ba.receive_mpdu(&PEER_1, 0, 50, b"p50", 2_000, |_, _| {}),
+            ReorderOutcome::Delivered { count: 1 }
+        );
+        let mut resyncs = [(0u8, 0u16); 4];
+        let mut rn = 0usize;
+        ba.drain_peer_rx_hw_resync(&PEER_1, |tid, ssn| {
+            resyncs[rn] = (tid, ssn);
+            rn += 1;
+        });
+        assert_eq!(rn, 0, "in-order MPDU must not trigger HW RX BA resync");
+
+        // Non-advancing BAR (SSN <= win_start) must not trigger HW resync.
+        let _ = ba.handle_bar(&PEER_1, 0, 51, 2_500, |_, _| {});
+        ba.drain_peer_rx_hw_resync(&PEER_1, |tid, ssn| {
+            resyncs[rn] = (tid, ssn);
+            rn += 1;
+        });
+        assert_eq!(rn, 0, "non-advancing BAR must not trigger HW RX BA resync");
+
+        // Advancing BAR (SSN = 55 > 51) flags exactly one HW resync at new win_start = 55.
+        let _ = ba.handle_bar(&PEER_1, 0, 55, 3_000, |_, _| {});
+        ba.drain_peer_rx_hw_resync(&PEER_1, |tid, ssn| {
+            resyncs[rn] = (tid, ssn);
+            rn += 1;
+        });
+        assert_eq!(&resyncs[..rn], &[(0, 55)]);
+
+        // Gap at 55 with 56 buffered; ageing out after 15 ms flags HW resync at win_start = 57.
+        rn = 0;
+        assert_eq!(
+            ba.receive_mpdu(&PEER_1, 0, 56, b"p56", 4_000, |_, _| {}),
+            ReorderOutcome::Buffered
+        );
+        assert_eq!(ba.ampdu_tick(19_000, |_, _, _, _| {}, |_| {}), 1);
+        ba.drain_peer_rx_hw_resync(&PEER_1, |tid, ssn| {
+            resyncs[rn] = (tid, ssn);
+            rn += 1;
+        });
+        assert_eq!(&resyncs[..rn], &[(0, 57)]);
     }
 }

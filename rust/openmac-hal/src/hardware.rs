@@ -1021,6 +1021,14 @@ fn assert_dma_internal_ptr<T>(ptr: *const T) {
 // Hardware RX Block Ack table
 // ---------------------------------------------------------------------------
 
+/// ESP-IDF `ic_add_rx_ba` / `ic_reset_rx_ba` (`esp32s3/libnet80211.a`) always
+/// programs hardware RX BA slots with `hw_win = 64` (7-bit field `[19:13]` in
+/// `0x6003_3280`) and global `WIFI_MAC_BA_WIN_CFG` `max_win = 63` regardless of
+/// the software reorder buffer depth, so out-of-order concurrent A-MPDU TX
+/// slots never overrun the hardware scoreboard bitmap.
+const HW_BA_RX_HW_WIN_SIZE: u8 = 64;
+const HW_BA_RX_MAX_WIN_CFG: u32 = 63;
+
 unsafe fn hw_ba_rx_program_slot(
     slot: u8,
     peer_mac: *const u8,
@@ -1042,7 +1050,11 @@ unsafe fn hw_ba_rx_program_slot(
     let ssn_win = ((ssn as u32) & 0x0fff) | (((win_size as u32) & 0x7f) << 13);
     let ctrl = 0xc000_0005u32 | (((tid as u32) & 0x0f) << 12);
 
-    mmio::write32(base, mmio::read32(base) & 0x7fff_ffff);
+    // Write 0 to base+0x00 first (matching `hal_agreement_clr_rx_ba` in
+    // `esp32s3/libpp.a`) so updating an already-active `(peer_mac, tid)` slot
+    // clears both bit 31 and bit 30, forcing WDEV silicon to re-latch live
+    // `win_start` `[31:20]` from `ssn` `[11:0]` without disturbing other slots.
+    mmio::write32(base, 0);
     mmio::write32(base + 0x08, mac_lo);
     mmio::write32(base + 0x04, mac_hi);
     mmio::write32(base + 0x0c, ssn_win);
@@ -1777,17 +1789,21 @@ pub unsafe extern "C" fn openmac_hw_ba_rx_setup_vif(
     if stored {
         if let Some(slot) = hw_slot {
             if slot < HW_BA_RX_HW_SLOTS {
-                hw_ba_rx_program_slot(slot as u8, peer_mac, tid, ssn & 0x0fff, win_size, vif);
+                hw_ba_rx_program_slot(
+                    slot as u8,
+                    peer_mac,
+                    tid,
+                    ssn & 0x0fff,
+                    HW_BA_RX_HW_WIN_SIZE,
+                    vif,
+                );
             }
         }
         mmio::set_bits32(WIFI_MAC_RX_AGG_CTRL, 1 << 27);
-        let mut win_cfg = mmio::read32(WIFI_MAC_BA_WIN_CFG);
-        let max_win = if win_size > 63 { 63u32 } else { win_size as u32 };
-        let cur_win = (win_cfg >> 8) & 0x3f;
-        if max_win > cur_win {
-            win_cfg = (win_cfg & !(0x3f << 8)) | (max_win << 8);
-        }
-        mmio::write32(WIFI_MAC_BA_WIN_CFG, win_cfg | 126);
+        let win_cfg = (mmio::read32(WIFI_MAC_BA_WIN_CFG) & !(0x3f << 8))
+            | (HW_BA_RX_MAX_WIN_CFG << 8)
+            | 126;
+        mmio::write32(WIFI_MAC_BA_WIN_CFG, win_cfg);
     }
     S_BA_RX_MUX.exit();
 
@@ -1822,7 +1838,7 @@ unsafe fn sync_hw_ba_rx_agg_ctrl_locked() {
                     s.peer_mac.as_ptr(),
                     s.tid,
                     s.ssn & 0x0fff,
-                    s.win_size,
+                    HW_BA_RX_HW_WIN_SIZE,
                     s.if_idx & 0x03,
                 );
             } else {
@@ -1830,6 +1846,10 @@ unsafe fn sync_hw_ba_rx_agg_ctrl_locked() {
             }
         }
         mmio::set_bits32(WIFI_MAC_RX_AGG_CTRL, 1 << 27);
+        let win_cfg = (mmio::read32(WIFI_MAC_BA_WIN_CFG) & !(0x3f << 8))
+            | (HW_BA_RX_MAX_WIN_CFG << 8)
+            | 126;
+        mmio::write32(WIFI_MAC_BA_WIN_CFG, win_cfg);
     }
 }
 
@@ -1948,14 +1968,44 @@ unsafe fn is_high_priority_tx_frame(frame: &rs_smart_frame_t, count: u8, flags: 
     false
 }
 
+#[inline(always)]
+unsafe fn single_control_subtype(f0: &rs_smart_frame_t, count: usize) -> Option<u8> {
+    if count == 1 && !f0.payload.is_null() && f0.payload_length >= 2 {
+        let fc0 = *f0.payload;
+        if (fc0 & 0x0c) == 0x04 {
+            return Some((fc0 >> 4) & 0x0f);
+        }
+    }
+    None
+}
+
 unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
     let sl = &mut (*TX_SLOTS.get())[slot as usize];
     let count = sl.frame_count as usize;
     let mut rate = sl.rate;
+    let ctrl_stype = if count == 1 && !sl.frames[0].is_null() {
+        single_control_subtype(&*sl.frames[0], count)
+    } else {
+        None
+    };
+    if let Some(stype) = ctrl_stype {
+        sl.flags &= !(RS_TX_FLAG_AMPDU as u8);
+        match stype {
+            0x9 | 0xc | 0xd | 0xe | 0xf => {
+                sl.flags |= RS_TX_FLAG_NO_ACK as u8;
+                sl.retries_limit = 1;
+            }
+            0x8 | 0xa => {
+                sl.flags &= !(RS_TX_FLAG_NO_ACK as u8);
+            }
+            _ => {}
+        }
+    }
     let flags = sl.flags;
     let crypto_key_slot = sl.crypto_key_slot;
 
-    let mut is_ampdu = ((flags & (RS_TX_FLAG_AMPDU as u8)) != 0) || (count > 1);
+    let mut is_ampdu =
+        ctrl_stype.is_none() && (((flags & (RS_TX_FLAG_AMPDU as u8)) != 0) || (count > 1));
     if count == 1 && sl.retries_done > 0 && (flags & (RS_TX_FLAG_AMPDU as u8)) != 0 {
         is_ampdu = false;
     }
@@ -2120,12 +2170,21 @@ unsafe fn program_tx_slot_hw(slot: u32, backoff_slots: u32) {
         plcp_total_len = ampdu_len;
     }
 
-    let ack_wait_bit = if no_ack {
-        0
-    } else if is_ampdu {
-        MAC_TX_PLCP0_BA_WAIT_BIT
-    } else {
-        MAC_TX_PLCP0_ACK_WAIT_BIT
+    let ack_wait_bit = match ctrl_stype {
+        Some(0x9 | 0xc | 0xd | 0xe | 0xf) => 0,
+        // `ppFillAMPDUBar` + `mac_tx_set_plcp0` (`esp32s3/libpp.a`): Compressed BAR
+        // (`0x84`) sets `BA_WAIT` (`1 << 25`) while keeping `PLCP2` / `HT-SIG` non-AMPDU.
+        Some(0x8) => MAC_TX_PLCP0_BA_WAIT_BIT,
+        Some(0xa) => MAC_TX_PLCP0_ACK_WAIT_BIT,
+        _ => {
+            if no_ack {
+                0
+            } else if is_ampdu {
+                MAC_TX_PLCP0_BA_WAIT_BIT
+            } else {
+                MAC_TX_PLCP0_ACK_WAIT_BIT
+            }
+        }
     };
 
     mmio::write32(
@@ -2339,6 +2398,24 @@ unsafe fn submit_tx_frames(
     let f0 = &**frames;
     if f0.payload_length >= 10 {
         ptr::copy_nonoverlapping(f0.payload.add(4), peer_mac.as_mut_ptr(), 6);
+    }
+
+    let mut flags = flags;
+    if let Some(stype) = single_control_subtype(f0, count as usize) {
+        flags &= !(RS_TX_FLAG_AMPDU as u8);
+        match stype {
+            // BlockAck (0x94), CTS (0xc4), ACK (0xd4), CF-End / CF-End+CF-Ack (0xe4/0xf4)
+            // never elicit an ACK/BA response; force NO_ACK and single attempt.
+            0x9 | 0xc | 0xd | 0xe | 0xf => {
+                flags |= RS_TX_FLAG_NO_ACK as u8;
+                retries_limit = 1;
+            }
+            // BAR (0x84) awaits SIFS BlockAck (`BA_WAIT`); PS-Poll (0xa4) awaits ACK (`ACK_WAIT`).
+            0x8 | 0xa => {
+                flags &= !(RS_TX_FLAG_NO_ACK as u8);
+            }
+            _ => {}
+        }
     }
 
     let high_prio = is_high_priority_tx_frame(f0, count, flags);
@@ -2579,6 +2656,10 @@ pub unsafe fn change_channel_to_ex(primary_channel: u8, bw: rs_chan_bw_t) {
 
     platform::phy_set_chan_and_agc(primary_channel, phy_bw, init_mac);
 
+    S_BA_RX_MUX.enter();
+    sync_hw_ba_rx_agg_ctrl_locked();
+    S_BA_RX_MUX.exit();
+
     S_CURRENT_CHANNEL.store(primary_channel, Ordering::Relaxed);
     S_CURRENT_BW.store(bw as u8, Ordering::Relaxed);
     S_TX_PAUSED.store(false, Ordering::Release);
@@ -2732,11 +2813,16 @@ unsafe fn process_tx_complete_inner(allow_inline_pwctrl: bool) {
                         || ba_partial_retry
                     {
                         sl.retries_done += 1;
-                        // Set IEEE 802.11 FC.Retry bit on all remaining frames.
+                        // Set IEEE 802.11 FC.Retry bit on Data/Management frames only
+                        // (IEEE 802.11-2020 s9.2.4.1.8 requires Retry=0 on Control frames).
                         let n_rem = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
                         for i in 0..n_rem {
                             let f = sl.frames[i];
-                            if !f.is_null() && !(*f).payload.is_null() && (*f).payload_length >= 2 {
+                            if !f.is_null()
+                                && !(*f).payload.is_null()
+                                && (*f).payload_length >= 2
+                                && (*(*f).payload & 0x0c) != 0x04
+                            {
                                 *(*f).payload.add(1) |= 0x08;
                             }
                         }
@@ -3005,7 +3091,10 @@ pub unsafe fn reclaim_tx_errors_and_timeouts(force_err_check: bool) {
                             let n_rem = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
                             for i in 0..n_rem {
                                 let f = sl.frames[i];
-                                if !f.is_null() && !(*f).payload.is_null() && (*f).payload_length >= 2
+                                if !f.is_null()
+                                    && !(*f).payload.is_null()
+                                    && (*f).payload_length >= 2
+                                    && (*(*f).payload & 0x0c) != 0x04
                                 {
                                     *(*f).payload.add(1) |= 0x08;
                                 }
@@ -3519,10 +3608,6 @@ pub unsafe fn check_rx_idle_watchdog(now_us: i64) -> bool {
     quiesce_tx_slots_for_channel_switch();
     deinit_mac();
 
-    S_BA_RX_MUX.enter();
-    sync_hw_ba_rx_agg_ctrl_locked();
-    S_BA_RX_MUX.exit();
-
     RX_CHAIN_MUX.enter();
     mmio::clear_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
     let begin = *RX_CHAIN_BEGIN.get();
@@ -3560,6 +3645,10 @@ pub unsafe fn check_rx_idle_watchdog(now_us: i64) -> bool {
     {
         init_mac();
     }
+
+    S_BA_RX_MUX.enter();
+    sync_hw_ba_rx_agg_ctrl_locked();
+    S_BA_RX_MUX.exit();
 
     RX_CHAIN_MUX.enter();
     let post_begin = *RX_CHAIN_BEGIN.get();
@@ -3977,6 +4066,14 @@ pub mod host_test {
 
     pub unsafe fn tx_slot_retries_done(slot: usize) -> u8 {
         (*TX_SLOTS.get())[slot].retries_done
+    }
+
+    pub unsafe fn tx_slot_retries_limit(slot: usize) -> u8 {
+        (*TX_SLOTS.get())[slot].retries_limit
+    }
+
+    pub unsafe fn tx_slot_flags(slot: usize) -> u8 {
+        (*TX_SLOTS.get())[slot].flags
     }
 
     pub unsafe fn tx_slot_dma_owner(slot: usize, idx: usize) -> u8 {

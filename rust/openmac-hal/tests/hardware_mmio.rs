@@ -301,7 +301,13 @@ fn test_ba_rx_setup_and_teardown() {
         assert!(openmac_hw_ba_rx_setup(peer.as_ptr(), 3, 0x123, 8));
         assert_eq!(host_test::ba_rx_active_count(), 1);
         assert_ne!(mmio::read32(WIFI_MAC_RX_AGG_CTRL) & (1 << 27), 0);
-        assert_eq!(mmio::read32(WIFI_MAC_BA_WIN_CFG), (8 << 8) | 126);
+        // Hardware always programs ESP-IDF's 64-entry RX BA scoreboard (`max_win = 63`),
+        // even when software's reorder window is 8 or 16.
+        assert_eq!(mmio::read32(WIFI_MAC_BA_WIN_CFG), (63 << 8) | 126);
+        assert_eq!(
+            mmio::read32(WIFI_MAC_RX_BA_AGREEMENT_BASE + 0x0c),
+            (64u32 << 13) | 0x123
+        );
         assert_eq!(mmio::read32(WIFI_MAC_BA_TABLE_BASE + 0x18), 0);
         assert_eq!(mmio::read32(WIFI_MAC_BA_TABLE_BASE + 0x34), 0);
         assert_eq!(mmio::read32(WIFI_MAC_BA_TABLE_BASE + 0x50), 0);
@@ -311,17 +317,45 @@ fn test_ba_rx_setup_and_teardown() {
             assert!(openmac_hw_ba_rx_setup(p.as_ptr(), i & 7, i as u16, 16));
         }
         assert_eq!(host_test::ba_rx_active_count(), HW_BA_RX_MAX_SESSIONS as u8);
-        assert_eq!(mmio::read32(WIFI_MAC_BA_WIN_CFG), (16 << 8) | 126);
+        assert_eq!(mmio::read32(WIFI_MAC_BA_WIN_CFG), (63 << 8) | 126);
         let extra = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xfe];
         assert!(!openmac_hw_ba_rx_setup(extra.as_ptr(), 0, 1, 8));
 
-        // Updating an existing session succeeds even when full; win_size 64 clamps hw window to 63
-        assert!(openmac_hw_ba_rx_setup(peer.as_ptr(), 3, 0x456, 64));
+        // Seed dirty scoreboard bitmap words and live_win_start[31:20] on slot 0 and slot 1;
+        // updating slot 0 must reset slot 0's scoreboard + SSN with hw_win = 64 without touching slot 1!
+        let slot0_base = WIFI_MAC_RX_BA_AGREEMENT_BASE;
+        let slot1_base = WIFI_MAC_RX_BA_AGREEMENT_BASE - WIFI_MAC_RX_BA_AGREEMENT_STRIDE;
+        mmio::mock_set_reg(slot0_base + 0x0c, (0x999u32 << 20) | (64u32 << 13) | 0x123);
+        mmio::mock_set_reg(slot0_base + 0x10, 0xdead_beef);
+        mmio::mock_set_reg(slot0_base + 0x14, 0xcafe_babe);
+        mmio::mock_set_reg(slot1_base + 0x10, 0x1122_3344);
+        mmio::mock_set_reg(slot1_base + 0x14, 0x5566_7788);
+        let slot1_ctrl_before = mmio::read32(slot1_base);
+        let slot1_ssn_before = mmio::read32(slot1_base + 0x0c);
+
+        assert!(openmac_hw_ba_rx_setup(peer.as_ptr(), 3, 0x456, 32));
         assert_eq!(host_test::ba_rx_active_count(), HW_BA_RX_MAX_SESSIONS as u8);
         let s0 = host_test::ba_rx_session(0);
         assert_eq!(s0.ssn, 0x456);
-        assert_eq!(s0.win_size, 64);
+        assert_eq!(s0.win_size, 32);
+        assert_eq!(mmio::read32(slot0_base), 0xc000_0005 | (3 << 12));
+        assert_eq!(mmio::read32(slot0_base + 0x0c), (64u32 << 13) | 0x456);
+        assert_eq!(mmio::read32(slot0_base + 0x10), 0);
+        assert_eq!(mmio::read32(slot0_base + 0x14), 0);
+        // Slot 1 untouched.
+        assert_eq!(mmio::read32(slot1_base), slot1_ctrl_before);
+        assert_eq!(mmio::read32(slot1_base + 0x0c), slot1_ssn_before);
+        assert_eq!(mmio::read32(slot1_base + 0x10), 0x1122_3344);
+        assert_eq!(mmio::read32(slot1_base + 0x14), 0x5566_7788);
         assert_eq!(mmio::read32(WIFI_MAC_BA_WIN_CFG), (63 << 8) | 126);
+
+        // Channel switch re-runs `sync_hw_ba_rx_agg_ctrl_locked()` after `init_mac()`.
+        mmio::mock_set_reg(WIFI_MAC_RX_AGG_CTRL, 0);
+        mmio::mock_set_reg(WIFI_MAC_BA_WIN_CFG, 0);
+        change_channel_to_ex(11, rs_chan_bw_t::RS_BW_20);
+        assert_ne!(mmio::read32(WIFI_MAC_RX_AGG_CTRL) & (1 << 27), 0);
+        assert_eq!(mmio::read32(WIFI_MAC_BA_WIN_CFG), (63 << 8) | 126);
+        assert_eq!(mmio::read32(slot0_base + 0x0c), (64u32 << 13) | 0x456);
 
         openmac_hw_ba_rx_teardown(peer.as_ptr(), 3);
         assert_eq!(
@@ -836,5 +870,130 @@ fn test_isr_overflow_pending_cause_quiesce_and_reclaim() {
             mmio::read32(MAC_TX_PLCP0_BASE - MAC_TX_PLCP0_STRIDE * 1) & 0xc000_0000,
             0
         );
+    }
+}
+
+#[test]
+fn test_control_frame_plcp0_no_ack_bar_ba_wait_and_ps_poll_ack_wait() {
+    use rust_crate::ffi::{RS_TX_FLAG_AMPDU, RS_TX_FLAG_NO_ACK, RS_TX_FLAG_REPORT_STATUS};
+
+    let _guard = TEST_LOCK.lock().unwrap();
+    mmio_reset();
+    host_reset_mock(32, 300_000);
+    unsafe {
+        host_test::reset_tx_state();
+
+        // 1) BlockAck (0x94) — and CTS (0xc4), ACK (0xd4), CF-End (0xe4/0xf4) — submitted
+        //    with `flags = 0, retries = 7` must be forced to `RS_TX_FLAG_NO_ACK`,
+        //    `retries_limit = 1`, and `ack_wait_bit = 0` in PLCP0 (never stalling on ACK_WAIT).
+        for &fc0 in &[0x94u8, 0xc4, 0xd4, 0xe4, 0xf4] {
+            let mut ba_buf = [0u8; 32];
+            ba_buf[0] = fc0;
+            ba_buf[4..10].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+            let mut ba_frame = make_smart_frame(&mut ba_buf, 28, 0x0b, 0, 0xff, 7);
+            assert!(transmit_80211_frame(&mut ba_frame));
+            assert!(host_test::tx_slot_in_use(0));
+            assert_ne!(host_test::tx_slot_flags(0) & (RS_TX_FLAG_NO_ACK as u8), 0);
+            assert_eq!(host_test::tx_slot_retries_limit(0), 1);
+
+            let plcp0 = mmio::read32(MAC_TX_PLCP0_BASE);
+            assert_eq!(
+                plcp0 & (MAC_TX_PLCP0_ACK_WAIT_BIT | MAC_TX_PLCP0_BA_WAIT_BIT),
+                0,
+                "fc0=0x{fc0:02x} must set ack_wait_bit=0"
+            );
+
+            // Even if hardware asserts an error bit, NO_ACK forces single-shot reclaim with 0 retries.
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << 0);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 0);
+            process_tx_complete();
+            assert!(!host_test::tx_slot_in_use(0));
+        }
+
+        // 2) Compressed BAR (0x84) must clear NO_ACK & AMPDU, keep PLCP2/HT-SIG non-AMPDU,
+        //    set `MAC_TX_PLCP0_BA_WAIT_BIT` (1 << 25), keep FC.Retry == 0 across retries,
+        //    and complete cleanly even when the peer's BlockAck bitmap is 0.
+        let mut bar_buf = [0u8; 32];
+        bar_buf[0] = 0x84;
+        bar_buf[1] = 0x00;
+        bar_buf[4..10].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let mut bar_frame = make_smart_frame(
+            &mut bar_buf,
+            20,
+            0x13, // HT MCS3 to verify HT-SIG & PLCP2 stay non-AMPDU
+            (RS_TX_FLAG_NO_ACK | RS_TX_FLAG_AMPDU | RS_TX_FLAG_REPORT_STATUS) as u8,
+            0xff,
+            4,
+        );
+        assert!(transmit_80211_frame(&mut bar_frame));
+        assert!(host_test::tx_slot_in_use(0));
+        assert_eq!(
+            host_test::tx_slot_flags(0) & ((RS_TX_FLAG_NO_ACK | RS_TX_FLAG_AMPDU) as u8),
+            0
+        );
+        assert!(!host_test::tx_slot_last_was_ampdu(0));
+        let plcp0_bar = mmio::read32(MAC_TX_PLCP0_BASE);
+        assert_eq!(
+            plcp0_bar & (MAC_TX_PLCP0_ACK_WAIT_BIT | MAC_TX_PLCP0_BA_WAIT_BIT),
+            MAC_TX_PLCP0_BA_WAIT_BIT
+        );
+        if openmac_idf_sys::IS_ESP32S3 {
+            assert_eq!(mmio::read32(MAC_TX_PLCP2_BASE) & 0x0f, 0);
+        }
+        assert_eq!(mmio::read32(MAC_TX_HT_SIG_BASE) & (1 << 27), 0);
+
+        // Simulate one missed BlockAck (`WIFI_TXQ_GET_STATE_ERROR`) -> BAR retries with BA_WAIT
+        // and does NOT corrupt Control frame `fc1` with `FC.Retry` (`0x08`).
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << 0);
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 0);
+        process_tx_complete();
+        assert!(host_test::tx_slot_in_use(0));
+        assert_eq!(host_test::tx_slot_retries_done(0), 1);
+        assert_eq!(bar_buf[1] & 0x08, 0, "Control frame BAR must keep FC.Retry=0");
+        assert_eq!(
+            mmio::read32(MAC_TX_PLCP0_BASE)
+                & (MAC_TX_PLCP0_ACK_WAIT_BIT | MAC_TX_PLCP0_BA_WAIT_BIT),
+            MAC_TX_PLCP0_BA_WAIT_BIT
+        );
+
+        // Peer replies with all-zero BlockAck bitmap -> BAR succeeds!
+        mmio::mock_set_reg(MAC_TX_BA_BM0_BASE, 0);
+        mmio::mock_set_reg(MAC_TX_BA_BM1_BASE, 0);
+        mmio::mock_set_reg(MAC_TX_PMD_BASE, 0);
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 0);
+        process_tx_complete();
+        assert!(!host_test::tx_slot_in_use(0));
+        assert!(HOST_MOCK.lock().unwrap().tx_statuses.last().unwrap().acked);
+
+        // 3) PS-Poll (0xa4) keeps `!NO_ACK`, sets `MAC_TX_PLCP0_ACK_WAIT_BIT` (1 << 24),
+        //    and preserves its AID field in bytes [2..4] verbatim.
+        let mut psp_buf = [0u8; 24];
+        psp_buf[0] = 0xa4;
+        psp_buf[1] = 0x00;
+        psp_buf[2] = 0x02;
+        psp_buf[3] = 0xc0; // AID = 2 | 0xc000
+        psp_buf[4..10].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let mut psp_frame = make_smart_frame(
+            &mut psp_buf,
+            16,
+            0x00,
+            RS_TX_FLAG_NO_ACK as u8, // even if caller mis-flagged NO_ACK, PS-Poll awaits ACK
+            0xff,
+            3,
+        );
+        assert!(transmit_80211_frame(&mut psp_frame));
+        assert!(host_test::tx_slot_in_use(0));
+        assert_eq!(host_test::tx_slot_flags(0) & (RS_TX_FLAG_NO_ACK as u8), 0);
+        let plcp0_psp = mmio::read32(MAC_TX_PLCP0_BASE);
+        assert_eq!(
+            plcp0_psp & (MAC_TX_PLCP0_ACK_WAIT_BIT | MAC_TX_PLCP0_BA_WAIT_BIT),
+            MAC_TX_PLCP0_ACK_WAIT_BIT
+        );
+        assert_eq!([psp_buf[2], psp_buf[3]], [0x02, 0xc0]);
+        assert_eq!(mmio::read32(MAC_TX_DURATION_BASE), 0xc002_c002);
+
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 0);
+        process_tx_complete();
+        assert!(!host_test::tx_slot_in_use(0));
     }
 }

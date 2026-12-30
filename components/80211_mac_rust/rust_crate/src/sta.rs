@@ -12,7 +12,7 @@ use core::marker::PhantomData;
 use crate::ampdu::{
     decode_ba_param_set, decode_delba_param_set, decode_ssc, encode_ba_param_set, encode_ssc,
     send_compressed_bar, AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector,
-    MAX_AMPDU_FRAME_LEN,
+    DEFAULT_BA_WIN_SIZE, HW_BA_RX_SCOREBOARD_WIN_SIZE, MAX_AMPDU_FRAME_LEN,
 };
 use crate::crypto::{
     bip_cmac_128_verify, ccmp_decrypt_frame, ccmp_encrypt_frame, fill_random, next_ccmp_pn,
@@ -218,7 +218,7 @@ impl Default for StaConfig {
             ht_enabled: true,
             ampdu_enabled: true,
             hw_crypto_enabled: true,
-            ba_win_size: 8,
+            ba_win_size: DEFAULT_BA_WIN_SIZE,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
         }
     }
@@ -246,7 +246,7 @@ impl StaConfig {
             ht_enabled: c.ht_enabled,
             ampdu_enabled: c.ampdu_enabled,
             hw_crypto_enabled: c.hw_crypto_enabled,
-            ba_win_size: 8,
+            ba_win_size: DEFAULT_BA_WIN_SIZE,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
         }
     }
@@ -337,6 +337,9 @@ pub struct StaStats {
     pub ba_rx_reordered: u32,
 }
 
+#[cfg(openmac_target_esp32s3)]
+pub const BA_RX_SCRATCH_SLOTS: usize = 32;
+#[cfg(not(openmac_target_esp32s3))]
 pub const BA_RX_SCRATCH_SLOTS: usize = 16;
 
 /// Reusable scratch buffer for A-MPDU BA reordering so multi-kilobyte frames never sit on the task stack.
@@ -400,6 +403,7 @@ pub struct StaCore<IO: MacBackendIo> {
     last_tx_us: i64,
     last_beacon_rx_us: i64,
     retries: u8,
+    pending_ampdu_bar: bool,
     last_rssi: i8,
     pub stats: StaStats,
     _io: PhantomData<IO>,
@@ -429,7 +433,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
                 ht_enabled: true,
                 ampdu_enabled: true,
                 hw_crypto_enabled: true,
-                ba_win_size: 8,
+                ba_win_size: DEFAULT_BA_WIN_SIZE,
                 link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
             },
             state: StaState::Stopped,
@@ -471,6 +475,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
             last_tx_us: 0,
             last_beacon_rx_us: 0,
             retries: 0,
+            pending_ampdu_bar: false,
             last_rssi: -127,
             stats: StaStats {
                 scan_runs: 0,
@@ -517,6 +522,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
         self.last_tx_us = now_us;
         self.last_beacon_rx_us = now_us;
         self.retries = 0;
+        self.pending_ampdu_bar = false;
         self.last_rssi = -127;
         self.stats = StaStats::default();
         rates.set_link_fail_threshold(self.cfg.link_fail_threshold);
@@ -1926,6 +1932,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
                     if let Some((ba_params, delivered)) = ba_res {
                         self.stats.ba_rx_reordered =
                             self.stats.ba_rx_reordered.saturating_add(delivered as u32);
+                        self.sync_ap_rx_hw_ba(io, ba);
                         let resp = ControlFrame::compressed_ba(
                             ta,
                             self.cfg.own_mac,
@@ -1941,10 +1948,10 @@ impl<IO: MacBackendIo> StaCore<IO> {
                             let _ = io.tx_80211(TxFrameRequest {
                                 payload: &buf[..len],
                                 rate: mgmt_rate().phy_rate,
-                                flags: sys::RS_TX_FLAG_NONE as u8,
+                                flags: sys::RS_TX_FLAG_NO_ACK as u8,
                                 crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
                                 tid: 0,
-                                tx_retries_limit: 7,
+                                tx_retries_limit: 1,
                                 tx_ctx: 0,
                             });
                         }
@@ -2512,6 +2519,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
                 .is_ok()
         };
 
+        self.stage_pending_ampdu_bars(ba, ampdu_tx);
         while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
             let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
         }
@@ -2522,8 +2530,45 @@ impl<IO: MacBackendIo> StaCore<IO> {
         ok
     }
 
+    pub(crate) fn stage_pending_ampdu_bars(
+        &mut self,
+        ba: &BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) {
+        if self.pending_ampdu_bar {
+            self.pending_ampdu_bar = false;
+            if self.has_target_ap && self.state == StaState::Connected {
+                ba.record_pending_bars_for_established_tx(&self.target_ap.bssid, ampdu_tx);
+            }
+        }
+    }
+
+    fn sync_ap_rx_hw_ba(&self, io: &mut IO, ba: &mut BaSessionTable) {
+        if !self.has_target_ap {
+            return;
+        }
+        let bssid = self.target_ap.bssid;
+        if self.cfg.ampdu_enabled {
+            let vif = self.cfg.hw_filter_slot;
+            ba.drain_peer_rx_hw_resync(&bssid, |tid, new_ssn| {
+                let _ = io.hw_ba_rx_setup_vif(
+                    vif,
+                    &bssid,
+                    tid,
+                    new_ssn,
+                    HW_BA_RX_SCOREBOARD_WIN_SIZE,
+                );
+            });
+        } else {
+            ba.clear_peer_rx_hw_resync(&bssid);
+        }
+    }
+
     pub fn on_tx_status(&mut self, status: &TxOutcome, now_us: i64, rates: &mut PeerRateTable) {
         if self.has_target_ap && status.peer_mac == self.target_ap.bssid {
+            if !status.acked && (status.flags & (sys::RS_TX_FLAG_AMPDU as u8)) != 0 {
+                self.pending_ampdu_bar = true;
+            }
             let _ = rates.record_tx_outcome(status, now_us);
         }
     }
@@ -2664,6 +2709,11 @@ impl<IO: MacBackendIo> StaCore<IO> {
                 }
             }
             StaState::Connected => {
+                self.stage_pending_ampdu_bars(ba, ampdu_tx);
+                while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
+                    let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
+                }
+                self.sync_ap_rx_hw_ba(io, ba);
                 if now_us.saturating_sub(self.last_beacon_rx_us) >= BEACON_TIMEOUT_US {
                     self.disconnect_internal(
                         WIFI_REASON_BEACON_TIMEOUT,
@@ -2781,6 +2831,8 @@ impl<IO: MacBackendIo> StaNode<IO> {
 
     pub fn on_tx_status(&mut self, status: &TxOutcome, now_us: i64) {
         self.core.on_tx_status(status, now_us, &mut self.rates);
+        self.core
+            .stage_pending_ampdu_bars(&self.ba, &mut self.ampdu_tx);
     }
 
     pub fn tick(&mut self, now_us: i64, io: &mut IO) {
@@ -2876,6 +2928,7 @@ mod tests {
         rate: u32,
         flags: u8,
         crypto_key_slot: u8,
+        tx_retries_limit: u8,
     }
 
     struct SimIo {
@@ -2884,6 +2937,7 @@ mod tests {
         rx_eth: std::vec::Vec<std::vec::Vec<u8>>,
         events: std::vec::Vec<(i32, std::vec::Vec<u8>)>,
         hw_keys: [Option<(MacAddr, [u8; 16])>; 16],
+        ba_rx_setups: std::vec::Vec<(u8, MacAddr, u8, u16, u8)>,
         channel: u8,
         bw: ChannelBandwidth,
         channels_visited: std::vec::Vec<u8>,
@@ -2899,6 +2953,7 @@ mod tests {
                 rx_eth: std::vec::Vec::new(),
                 events: std::vec::Vec::new(),
                 hw_keys: [None; 16],
+                ba_rx_setups: std::vec::Vec::new(),
                 channel: 1,
                 bw: ChannelBandwidth::Bw20,
                 channels_visited: std::vec::Vec::new(),
@@ -2926,6 +2981,7 @@ mod tests {
                 rate: req.rate,
                 flags: req.flags,
                 crypto_key_slot: req.crypto_key_slot,
+                tx_retries_limit: req.tx_retries_limit,
             });
             Ok(())
         }
@@ -2944,6 +3000,7 @@ mod tests {
                     rate,
                     flags,
                     crypto_key_slot,
+                    tx_retries_limit: req.tx_retries_limit,
                 });
             }
             Ok(())
@@ -2976,6 +3033,18 @@ mod tests {
             self.hw_keys[slot as usize] = None;
         }
         fn hw_ba_rx_setup(&mut self, _: &MacAddr, _: u8, _: u16, _: u8) -> bool { true }
+        fn hw_ba_rx_setup_vif(
+            &mut self,
+            if_idx: u8,
+            peer_mac: &MacAddr,
+            tid: u8,
+            ssn: u16,
+            win_size: u8,
+        ) -> bool {
+            self.ba_rx_setups
+                .push((if_idx, *peer_mac, tid, ssn, win_size));
+            true
+        }
         fn hw_ba_rx_teardown(&mut self, _: &MacAddr, _: u8) {}
         fn get_iface_mac(&self, _: sys::rs_mac_interface_type_t) -> MacAddr { self.own_mac }
         fn post_wifi_event(&mut self, event_id: i32, data: &[u8]) {
@@ -3419,5 +3488,114 @@ mod tests {
         assert_eq!(sta.scan_results().len(), 1);
         assert_eq!(sta.scan_results()[0].channel, 6);
         assert!(io.events.iter().any(|(id, _)| *id == WIFI_EVENT_SCAN_DONE));
+    }
+
+    #[test]
+    fn sta_compressed_ba_no_ack_failed_ampdu_bar_recovery_and_hw_ba_resync() {
+        let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut cfg = StaConfig::default();
+        cfg.own_mac = sta_mac;
+        cfg.hw_filter_slot = 0;
+        cfg.auth_mode = AuthMode::Open;
+
+        #[cfg(openmac_target_esp32s3)]
+        assert_eq!(cfg.ba_win_size, 32);
+
+        let mut sta: std::boxed::Box<StaNode<SimIo>> = unsafe {
+            let layout = std::alloc::Layout::new::<StaNode<SimIo>>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut StaNode<SimIo>;
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        };
+        sta.init(cfg, 0);
+        let mut io = SimIo::new(sta_mac, 555);
+        sta.start(1_000, &mut io);
+        io.tx_queue.clear();
+
+        // Put StaCore in Connected + port_authorized state peered to ap_mac.
+        sta.core.state = StaState::Connected;
+        sta.core.port_authorized = true;
+        sta.core.has_target_ap = true;
+        sta.core.target_ap.bssid = ap_mac;
+        sta.core.last_beacon_rx_us = 1_000;
+
+        // Establish RX BA at SSN = 100 and TX BA at SSN = 0 (advanced to next_seq = 24).
+        let _ = sta
+            .ba
+            .handle_addba_request(ap_mac, 0, 1, 100, DEFAULT_BA_WIN_SIZE, 0, 1_000);
+        for _ in 0..24 {
+            let _ = sta.ba.assign_tx_seq(&ap_mac, 0);
+        }
+        let addba = sta
+            .ba
+            .initiate_addba(ap_mac, 0, DEFAULT_BA_WIN_SIZE, 0, 1_000)
+            .unwrap();
+        assert!(sta.ba.handle_addba_response(
+            &ap_mac,
+            0,
+            addba.dialog_token,
+            0,
+            DEFAULT_BA_WIN_SIZE,
+            0,
+            1_500,
+        ));
+        io.ba_rx_setups.clear();
+
+        // 1) Advancing BAR (SSN = 104) emits Compressed BA (0x94) with NO_ACK + rt=1 and resyncs HW RX BA to 104 / win=64.
+        let mut bar_buf = [0u8; 32];
+        let bar_len = {
+            let mut w = BufWriter::new(&mut bar_buf);
+            ControlFrame::compressed_bar(sta_mac, ap_mac, 0, 104)
+                .write(&mut w)
+                .unwrap();
+            w.len()
+        };
+        sta.on_rx_frame(&bar_buf[..bar_len], &rx_meta(1), RxCryptoStatus::None, 2_000, &mut io);
+        assert_eq!(io.ba_rx_setups, vec![(0, ap_mac, 0, 104, 64)]);
+        assert_eq!(io.tx_queue.len(), 1);
+        assert_eq!(io.tx_queue[0].payload[0], 0x94);
+        assert_eq!(io.tx_queue[0].flags, sys::RS_TX_FLAG_NO_ACK as u8);
+        assert_eq!(io.tx_queue[0].tx_retries_limit, 1);
+        io.tx_queue.clear();
+        io.ba_rx_setups.clear();
+
+        // 2) Out-of-order downlink QoS Data at seq = 105 (gap at 104) aged out after 15 ms -> resyncs HW RX BA to 106.
+        let mut qos_buf = [0u8; 64];
+        let qos_len = {
+            let mut w = BufWriter::new(&mut qos_buf);
+            MacHeader::data_3addr(Some(0), false, true, sta_mac, ap_mac, ap_mac, 105)
+                .write(&mut w)
+                .unwrap();
+            (LlcSnap { ethertype: 0x0800 }).write(&mut w).unwrap();
+            w.write_bytes(&[0xAB; 8]).unwrap();
+            w.len()
+        };
+        sta.on_rx_frame(&qos_buf[..qos_len], &rx_meta(1), RxCryptoStatus::None, 3_000, &mut io);
+        assert!(io.ba_rx_setups.is_empty());
+        sta.tick(18_500, &mut io);
+        assert_eq!(io.ba_rx_setups, vec![(0, ap_mac, 0, 106, 64)]);
+        io.tx_queue.clear();
+
+        // 3) Failed A-MPDU TX status (BA_WAIT retry exhaustion) schedules Compressed BAR (0x84) at SSN = 24.
+        sta.on_tx_status(
+            &TxOutcome {
+                peer_mac: ap_mac,
+                rate: 0x17,
+                flags: sys::RS_TX_FLAG_AMPDU as u8,
+                retry_count: 7,
+                acked: false,
+                tx_ctx: 0,
+            },
+            19_000,
+        );
+        sta.tick(19_100, &mut io);
+        let bar_tx = io
+            .tx_queue
+            .iter()
+            .find(|t| !t.payload.is_empty() && t.payload[0] == 0x84)
+            .expect("failed STA A-MPDU TX must emit Compressed BAR (0x84)");
+        let parsed_bar = ControlFrame::parse(&bar_tx.payload).unwrap();
+        assert_eq!(parsed_bar.starting_seq_num(), 24);
     }
 }

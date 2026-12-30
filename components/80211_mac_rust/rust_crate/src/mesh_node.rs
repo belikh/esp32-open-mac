@@ -10,7 +10,7 @@ use core::marker::PhantomData;
 use crate::ampdu::{
     decode_ba_param_set, decode_delba_param_set, decode_ssc, encode_ba_param_set, encode_ssc,
     send_compressed_bar, AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector,
-    MAX_AMPDU_FRAME_LEN,
+    HW_BA_RX_SCOREBOARD_WIN_SIZE, MAX_AMPDU_FRAME_LEN,
 };
 use crate::crypto::{ccmp_encrypt_frame, next_ccmp_pn};
 use crate::ffi;
@@ -713,6 +713,19 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                     if let Some((ba_params, delivered)) = ba_res {
                         self.ba_rx_reordered =
                             self.ba_rx_reordered.saturating_add(delivered as u32);
+                        if self.cfg.ampdu_enabled {
+                            self.ba.drain_peer_rx_hw_resync(&ta, |tid, new_ssn| {
+                                let _ = io.hw_ba_rx_setup_vif(
+                                    0,
+                                    &ta,
+                                    tid,
+                                    new_ssn,
+                                    HW_BA_RX_SCOREBOARD_WIN_SIZE,
+                                );
+                            });
+                        } else {
+                            self.ba.clear_peer_rx_hw_resync(&ta);
+                        }
                         let resp = ControlFrame::compressed_ba(
                             ta,
                             self.own_mac,
@@ -728,10 +741,10 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                             let _ = io.tx_80211(TxFrameRequest {
                                 payload: &buf[..len],
                                 rate: mgmt_rate().phy_rate,
-                                flags: ffi::sys::RS_TX_FLAG_NONE as u8,
+                                flags: ffi::sys::RS_TX_FLAG_NO_ACK as u8,
                                 crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
                                 tid: 0,
-                                tx_retries_limit: 7,
+                                tx_retries_limit: 1,
                                 tx_ctx: 0,
                             });
                         }
@@ -970,6 +983,15 @@ impl<IO: MacBackendIo> MeshNode<IO> {
     }
 
     pub fn on_tx_status(&mut self, status: &TxOutcome, now_us: i64, io: &mut IO) {
+        if !status.acked && (status.flags & (ffi::sys::RS_TX_FLAG_AMPDU as u8)) != 0 {
+            self.ba
+                .record_pending_bars_for_established_tx(&status.peer_mac, &mut self.ampdu_tx);
+            if !self.peering.is_data_tx_muted() {
+                while let Some((peer, tid)) = self.ampdu_tx.pop_pending_bar() {
+                    let _ = send_compressed_bar(&self.ba, peer, self.own_mac, tid, io);
+                }
+            }
+        }
         let fb = self.rates.record_tx_outcome(status, now_us);
         if fb.peer_found {
             let err_permille = if status.acked {
@@ -1050,6 +1072,17 @@ impl<IO: MacBackendIo> MeshNode<IO> {
         for &(peer_mac, tid) in expired_rx.iter().take(expired_rx_cnt) {
             io.hw_ba_rx_teardown(&peer_mac, tid);
         }
+        if self.cfg.ampdu_enabled {
+            self.ba.drain_all_rx_hw_resync(|peer_mac, tid, new_ssn| {
+                let _ = io.hw_ba_rx_setup_vif(
+                    0,
+                    &peer_mac,
+                    tid,
+                    new_ssn,
+                    HW_BA_RX_SCOREBOARD_WIN_SIZE,
+                );
+            });
+        }
 
         if now_us >= self.next_beacon_us {
             io.notify_coex_tbtt();
@@ -1121,6 +1154,7 @@ mod tests {
         rate: u32,
         flags: u8,
         crypto_key_slot: u8,
+        tx_retries_limit: u8,
     }
 
     struct SimIo {
@@ -1129,6 +1163,7 @@ mod tests {
         rx_eth: std::vec::Vec<std::vec::Vec<u8>>,
         hw_keys: [Option<(MacAddr, [u8; 16])>; 16],
         ba_rx_active: std::vec::Vec<(MacAddr, u8)>,
+        ba_rx_setups: std::vec::Vec<(u8, MacAddr, u8, u16, u8)>,
         channel: u8,
         bw: ChannelBandwidth,
         iface_up: bool,
@@ -1147,6 +1182,7 @@ mod tests {
                 rx_eth: std::vec::Vec::new(),
                 hw_keys: [None; 16],
                 ba_rx_active: std::vec::Vec::new(),
+                ba_rx_setups: std::vec::Vec::new(),
                 channel: 1,
                 bw: ChannelBandwidth::Bw20,
                 iface_up: false,
@@ -1174,6 +1210,7 @@ mod tests {
                 rate: req.rate,
                 flags: req.flags,
                 crypto_key_slot: req.crypto_key_slot,
+                tx_retries_limit: req.tx_retries_limit,
             });
             Ok(())
         }
@@ -1193,6 +1230,7 @@ mod tests {
                     rate,
                     flags,
                     crypto_key_slot,
+                    tx_retries_limit: req.tx_retries_limit,
                 });
             }
             Ok(())
@@ -1226,8 +1264,22 @@ mod tests {
             self.hw_keys[slot as usize] = None;
         }
         fn hw_ba_rx_setup(&mut self, peer_mac: &MacAddr, tid: u8, _ssn: u16, _win_size: u8) -> bool {
-            self.ba_rx_active.push((*peer_mac, tid));
+            if !self.ba_rx_active.contains(&(*peer_mac, tid)) {
+                self.ba_rx_active.push((*peer_mac, tid));
+            }
             true
+        }
+        fn hw_ba_rx_setup_vif(
+            &mut self,
+            if_idx: u8,
+            peer_mac: &MacAddr,
+            tid: u8,
+            ssn: u16,
+            win_size: u8,
+        ) -> bool {
+            self.ba_rx_setups
+                .push((if_idx, *peer_mac, tid, ssn, win_size));
+            self.hw_ba_rx_setup(peer_mac, tid, ssn, win_size)
         }
         fn hw_ba_rx_teardown(&mut self, peer_mac: &MacAddr, tid: u8) {
             self.ba_rx_active.retain(|&(m, t)| m != *peer_mac || t != tid);
@@ -1314,15 +1366,36 @@ mod tests {
         }
     }
 
+    fn alloc_empty_mesh_nodes<const N: usize>() -> std::vec::Vec<MeshNode<SimIo>> {
+        let boxed: std::boxed::Box<[MeshNode<SimIo>; N]> = unsafe {
+            let layout = std::alloc::Layout::new::<[MeshNode<SimIo>; N]>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut [MeshNode<SimIo>; N];
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        };
+        (boxed as std::boxed::Box<[MeshNode<SimIo>]>).into_vec()
+    }
+
+    fn alloc_mesh_nodes<const N: usize>(
+        specs: [(MeshConfig, MacAddr); N],
+    ) -> std::vec::Vec<MeshNode<SimIo>> {
+        let mut nodes = alloc_empty_mesh_nodes::<N>();
+        for (i, (cfg, mac)) in specs.into_iter().enumerate() {
+            let mut io = SimIo::new(mac, 0);
+            nodes[i].init(cfg, mac, 0, &mut io);
+        }
+        nodes
+    }
+
     #[test]
     fn two_node_sae_h2e_peering_addba_and_encrypted_data() {
         let mac1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
         let mac2 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
 
-        let mut nodes = [
-            MeshNode::new(make_mesh_cfg(true, MeshRootMode::NonRoot), mac1),
-            MeshNode::new(make_mesh_cfg(true, MeshRootMode::NonRoot), mac2),
-        ];
+        let mut nodes = alloc_mesh_nodes([
+            (make_mesh_cfg(true, MeshRootMode::NonRoot), mac1),
+            (make_mesh_cfg(true, MeshRootMode::NonRoot), mac2),
+        ]);
         let mut ios = [SimIo::new(mac1, 101), SimIo::new(mac2, 202)];
 
         // Trigger initial beacons & peering
@@ -1365,11 +1438,11 @@ mod tests {
         let mac1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x20];
         let mac2 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x30];
 
-        let mut nodes = [
-            MeshNode::new(make_mesh_cfg(true, MeshRootMode::NonRoot), mac0),
-            MeshNode::new(make_mesh_cfg(true, MeshRootMode::NonRoot), mac1),
-            MeshNode::new(make_mesh_cfg(true, MeshRootMode::NonRoot), mac2),
-        ];
+        let mut nodes = alloc_mesh_nodes([
+            (make_mesh_cfg(true, MeshRootMode::NonRoot), mac0),
+            (make_mesh_cfg(true, MeshRootMode::NonRoot), mac1),
+            (make_mesh_cfg(true, MeshRootMode::NonRoot), mac2),
+        ]);
         let mut ios = [
             SimIo::new(mac0, 11),
             SimIo::new(mac1, 22),
@@ -1481,11 +1554,11 @@ mod tests {
         let mac2 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x03];
 
         // 1. RANN Root mode (Node0 is root) in 3-node line
-        let mut nodes = [
-            MeshNode::new(make_mesh_cfg(false, MeshRootMode::RannRoot), mac0),
-            MeshNode::new(make_mesh_cfg(false, MeshRootMode::NonRoot), mac1),
-            MeshNode::new(make_mesh_cfg(false, MeshRootMode::NonRoot), mac2),
-        ];
+        let mut nodes = alloc_mesh_nodes([
+            (make_mesh_cfg(false, MeshRootMode::RannRoot), mac0),
+            (make_mesh_cfg(false, MeshRootMode::NonRoot), mac1),
+            (make_mesh_cfg(false, MeshRootMode::NonRoot), mac2),
+        ]);
         let mut ios = [SimIo::new(mac0, 1), SimIo::new(mac1, 2), SimIo::new(mac2, 3)];
         let links = [(0, 1), (1, 2)];
 
@@ -1513,10 +1586,10 @@ mod tests {
         assert!(nodes[0].hwmp.lookup(&nodes[0].peering, &mac2, t).is_some());
 
         // 2. Proactive PREQ Root mode (Node0 sends proactive PREQ with PROACTIVE_PREP)
-        let mut pnodes = [
-            MeshNode::new(make_mesh_cfg(false, MeshRootMode::ProactivePreqRoot), mac0),
-            MeshNode::new(make_mesh_cfg(false, MeshRootMode::NonRoot), mac1),
-        ];
+        let mut pnodes = alloc_mesh_nodes([
+            (make_mesh_cfg(false, MeshRootMode::ProactivePreqRoot), mac0),
+            (make_mesh_cfg(false, MeshRootMode::NonRoot), mac1),
+        ]);
         let mut pios = [SimIo::new(mac0, 4), SimIo::new(mac1, 5)];
         let mut pt = 100_000i64;
         for _ in 0..6 {
@@ -1543,10 +1616,10 @@ mod tests {
         let mac1 = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
         let ext0 = [0x02, 0xAA, 0x00, 0x00, 0x00, 0x10];
 
-        let mut nodes = [
-            MeshNode::new(make_mesh_cfg(true, MeshRootMode::NonRoot), mac0),
-            MeshNode::new(make_mesh_cfg(true, MeshRootMode::NonRoot), mac1),
-        ];
+        let mut nodes = alloc_mesh_nodes([
+            (make_mesh_cfg(true, MeshRootMode::NonRoot), mac0),
+            (make_mesh_cfg(true, MeshRootMode::NonRoot), mac1),
+        ]);
         let mut ios = [SimIo::new(mac0, 71), SimIo::new(mac1, 82)];
 
         let mut t = 100_000i64;
@@ -1581,7 +1654,10 @@ mod tests {
         assert!(ramped.ht40);
 
         // Resolve HWMP path mac0 <-> mac1 before A-MPDU burst
-        assert!(nodes[0].hwmp.trigger_preq(&mut nodes[0].peering, &mac1, t, &mut ios[0]));
+        {
+            let n0 = &mut nodes[0];
+            assert!(n0.hwmp.trigger_preq(&mut n0.peering, &mac1, t, &mut ios[0]));
+        }
         for _ in 0..4 {
             t += 1_000;
             step_sim(&mut nodes, &mut ios, &[(0, 1)], t);
@@ -1760,7 +1836,7 @@ mod tests {
         cfg1.ht_enabled = true;
         cfg1.ampdu_enabled = false;
 
-        let mut nodes = [MeshNode::empty(), MeshNode::empty()];
+        let mut nodes = alloc_empty_mesh_nodes::<2>();
         let mut ios = [SimIo::new(mac0, 101), SimIo::new(mac1, 102)];
         assert!(nodes[0].init(cfg0, mac0, 1_000, &mut ios[0]));
         assert!(nodes[1].init(cfg1, mac1, 1_000, &mut ios[1]));
@@ -1825,7 +1901,7 @@ mod tests {
         let mut cfg1 = make_mesh_cfg(false, MeshRootMode::NonRoot);
         cfg1.ampdu_enabled = false;
 
-        let mut nodes = [MeshNode::empty(), MeshNode::empty()];
+        let mut nodes = alloc_empty_mesh_nodes::<2>();
         let mut ios = [SimIo::new(mac0, 201), SimIo::new(mac1, 202)];
         assert!(nodes[0].init(cfg0, mac0, 1_000, &mut ios[0]));
         assert!(nodes[1].init(cfg1, mac1, 1_000, &mut ios[1]));
@@ -1891,5 +1967,86 @@ mod tests {
         let p = nodes[0].peering.find_peer(&mac1).unwrap();
         assert_eq!(p.last_rate_01mbps, 650);
         assert_eq!(p.airtime_metric, uc_metric);
+    }
+
+    #[test]
+    fn mesh_compressed_ba_no_ack_failed_ampdu_bar_and_hw_ba_resync() {
+        let mac0 = [0x02, 0x00, 0x00, 0x00, 0x99, 0x01];
+        let mac1 = [0x02, 0x00, 0x00, 0x00, 0x99, 0x02];
+        let cfg = make_mesh_cfg(false, MeshRootMode::NonRoot);
+
+        let mut node: std::boxed::Box<MeshNode<SimIo>> = unsafe {
+            let layout = std::alloc::Layout::new::<MeshNode<SimIo>>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut MeshNode<SimIo>;
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        };
+        let mut io = SimIo::new(mac0, 321);
+        node.init(cfg, mac0, 1_000, &mut io);
+        io.tx_queue.clear();
+
+        // Establish RX BA at SSN = 30 and TX BA at SSN = 0 (advanced to next_seq = 12).
+        let _ = node.ba.handle_addba_request(mac1, 0, 1, 30, 8, 0, 1_000);
+        for _ in 0..12 {
+            let _ = node.ba.assign_tx_seq(&mac1, 0);
+        }
+        let addba = node.ba.initiate_addba(mac1, 0, 8, 0, 1_000).unwrap();
+        assert!(node
+            .ba
+            .handle_addba_response(&mac1, 0, addba.dialog_token, 0, 8, 0, 1_500));
+        io.ba_rx_setups.clear();
+
+        // 1) Advancing BAR (SSN = 34) emits Compressed BA (0x94) with NO_ACK + rt=1 and resyncs HW RX BA to 34 / win=64.
+        let mut bar_buf = [0u8; 32];
+        let bar_len = {
+            let mut w = BufWriter::new(&mut bar_buf);
+            ControlFrame::compressed_bar(mac0, mac1, 0, 34)
+                .write(&mut w)
+                .unwrap();
+            w.len()
+        };
+        node.on_rx_frame(
+            &bar_buf[..bar_len],
+            &default_rx_meta(1),
+            RxCryptoStatus::None,
+            2_000,
+            &mut io,
+        );
+        assert_eq!(io.ba_rx_setups, vec![(0, mac1, 0, 34, 64)]);
+        assert_eq!(io.tx_queue.len(), 1);
+        assert_eq!(io.tx_queue[0].payload[0], 0x94);
+        assert_eq!(io.tx_queue[0].flags, ffi::sys::RS_TX_FLAG_NO_ACK as u8);
+        assert_eq!(io.tx_queue[0].tx_retries_limit, 1);
+        io.tx_queue.clear();
+        io.ba_rx_setups.clear();
+
+        // 2) Gap ageing after 15 ms triggers hw_ba_rx_setup_vif(0, &mac1, 0, 36, 64).
+        let _ = node
+            .ba
+            .receive_mpdu(&mac1, 0, 35, &[0u8; 36], 3_000, |_, _| {});
+        node.tick(18_500, &mut io);
+        assert_eq!(io.ba_rx_setups, vec![(0, mac1, 0, 36, 64)]);
+        io.tx_queue.clear();
+
+        // 3) Failed A-MPDU TX status immediately emits Compressed BAR (0x84) at SSN = 12.
+        node.on_tx_status(
+            &TxOutcome {
+                peer_mac: mac1,
+                rate: PHY_RATE_MCS7_SGI,
+                flags: ffi::sys::RS_TX_FLAG_AMPDU as u8,
+                retry_count: 7,
+                acked: false,
+                tx_ctx: 0,
+            },
+            19_000,
+            &mut io,
+        );
+        let bar_tx = io
+            .tx_queue
+            .iter()
+            .find(|t| !t.payload.is_empty() && t.payload[0] == 0x84)
+            .expect("failed mesh A-MPDU TX must emit Compressed BAR (0x84)");
+        let parsed_bar = ControlFrame::parse(&bar_tx.payload).unwrap();
+        assert_eq!(parsed_bar.starting_seq_num(), 12);
     }
 }

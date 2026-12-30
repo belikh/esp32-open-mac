@@ -655,7 +655,7 @@ pub mod device {
   csi rate <peer_ms> [global_ms] | filter probe|ht|all | beacon <ms> | probe [ht20|ht40] [n]\n\
   ota status | confirm\n\
   ble status | init | adv on [name] | adv off | gatt on [name] | gatt off | notify <text> | scan on|off|list\n\
-  crypto probe | hwtx <slot> <pn> <mode> [feat9|noarm] | hwdisarm\n\
+  crypto probe | hwtx <slot> <pn> <mode> [feat9|noarm] | hwdisarm | hwccmp\n\
   sdr status | freq <mhz> | sdm <hz> | fofs <khz> | gain auto|<idx> | bw <mhz>|0\n\
   sdr cap [n] [0|1|6] | spec [n] [0|1|6] | lte <mhz> | ctdo [apply] | vco\n\
   sdr probe regs | lanes | ctrl | coex | deep\n\
@@ -992,6 +992,367 @@ pub mod device {
     }
 
     #[inline(never)]
+    unsafe fn cli_print_hwccmp_stats(prefix: *const c_char) {
+        extern "C" {
+            fn rs_crypto_aes_ccm_hw_stats(ok: *mut u32, unsupported: *mut u32, err: *mut u32);
+        }
+        let (mut ok, mut unsup, mut err) = (0u32, 0u32, 0u32);
+        rs_crypto_aes_ccm_hw_stats(&mut ok, &mut unsup, &mut err);
+        printf(
+            c"%s hw_ccm ok=%lu unsup=%lu err=%lu\n".as_ptr(),
+            prefix,
+            ok as c_ulong,
+            unsup as c_ulong,
+            err as c_ulong,
+        );
+    }
+
+    #[inline(never)]
+    /// `crypto hwccmp` — on-target correctness + cold/warm timing gate for the
+    /// direct MMIO hardware CCM path: encrypts the same inputs through software
+    /// and hardware across edge sizes + misaligned offsets (e.g. QoS Data +2 B),
+    /// byte-compares ciphertext+tag, cross-decrypts both ways, checks tamper
+    /// rejection + oversized-AAD software fallback, and benchmarks a 10x warm
+    /// loop at 1460 B alongside cumulative `hw_ccm` dispatch counters.
+    unsafe fn cli_handle_hwccmp() {
+        extern "C" {
+            fn rs_crypto_aes_ccm_encrypt(
+                key: *const u8,
+                nonce: *const u8,
+                nonce_len: usize,
+                aad: *const u8,
+                aad_len: usize,
+                plain: *const u8,
+                plain_len: usize,
+                cipher_out: *mut u8,
+                tag_out: *mut u8,
+                tag_len: usize,
+            ) -> c_int;
+            fn rs_crypto_aes_ccm_decrypt(
+                key: *const u8,
+                nonce: *const u8,
+                nonce_len: usize,
+                aad: *const u8,
+                aad_len: usize,
+                cipher: *const u8,
+                cipher_len: usize,
+                tag: *const u8,
+                tag_len: usize,
+                plain_out: *mut u8,
+            ) -> c_int;
+            fn rs_crypto_aes_ccm_encrypt_sw(
+                key: *const u8,
+                nonce: *const u8,
+                nonce_len: usize,
+                aad: *const u8,
+                aad_len: usize,
+                plain: *const u8,
+                plain_len: usize,
+                cipher_out: *mut u8,
+                tag_out: *mut u8,
+                tag_len: usize,
+            ) -> c_int;
+            fn rs_crypto_aes_ccm_decrypt_sw(
+                key: *const u8,
+                nonce: *const u8,
+                nonce_len: usize,
+                aad: *const u8,
+                aad_len: usize,
+                cipher: *const u8,
+                cipher_len: usize,
+                tag: *const u8,
+                tag_len: usize,
+                plain_out: *mut u8,
+            ) -> c_int;
+            fn rs_crypto_aes_ccm_encrypt_hw(
+                key: *const u8,
+                nonce: *const u8,
+                nonce_len: usize,
+                aad: *const u8,
+                aad_len: usize,
+                plain: *const u8,
+                plain_len: usize,
+                cipher_out: *mut u8,
+                tag_out: *mut u8,
+                tag_len: usize,
+            ) -> c_int;
+            fn rs_crypto_aes_ccm_decrypt_hw(
+                key: *const u8,
+                nonce: *const u8,
+                nonce_len: usize,
+                aad: *const u8,
+                aad_len: usize,
+                cipher: *const u8,
+                cipher_len: usize,
+                tag: *const u8,
+                tag_len: usize,
+                plain_out: *mut u8,
+            ) -> c_int;
+            fn rs_crypto_aes_ccm_hw_stats(ok: *mut u32, unsupported: *mut u32, err: *mut u32);
+            fn heap_caps_calloc(n: usize, size: usize, caps: u32) -> *mut c_void;
+        }
+
+        #[repr(C, align(4))]
+        struct HwccmpScratch {
+            plain: [u8; 1608],
+            cipher_a: [u8; 1664],
+            cipher_b: [u8; 1664],
+            rt1: [u8; 1664],
+            rt2: [u8; 1664],
+        }
+
+        fn eq(a: &[u8], b: &[u8]) -> bool {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
+        }
+
+        fn is_zero(a: &[u8]) -> bool {
+            a.iter().all(|&x| x == 0)
+        }
+
+        // MALLOC_CAP_INTERNAL (1<<11) | MALLOC_CAP_8BIT (1<<2) = 0x804 so self-test
+        // neither overflows `openmac_cli`'s 5 KiB stack nor conflates bench numbers
+        // with external-RAM heap placement.
+        let mut scratch_ptr =
+            heap_caps_calloc(1, mem::size_of::<HwccmpScratch>(), 0x804) as *mut HwccmpScratch;
+        let in_dram = !scratch_ptr.is_null();
+        if scratch_ptr.is_null() {
+            scratch_ptr = calloc(1, mem::size_of::<HwccmpScratch>()) as *mut HwccmpScratch;
+        }
+        if scratch_ptr.is_null() {
+            printf(c"hwccmp: out of memory\n".as_ptr());
+            return;
+        }
+        let sc = &mut *scratch_ptr;
+
+        let (mut ok0, mut unsup0, mut err0) = (0u32, 0u32, 0u32);
+        rs_crypto_aes_ccm_hw_stats(&mut ok0, &mut unsup0, &mut err0);
+
+        let key: [u8; 16] = [0x33; 16];
+        let mut nonce = [0u8; 13];
+        for (i, b) in nonce.iter_mut().enumerate() {
+            *b = 0x50 + i as u8;
+        }
+        let mut aad = [0u8; 30];
+        for (i, b) in aad.iter_mut().enumerate() {
+            *b = (0x10 + i as u8) ^ 0x5a;
+        }
+        let tag_len = 8usize;
+
+        let mut tag_a = [0u8; 8];
+        let mut tag_b = [0u8; 8];
+        for (i, b) in sc.plain.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+
+        let mut all_ok = true;
+        // Primary size sweep (22 B 2-addr AAD) — first call at 64 B captures cold HW entry.
+        for &size in [64usize, 100, 1460].iter() {
+            let t0 = bindings::esp_timer_get_time();
+            let rc_sw = rs_crypto_aes_ccm_encrypt_sw(
+                key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 22,
+                sc.plain.as_ptr(), size, sc.cipher_a.as_mut_ptr(), tag_a.as_mut_ptr(), tag_len,
+            );
+            let t1 = bindings::esp_timer_get_time();
+            let t2 = bindings::esp_timer_get_time();
+            let rc_hw = rs_crypto_aes_ccm_encrypt_hw(
+                key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 22,
+                sc.plain.as_ptr(), size, sc.cipher_b.as_mut_ptr(), tag_b.as_mut_ptr(), tag_len,
+            );
+            let t3 = bindings::esp_timer_get_time();
+
+            let mut ok = rc_sw == 0 && rc_hw == 0;
+            ok &= eq(&sc.cipher_a[..size], &sc.cipher_b[..size]);
+            ok &= eq(&tag_a[..], &tag_b[..]);
+
+            // Cross-decrypt: software over hardware output, hardware over
+            // software output; both must recover the plaintext.
+            let rc_d1 = rs_crypto_aes_ccm_decrypt_sw(
+                key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 22,
+                sc.cipher_b.as_ptr(), size, tag_b.as_ptr(), tag_len, sc.rt1.as_mut_ptr(),
+            );
+            let t4 = bindings::esp_timer_get_time();
+            let rc_d2 = rs_crypto_aes_ccm_decrypt_hw(
+                key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 22,
+                sc.cipher_a.as_ptr(), size, tag_a.as_ptr(), tag_len, sc.rt2.as_mut_ptr(),
+            );
+            let t5 = bindings::esp_timer_get_time();
+            ok &= rc_d1 == 0 && rc_d2 == 0;
+            ok &= eq(&sc.rt1[..size], &sc.plain[..size]);
+            ok &= eq(&sc.rt2[..size], &sc.plain[..size]);
+
+            // Tamper: flipping a tag bit must be rejected and zeroise plain_out.
+            let mut bad_tag = tag_b;
+            bad_tag[0] ^= 0x01;
+            sc.rt2[0] = 0xAA;
+            let rc_tamper = rs_crypto_aes_ccm_decrypt_hw(
+                key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 22,
+                sc.cipher_b.as_ptr(), size, bad_tag.as_ptr(), tag_len, sc.rt2.as_mut_ptr(),
+            );
+            ok &= rc_tamper == -3 && is_zero(&sc.rt2[..size]);
+
+            all_ok &= ok;
+            printf(
+                c"hwccmp size=%4d enc_sw=%dus enc_hw=%dus dec_hw=%dus rc=%d/%d ok=%d (dram=%d)\n".as_ptr(),
+                size as c_int,
+                (t1 - t0) as c_int,
+                (t3 - t2) as c_int,
+                (t5 - t4) as c_int,
+                rc_sw,
+                rc_hw,
+                ok as c_int,
+                in_dram as c_int,
+            );
+        }
+
+        // Edge-case + misaligned (+1/+2/+3, incl. QoS Data offset +2 & 4-addr 30 B AAD) sweep.
+        for mis in 0..4usize {
+            for &size in [0usize, 1, 15, 16, 17, 63].iter() {
+                let rc_sw = rs_crypto_aes_ccm_encrypt_sw(
+                    key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 30,
+                    sc.plain.as_ptr().add(mis), size, sc.cipher_a.as_mut_ptr().add(mis),
+                    tag_a.as_mut_ptr(), tag_len,
+                );
+                let rc_hw = rs_crypto_aes_ccm_encrypt_hw(
+                    key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 30,
+                    sc.plain.as_ptr().add(mis), size, sc.cipher_b.as_mut_ptr().add(mis),
+                    tag_b.as_mut_ptr(), tag_len,
+                );
+                let rc_dhw = rs_crypto_aes_ccm_decrypt_hw(
+                    key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 30,
+                    sc.cipher_b.as_ptr().add(mis), size, tag_b.as_ptr(), tag_len,
+                    sc.rt2.as_mut_ptr().add(mis),
+                );
+                all_ok &= rc_sw == 0
+                    && rc_hw == 0
+                    && rc_dhw == 0
+                    && eq(&sc.cipher_a[mis..mis + size], &sc.cipher_b[mis..mis + size])
+                    && eq(&tag_a[..], &tag_b[..])
+                    && eq(&sc.rt2[mis..mis + size], &sc.plain[mis..mis + size]);
+            }
+        }
+
+        // Verify dispatcher fallback on oversized AAD (48 B > HW_MAX_AAD = 46 B -> -4 on _hw, 0 via dispatcher).
+        let big_aad = [0x77u8; 48];
+        let rc_unsup = rs_crypto_aes_ccm_encrypt_hw(
+            key.as_ptr(), nonce.as_ptr(), 13, big_aad.as_ptr(), big_aad.len(),
+            sc.plain.as_ptr(), 32, sc.cipher_b.as_mut_ptr(), tag_b.as_mut_ptr(), tag_len,
+        );
+        let rc_disp_e = rs_crypto_aes_ccm_encrypt(
+            key.as_ptr(), nonce.as_ptr(), 13, big_aad.as_ptr(), big_aad.len(),
+            sc.plain.as_ptr(), 32, sc.cipher_b.as_mut_ptr(), tag_b.as_mut_ptr(), tag_len,
+        );
+        let rc_disp_d = rs_crypto_aes_ccm_decrypt(
+            key.as_ptr(), nonce.as_ptr(), 13, big_aad.as_ptr(), big_aad.len(),
+            sc.cipher_b.as_ptr(), 32, tag_b.as_ptr(), tag_len, sc.rt2.as_mut_ptr(),
+        );
+        all_ok &= rc_unsup == -4 && rc_disp_e == 0 && rc_disp_d == 0 && eq(&sc.rt2[..32], &sc.plain[..32]);
+
+        // 10x warm loop at 1460 B (iter 0 = first-in-loop, iters 1..=10 = 10x warm stats).
+        const BENCH_LEN: usize = 1460;
+        const WARM_ITERS: usize = 10;
+        let (mut enc_hw_cold, mut dec_hw_cold, mut enc_sw_cold, mut dec_sw_cold) = (0i64, 0i64, 0i64, 0i64);
+        let (mut enc_hw_sum, mut enc_hw_min, mut enc_hw_max) = (0i64, i64::MAX, 0i64);
+        let (mut dec_hw_sum, mut dec_hw_min, mut dec_hw_max) = (0i64, i64::MAX, 0i64);
+        let (mut enc_sw_sum, mut enc_sw_min, mut enc_sw_max) = (0i64, i64::MAX, 0i64);
+        let (mut dec_sw_sum, mut dec_sw_min, mut dec_sw_max) = (0i64, i64::MAX, 0i64);
+
+        for iter in 0..=WARM_ITERS {
+            let t0 = bindings::esp_timer_get_time();
+            let r_eh = rs_crypto_aes_ccm_encrypt_hw(
+                key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 22,
+                sc.plain.as_ptr().add(2), BENCH_LEN, sc.cipher_b.as_mut_ptr().add(2),
+                tag_b.as_mut_ptr(), tag_len,
+            );
+            let t1 = bindings::esp_timer_get_time();
+            let r_dh = rs_crypto_aes_ccm_decrypt_hw(
+                key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 22,
+                sc.cipher_b.as_ptr().add(2), BENCH_LEN, tag_b.as_ptr(), tag_len,
+                sc.rt2.as_mut_ptr(),
+            );
+            let t2 = bindings::esp_timer_get_time();
+            let r_es = rs_crypto_aes_ccm_encrypt_sw(
+                key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 22,
+                sc.plain.as_ptr().add(2), BENCH_LEN, sc.cipher_a.as_mut_ptr().add(2),
+                tag_a.as_mut_ptr(), tag_len,
+            );
+            let t3 = bindings::esp_timer_get_time();
+            let r_ds = rs_crypto_aes_ccm_decrypt_sw(
+                key.as_ptr(), nonce.as_ptr(), 13, aad.as_ptr(), 22,
+                sc.cipher_a.as_ptr().add(2), BENCH_LEN, tag_a.as_ptr(), tag_len,
+                sc.rt1.as_mut_ptr(),
+            );
+            let t4 = bindings::esp_timer_get_time();
+
+            all_ok &= r_eh == 0 && r_dh == 0 && r_es == 0 && r_ds == 0;
+            let (deh, ddh, des, dds) = (t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+            if iter == 0 {
+                enc_hw_cold = deh;
+                dec_hw_cold = ddh;
+                enc_sw_cold = des;
+                dec_sw_cold = dds;
+            } else {
+                enc_hw_sum += deh;
+                enc_hw_min = enc_hw_min.min(deh);
+                enc_hw_max = enc_hw_max.max(deh);
+                dec_hw_sum += ddh;
+                dec_hw_min = dec_hw_min.min(ddh);
+                dec_hw_max = dec_hw_max.max(ddh);
+                enc_sw_sum += des;
+                enc_sw_min = enc_sw_min.min(des);
+                enc_sw_max = enc_sw_max.max(des);
+                dec_sw_sum += dds;
+                dec_sw_min = dec_sw_min.min(dds);
+                dec_sw_max = dec_sw_max.max(dds);
+            }
+        }
+
+        free(scratch_ptr as *mut c_void);
+
+        let (mut ok1, mut unsup1, mut err1) = (0u32, 0u32, 0u32);
+        rs_crypto_aes_ccm_hw_stats(&mut ok1, &mut unsup1, &mut err1);
+
+        printf(
+            c"hwccmp 1460B 10x: enc_hw cold=%dus warm=%d/%d/%dus | dec_hw cold=%dus warm=%d/%d/%dus\n"
+                .as_ptr(),
+            enc_hw_cold as c_int,
+            (enc_hw_sum / WARM_ITERS as i64) as c_int,
+            enc_hw_min as c_int,
+            enc_hw_max as c_int,
+            dec_hw_cold as c_int,
+            (dec_hw_sum / WARM_ITERS as i64) as c_int,
+            dec_hw_min as c_int,
+            dec_hw_max as c_int,
+        );
+        printf(
+            c"hwccmp 1460B 10x: enc_sw cold=%dus warm=%d/%d/%dus | dec_sw cold=%dus warm=%d/%d/%dus\n"
+                .as_ptr(),
+            enc_sw_cold as c_int,
+            (enc_sw_sum / WARM_ITERS as i64) as c_int,
+            enc_sw_min as c_int,
+            enc_sw_max as c_int,
+            dec_sw_cold as c_int,
+            (dec_sw_sum / WARM_ITERS as i64) as c_int,
+            dec_sw_min as c_int,
+            dec_sw_max as c_int,
+        );
+        printf(
+            c"hwccmp stats: before=%lu/%lu/%lu after=%lu/%lu/%lu delta=%lu/%lu/%lu\n".as_ptr(),
+            ok0 as c_ulong,
+            unsup0 as c_ulong,
+            err0 as c_ulong,
+            ok1 as c_ulong,
+            unsup1 as c_ulong,
+            err1 as c_ulong,
+            ok1.wrapping_sub(ok0) as c_ulong,
+            unsup1.wrapping_sub(unsup0) as c_ulong,
+            err1.wrapping_sub(err0) as c_ulong,
+        );
+        printf(
+            c"hwccmp verdict: %s\n".as_ptr(),
+            if all_ok { c"PASS" } else { c"FAIL" }.as_ptr() as *const c_char,
+        );
+    }
+
     unsafe fn cli_handle_scan(argc: usize, argv: &[*mut c_char]) {
         let mut sc: bindings::wifi_scan_config_t = mem::zeroed();
         sc.scan_type = bindings::wifi_scan_type_t_WIFI_SCAN_TYPE_ACTIVE;
@@ -1476,6 +1837,7 @@ pub mod device {
             cli_handle_ble(argc, &argv);
         } else if strcmp(argv[0], c"crypto".as_ptr()) == 0 {
             if argc >= 2 && strcmp(argv[1], c"probe".as_ptr()) == 0 {
+                cli_print_hwccmp_stats(c"crypto probe:".as_ptr());
                 printf(c"hw crypto slot probe (0..24):\n".as_ptr());
                 for slot in 0u8..25u8 {
                     let mut p = openmac_hal::HwCryptoSlotProbe::default();
@@ -1552,8 +1914,15 @@ pub mod device {
             } else if argc >= 2 && strcmp(argv[1], c"hwdisarm".as_ptr()) == 0 {
                 openmac_hal::openmac_hw_crypto_disarm();
                 printf(c"crypto hwdisarm done\n".as_ptr());
+            } else if argc >= 2 && strcmp(argv[1], c"hwstats".as_ptr()) == 0 {
+                cli_print_hwccmp_stats(c"crypto".as_ptr());
+            } else if argc >= 2 && strcmp(argv[1], c"hwccmp".as_ptr()) == 0 {
+                cli_handle_hwccmp();
             } else {
-                printf(c"usage: crypto probe | hwtx <slot> <pn> [feat9] | hwdisarm\n".as_ptr());
+                printf(
+                    c"usage: crypto probe | hwstats | hwtx <slot> <pn> <mode> [feat9|noarm] | hwdisarm | hwccmp\n"
+                        .as_ptr(),
+                );
             }
         } else if strcmp(argv[0], c"sdr".as_ptr()) == 0 {
             cli_handle_sdr(argc, &argv);

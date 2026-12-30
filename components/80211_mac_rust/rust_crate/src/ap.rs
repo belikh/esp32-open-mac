@@ -13,7 +13,7 @@ use core::marker::PhantomData;
 use crate::ampdu::{
     decode_ba_param_set, decode_delba_param_set, decode_ssc, encode_ba_param_set, encode_ssc,
     send_compressed_bar, AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector,
-    MAX_AMPDU_FRAME_LEN,
+    DEFAULT_BA_WIN_SIZE, HW_BA_RX_SCOREBOARD_WIN_SIZE, MAX_AMPDU_FRAME_LEN,
 };
 use crate::crypto::{
     ccmp_decrypt_frame, ccmp_encrypt_frame, fill_random, next_ccmp_pn, CryptoError, Key16, Key32,
@@ -168,7 +168,7 @@ impl Default for ApConfig {
             ampdu_enabled: true,
             ampdu_rx_hw: true,
             hw_crypto_enabled: true,
-            ba_win_size: 8,
+            ba_win_size: DEFAULT_BA_WIN_SIZE,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
         }
     }
@@ -199,7 +199,7 @@ impl ApConfig {
             ampdu_enabled: c.ampdu_enabled,
             ampdu_rx_hw: true,
             hw_crypto_enabled: c.hw_crypto_enabled,
-            ba_win_size: 8,
+            ba_win_size: DEFAULT_BA_WIN_SIZE,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
         }
     }
@@ -288,6 +288,7 @@ pub struct ApClient {
     pub mgmt_rx_replay: ReplayCounter,
     pub pmf_active: bool,
     pub ps_mode: bool,
+    pub pending_ampdu_bar: bool,
     pub last_ps_enter_us: i64,
     pub rate_caps: PeerRateCaps,
     pub last_seen_us: i64,
@@ -313,6 +314,7 @@ impl ApClient {
             mgmt_rx_replay: ReplayCounter::new(),
             pmf_active: false,
             ps_mode: false,
+            pending_ampdu_bar: false,
             last_ps_enter_us: 0,
             rate_caps: PeerRateCaps {
                 ht_capable: false,
@@ -458,7 +460,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 ampdu_enabled: true,
                 ampdu_rx_hw: true,
                 hw_crypto_enabled: true,
-                ba_win_size: 8,
+                ba_win_size: DEFAULT_BA_WIN_SIZE,
                 link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
             },
             active: false,
@@ -1886,6 +1888,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 .is_ok()
         };
 
+        self.stage_pending_ampdu_bars(ba, ampdu_tx);
         while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
             let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
         }
@@ -2520,6 +2523,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                     if let Some((ba_params, delivered)) = ba_res {
                         self.stats.ba_rx_reordered =
                             self.stats.ba_rx_reordered.saturating_add(delivered as u32);
+                        self.sync_peer_rx_hw_ba(&ta, io, ba);
                         let resp = ControlFrame::compressed_ba(
                             ta,
                             self.cfg.own_mac,
@@ -2535,10 +2539,10 @@ impl<IO: MacBackendIo> ApCore<IO> {
                             let _ = io.tx_80211(TxFrameRequest {
                                 payload: &buf[..len],
                                 rate: mgmt_rate().phy_rate,
-                                flags: sys::RS_TX_FLAG_NONE as u8,
+                                flags: sys::RS_TX_FLAG_NO_ACK as u8,
                                 crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
                                 tid: 0,
-                                tx_retries_limit: 7,
+                                tx_retries_limit: 1,
                                 tx_ctx: 0,
                             });
                         }
@@ -2883,11 +2887,52 @@ impl<IO: MacBackendIo> ApCore<IO> {
         self.send_unicast_to_client(idx, da, sa, ethertype, payload, now_us, io, rates, ba, ampdu_tx)
     }
 
+    pub(crate) fn stage_pending_ampdu_bars(
+        &mut self,
+        ba: &BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+    ) {
+        for idx in 0..MAX_AP_CLIENTS {
+            if self.clients[idx].in_use
+                && self.clients[idx].pending_ampdu_bar
+                && !self.clients[idx].ps_mode
+            {
+                self.clients[idx].pending_ampdu_bar = false;
+                ba.record_pending_bars_for_established_tx(&self.clients[idx].mac, ampdu_tx);
+            }
+        }
+    }
+
+    fn sync_peer_rx_hw_ba<B: MacBackendIo>(
+        &self,
+        peer: &MacAddr,
+        io: &mut B,
+        ba: &mut BaSessionTable,
+    ) {
+        if self.cfg.ampdu_rx_hw {
+            let vif = self.cfg.hw_filter_slot;
+            ba.drain_peer_rx_hw_resync(peer, |tid, new_ssn| {
+                let _ = io.hw_ba_rx_setup_vif(
+                    vif,
+                    peer,
+                    tid,
+                    new_ssn,
+                    HW_BA_RX_SCOREBOARD_WIN_SIZE,
+                );
+            });
+        } else {
+            ba.clear_peer_rx_hw_resync(peer);
+        }
+    }
+
     pub fn on_tx_status(&mut self, status: &TxOutcome, now_us: i64, rates: &mut PeerRateTable) {
         if !self.active {
             return;
         }
         if let Some(idx) = self.find_client_idx(&status.peer_mac) {
+            if !status.acked && (status.flags & (sys::RS_TX_FLAG_AMPDU as u8)) != 0 {
+                self.clients[idx].pending_ampdu_bar = true;
+            }
             // Skip un-ACKed status updates while the client is dozing or within 30 ms
             // of entering PM=1 so frames already armed in HW TX slots right as the
             // station went to sleep never poison Minstrel rate selection.
@@ -2915,6 +2960,11 @@ impl<IO: MacBackendIo> ApCore<IO> {
             return;
         }
 
+        self.stage_pending_ampdu_bars(ba, ampdu_tx);
+        while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
+            let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
+        }
+
         for slot in &mut self.ps_pool {
             if slot.in_use && now_us.saturating_sub(slot.queued_us) > PS_QUEUE_EXPIRE_US {
                 slot.in_use = false;
@@ -2933,6 +2983,8 @@ impl<IO: MacBackendIo> ApCore<IO> {
             if !self.clients[idx].in_use {
                 continue;
             }
+            let client_mac = self.clients[idx].mac;
+            self.sync_peer_rx_hw_ba(&client_mac, io, ba);
             if now_us.saturating_sub(self.clients[idx].last_seen_us) >= CLIENT_IDLE_TIMEOUT_US {
                 self.remove_client_idx(
                     idx,
@@ -3076,6 +3128,8 @@ impl<IO: MacBackendIo> ApNode<IO> {
 
     pub fn on_tx_status(&mut self, status: &TxOutcome, now_us: i64) {
         self.core.on_tx_status(status, now_us, &mut self.rates);
+        self.core
+            .stage_pending_ampdu_bars(&self.ba, &mut self.ampdu_tx);
     }
 
     #[inline]
@@ -3177,6 +3231,7 @@ mod tests {
         fail_tx_80211: bool,
         ampdu_batches: u32,
         last_ba_rx_vif: Option<u8>,
+        ba_rx_setups: std::vec::Vec<(u8, MacAddr, u8, u16, u8)>,
     }
 
     impl SimIo {
@@ -3195,6 +3250,7 @@ mod tests {
                 fail_tx_80211: false,
                 ampdu_batches: 0,
                 last_ba_rx_vif: None,
+                ba_rx_setups: std::vec::Vec::new(),
             }
         }
     }
@@ -3271,8 +3327,17 @@ mod tests {
             self.hw_keys[slot as usize] = None;
         }
         fn hw_ba_rx_setup(&mut self, _: &MacAddr, _: u8, _: u16, _: u8) -> bool { true }
-        fn hw_ba_rx_setup_vif(&mut self, if_idx: u8, _: &MacAddr, _: u8, _: u16, _: u8) -> bool {
+        fn hw_ba_rx_setup_vif(
+            &mut self,
+            if_idx: u8,
+            peer_mac: &MacAddr,
+            tid: u8,
+            ssn: u16,
+            win_size: u8,
+        ) -> bool {
             self.last_ba_rx_vif = Some(if_idx);
+            self.ba_rx_setups
+                .push((if_idx, *peer_mac, tid, ssn, win_size));
             true
         }
         fn hw_ba_rx_teardown(&mut self, _: &MacAddr, _: u8) {}
@@ -4440,6 +4505,156 @@ mod tests {
                 assert_eq!(seq, (p + 1) & 0x0fff);
             }
             prev_seq = Some(seq);
+        }
+    }
+
+    #[test]
+    fn ap_compressed_ba_uses_no_ack_and_failed_ampdu_schedules_bar_and_resyncs_hw_ba() {
+        let ap_mac = [0x02, 0x51, 0x00, 0x00, 0x00, 0x01];
+        let sta_mac = [0x02, 0x61, 0x00, 0x00, 0x00, 0x02];
+        let mut cfg = ApConfig::default();
+        cfg.own_mac = ap_mac;
+        cfg.hw_filter_slot = 1;
+        cfg.auth_mode = AuthMode::Open;
+        cfg.beacon_interval_tu = 1000;
+        cfg.ssid[..6].copy_from_slice(b"ba-fix");
+        cfg.ssid_len = 6;
+
+        #[cfg(openmac_target_esp32s3)]
+        assert_eq!(cfg.ba_win_size, 32);
+
+        let mut ap: std::boxed::Box<ApNode<SimIo>> = unsafe {
+            let layout = std::alloc::Layout::new::<ApNode<SimIo>>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut ApNode<SimIo>;
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        };
+        ap.init(cfg, 0);
+        let mut io = SimIo::new(ap_mac, 99);
+        assert!(ap.start(1_000, &mut io));
+        io.tx_queue.clear();
+
+        ap.core.clients[0].in_use = true;
+        ap.core.clients[0].mac = sta_mac;
+        ap.core.clients[0].aid = 1;
+        ap.core.clients[0].state = ApClientState::Authorized;
+
+        // Establish RX BA at SSN = 10 and TX BA at SSN = 0 (advanced to next_seq = 8).
+        let _ = ap
+            .ba
+            .handle_addba_request(sta_mac, 0, 1, 10, DEFAULT_BA_WIN_SIZE, 0, 1_000);
+        for _ in 0..8 {
+            let _ = ap.ba.assign_tx_seq(&sta_mac, 0);
+        }
+        let addba_tx = ap.ba.initiate_addba(sta_mac, 0, DEFAULT_BA_WIN_SIZE, 0, 1_000).unwrap();
+        assert!(ap.ba.handle_addba_response(
+            &sta_mac,
+            0,
+            addba_tx.dialog_token,
+            0,
+            DEFAULT_BA_WIN_SIZE,
+            0,
+            1_500,
+        ));
+        io.ba_rx_setups.clear();
+
+        // 1) Non-advancing BAR (SSN = 10) emits Compressed BA (0x94) with NO_ACK + retries=1, no HW resync.
+        let mut bar_buf = [0u8; 32];
+        let bar_len = {
+            let mut w = BufWriter::new(&mut bar_buf);
+            ControlFrame::compressed_bar(ap_mac, sta_mac, 0, 10)
+                .write(&mut w)
+                .unwrap();
+            w.len()
+        };
+        let meta = rx_meta(1);
+        ap.on_rx_frame(&bar_buf[..bar_len], &meta, RxCryptoStatus::None, 2_000, &mut io);
+        assert_eq!(io.tx_queue.len(), 1);
+        assert_eq!(io.tx_queue[0].payload[0], 0x94);
+        assert_eq!(io.tx_queue[0].flags, sys::RS_TX_FLAG_NO_ACK as u8);
+        assert_eq!(io.tx_queue[0].tx_retries_limit, 1);
+        assert!(io.ba_rx_setups.is_empty());
+        io.tx_queue.clear();
+
+        // 2) Advancing BAR (SSN = 15 > 10) triggers hw_ba_rx_setup_vif(..., 15, 64) + NO_ACK BA.
+        let bar2_len = {
+            let mut w = BufWriter::new(&mut bar_buf);
+            ControlFrame::compressed_bar(ap_mac, sta_mac, 0, 15)
+                .write(&mut w)
+                .unwrap();
+            w.len()
+        };
+        ap.on_rx_frame(&bar2_len.min(bar_buf.len()).pipe_slice(&bar_buf), &meta, RxCryptoStatus::None, 3_000, &mut io);
+        assert_eq!(io.ba_rx_setups, vec![(1, sta_mac, 0, 15, 64)]);
+        assert_eq!(io.tx_queue.len(), 1);
+        assert_eq!(io.tx_queue[0].payload[0], 0x94);
+        assert_eq!(io.tx_queue[0].flags, sys::RS_TX_FLAG_NO_ACK as u8);
+        assert_eq!(io.tx_queue[0].tx_retries_limit, 1);
+        io.tx_queue.clear();
+        io.ba_rx_setups.clear();
+
+        // 3) Buffer out-of-order QoS Data at seq = 16 (gap at 15), age out after 15 ms -> HW BA resync to 17.
+        let mut qos_buf = [0u8; 64];
+        let qos_len = {
+            let mut w = BufWriter::new(&mut qos_buf);
+            MacHeader::data_3addr(Some(0), true, false, ap_mac, sta_mac, ap_mac, 16)
+                .write(&mut w)
+                .unwrap();
+            (LlcSnap { ethertype: 0x0800 }).write(&mut w).unwrap();
+            w.write_bytes(&[0x42; 8]).unwrap();
+            w.len()
+        };
+        ap.on_rx_frame(&qos_buf[..qos_len], &meta, RxCryptoStatus::None, 4_000, &mut io);
+        assert!(io.ba_rx_setups.is_empty());
+        ap.tick(19_500, &mut io);
+        assert_eq!(io.ba_rx_setups, vec![(1, sta_mac, 0, 17, 64)]);
+        io.ba_rx_setups.clear();
+        io.tx_queue.clear();
+
+        // When ampdu_rx_hw == false, gap ageing still advances SW reorder without calling hw_ba_rx_setup_vif.
+        ap.core.cfg.ampdu_rx_hw = false;
+        let qos2_len = {
+            let mut w = BufWriter::new(&mut qos_buf);
+            MacHeader::data_3addr(Some(0), true, false, ap_mac, sta_mac, ap_mac, 18)
+                .write(&mut w)
+                .unwrap();
+            (LlcSnap { ethertype: 0x0800 }).write(&mut w).unwrap();
+            w.write_bytes(&[0x43; 8]).unwrap();
+            w.len()
+        };
+        ap.on_rx_frame(&qos_buf[..qos2_len], &meta, RxCryptoStatus::None, 20_000, &mut io);
+        ap.tick(36_000, &mut io);
+        assert!(io.ba_rx_setups.is_empty());
+
+        // 4) Failed A-MPDU TX status schedules and transmits Compressed BAR (0x84) at next_tx_seq = 8.
+        io.tx_queue.clear();
+        ap.on_tx_status(
+            &TxOutcome {
+                peer_mac: sta_mac,
+                rate: PHY_RATE_MCS7_SGI,
+                flags: sys::RS_TX_FLAG_AMPDU as u8,
+                retry_count: 7,
+                acked: false,
+                tx_ctx: 0,
+            },
+            37_000,
+        );
+        ap.tick(37_100, &mut io);
+        let bar_tx = io
+            .tx_queue
+            .iter()
+            .find(|t| !t.payload.is_empty() && t.payload[0] == 0x84)
+            .expect("failed A-MPDU TX must emit Compressed BAR (0x84)");
+        let parsed_bar = ControlFrame::parse(&bar_tx.payload).unwrap();
+        assert_eq!(parsed_bar.starting_seq_num(), 8);
+    }
+
+    trait SliceTakeExt {
+        fn pipe_slice<'a>(self, buf: &'a [u8]) -> &'a [u8];
+    }
+    impl SliceTakeExt for usize {
+        fn pipe_slice<'a>(self, buf: &'a [u8]) -> &'a [u8] {
+            &buf[..self]
         }
     }
 }
