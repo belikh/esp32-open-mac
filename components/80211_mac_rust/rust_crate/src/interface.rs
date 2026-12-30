@@ -19,7 +19,11 @@ pub mod device {
     const NUM_TX_SMART_FRAME_BUFFERS: usize = 18;
     const SMART_FRAME_DMA_HEADROOM_BYTES: usize = 16 * 1024;
     const NUM_TX_STATUS_BUFFERS: usize = 32;
-    const NUM_RX_BUFFERS: usize = 4;
+    const MIN_RX_BUFFERS: usize = 4;
+    #[cfg(openmac_target_esp32s3)]
+    const NUM_RX_BUFFERS: usize = 32;
+    #[cfg(not(openmac_target_esp32s3))]
+    const NUM_RX_BUFFERS: usize = 12;
     const MAC_EVENT_QUEUE_DEPTH: u32 = 64;
     const MAC_EVENT_QUEUE_TX_RESERVE: u32 = 16;
     const MAC_CMD_QUEUE_DEPTH: u32 = 16;
@@ -198,10 +202,40 @@ pub mod device {
         *MAC_CMD_QUEUE.get() = cmd_q;
 
         let dma_caps = idf::MALLOC_CAP_DMA | idf::MALLOC_CAP_INTERNAL;
+        const MALLOC_CAP_SPIRAM: u32 = 1 << 10;
+        let psram_caps = MALLOC_CAP_SPIRAM | idf::MALLOC_CAP_8BIT;
+        let int_caps = idf::MALLOC_CAP_INTERNAL | idf::MALLOC_CAP_8BIT;
         let rx_list = &mut *MAC_RX_FRAME_LIST.get();
-        for slot in rx_list.iter_mut() {
-            let buffer = idf::heap_caps_malloc(IEEE80211_MAX_PAYLOAD_LEN, dma_caps) as *mut u8;
-            assert_internal_dma_ptr(buffer as *const c_void);
+        for (idx, slot) in rx_list.iter_mut().enumerate() {
+            // Netif RX buffers are pure CPU Ethernet buffers wrapped as lwIP
+            // `PBUF_REF`s (never touched by Wi-Fi DMA). Prefer PSRAM first so
+            // all 32 slots cost zero internal DMA SRAM, falling back to internal
+            // 8-bit RAM when PSRAM is absent.
+            let mut buffer =
+                idf::heap_caps_malloc(IEEE80211_MAX_PAYLOAD_LEN, psram_caps) as *mut u8;
+            if buffer.is_null() {
+                if idx >= MIN_RX_BUFFERS
+                    && idf::heap_caps_get_free_size(dma_caps)
+                        < SMART_FRAME_DMA_HEADROOM_BYTES + IEEE80211_MAX_PAYLOAD_LEN
+                {
+                    slot.buffer = ptr::null_mut();
+                    slot.buffersize = 0;
+                    slot.in_use = false;
+                    break;
+                }
+                buffer = idf::heap_caps_malloc(IEEE80211_MAX_PAYLOAD_LEN, int_caps) as *mut u8;
+            }
+            if buffer.is_null() {
+                assert!(
+                    idx >= MIN_RX_BUFFERS,
+                    "interface_init: baseline netif rx buffer OOM"
+                );
+                slot.buffer = ptr::null_mut();
+                slot.buffersize = 0;
+                slot.in_use = false;
+                break;
+            }
+            assert!(((buffer as usize) & 0x3) == 0);
             slot.buffer = buffer;
             slot.buffersize = IEEE80211_MAX_PAYLOAD_LEN;
             slot.in_use = false;
@@ -314,7 +348,7 @@ pub mod device {
         let mut found = ptr::null_mut();
         RX_FRAME_MUX.enter();
         for slot in (*MAC_RX_FRAME_LIST.get()).iter_mut() {
-            if !slot.in_use && slot.buffersize >= size_required {
+            if !slot.in_use && !slot.buffer.is_null() && slot.buffersize >= size_required {
                 slot.in_use = true;
                 found = slot.buffer;
                 break;

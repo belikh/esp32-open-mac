@@ -10,7 +10,7 @@ use core::marker::PhantomData;
 use crate::ampdu::{
     decode_ba_param_set, decode_delba_param_set, decode_ssc, encode_ba_param_set, encode_ssc,
     send_compressed_bar, AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector,
-    HW_BA_RX_SCOREBOARD_WIN_SIZE, MAX_AMPDU_FRAME_LEN,
+    DEFAULT_BA_WIN_SIZE, HW_BA_RX_SCOREBOARD_WIN_SIZE, MAX_AMPDU_FRAME_LEN,
 };
 use crate::crypto::{ccmp_encrypt_frame, next_ccmp_pn};
 use crate::ffi;
@@ -43,6 +43,7 @@ pub struct MeshConfig {
     pub bandwidth: ChannelBandwidth,
     pub ht_enabled: bool,
     pub ampdu_enabled: bool,
+    pub ampdu_rx_enabled: bool,
     pub hw_crypto_enabled: bool,
     pub hw_crypto_mesh_data: bool,
     pub sae_enabled: bool,
@@ -74,6 +75,7 @@ impl Default for MeshConfig {
             bandwidth: ChannelBandwidth::Bw20,
             ht_enabled: true,
             ampdu_enabled: true,
+            ampdu_rx_enabled: true,
             hw_crypto_enabled: true,
             hw_crypto_mesh_data: false,
             sae_enabled: true,
@@ -85,7 +87,7 @@ impl Default for MeshConfig {
             beacon_interval_tu: 100,
             root_mode: MeshRootMode::NonRoot,
             rann_interval_ms: 5000,
-            ba_win_size: 8,
+            ba_win_size: DEFAULT_BA_WIN_SIZE,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
             anti_clogging_enabled: false,
         }
@@ -101,6 +103,7 @@ impl From<&OpenMacConfig> for MeshConfig {
             bandwidth: c.bandwidth,
             ht_enabled: c.ht_enabled,
             ampdu_enabled: c.ampdu_enabled,
+            ampdu_rx_enabled: true,
             hw_crypto_enabled: c.hw_crypto_enabled,
             hw_crypto_mesh_data: false,
             sae_enabled: c.mesh_sae_enable,
@@ -120,7 +123,7 @@ impl From<&OpenMacConfig> for MeshConfig {
                 MeshRootMode::NonRoot
             },
             rann_interval_ms: 5000,
-            ba_win_size: 8,
+            ba_win_size: DEFAULT_BA_WIN_SIZE,
             link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
             anti_clogging_enabled: false,
         }
@@ -207,6 +210,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                 bandwidth: ChannelBandwidth::Bw20,
                 ht_enabled: true,
                 ampdu_enabled: true,
+                ampdu_rx_enabled: true,
                 hw_crypto_enabled: true,
                 hw_crypto_mesh_data: false,
                 sae_enabled: true,
@@ -218,7 +222,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                 beacon_interval_tu: 100,
                 root_mode: MeshRootMode::NonRoot,
                 rann_interval_ms: 5000,
-                ba_win_size: 8,
+                ba_win_size: DEFAULT_BA_WIN_SIZE,
                 link_fail_threshold: DEFAULT_LINK_FAIL_THRESHOLD,
                 anti_clogging_enabled: false,
             },
@@ -402,8 +406,8 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                 starting_seq_ctrl,
             } => {
                 let (_, immediate_ba, tid, win_size) = decode_ba_param_set(ba_param_set);
-                if !self.cfg.ampdu_enabled {
-                    // Decline incoming ADDBA when A-MPDU aggregation is disabled so the
+                if !self.cfg.ampdu_enabled || !self.cfg.ampdu_rx_enabled {
+                    // Decline incoming ADDBA when RX A-MPDU aggregation is disabled so the
                     // mesh peer uses HT single-MPDU SIFS Auto-ACK without arming HW RX BA.
                     let seq = self.peering.next_seq_num();
                     let resp_act = BlockAckAction::AddbaResp {
@@ -437,7 +441,7 @@ impl<IO: MacBackendIo> MeshNode<IO> {
                     now_us,
                 );
                 if resp.should_setup_hw {
-                    let _ = io.hw_ba_rx_setup(&hdr.addr2, resp.tid, ssn, resp.win_size);
+                    let _ = io.hw_ba_rx_setup_vif(0, &hdr.addr2, resp.tid, ssn, resp.win_size);
                 }
                 self.addba_rx = self.addba_rx.saturating_add(1);
 

@@ -671,8 +671,64 @@ impl<'a, IO: MacBackendIo> MacBackendIo for QueuedBackendIo<'a, IO> {
         rate: u32,
         tx_ctx: usize,
     ) -> Result<(), ()> {
-        self.inner
-            .tx_ampdu_batch(requests, tid, flags, crypto_key_slot, rate, tx_ctx)
+        if requests.is_empty() {
+            return Err(());
+        }
+        let first = &requests[0].payload;
+        let is_ap_data = self.sleep_tbl.active
+            && first.len() >= 16
+            && first[10..16] == self.sleep_tbl.ap_mac;
+
+        if is_ap_data {
+            self.q_ap
+                .drain_ap(&self.sleep_tbl, self.now_us, self.inner);
+            let ra: MacAddr = [first[4], first[5], first[6], first[7], first[8], first[9]];
+            if self.sleep_tbl.is_sleeping(&ra) || self.q_ap.has_frames_for_ra(&ra) {
+                if TX_SW_QUEUE_SLOTS.saturating_sub(self.q_ap.count) < requests.len()
+                    || requests
+                        .iter()
+                        .any(|r| r.payload.is_empty() || r.payload.len() > TX_SW_MAX_FRAME_LEN)
+                {
+                    return Err(());
+                }
+                let strip_ampdu = !(sys::RS_TX_FLAG_AMPDU as u8);
+                for r in requests {
+                    let single = TxFrameRequest {
+                        payload: r.payload,
+                        rate: if r.rate != 0 { r.rate } else { rate },
+                        flags: (r.flags | flags) & strip_ampdu,
+                        crypto_key_slot: if r.crypto_key_slot
+                            != crate::types::RS_CRYPTO_KEY_SLOT_NONE_U8
+                        {
+                            r.crypto_key_slot
+                        } else {
+                            crypto_key_slot
+                        },
+                        tid: r.tid,
+                        tx_retries_limit: if r.tx_retries_limit != 0 {
+                            r.tx_retries_limit
+                        } else {
+                            7
+                        },
+                        tx_ctx: if r.tx_ctx != 0 { r.tx_ctx } else { tx_ctx },
+                    };
+                    self.q_ap.enqueue(&single, self.now_us)?;
+                }
+                return Ok(());
+            }
+            if self.q_ap.has_runnable_ap(&self.sleep_tbl) {
+                return Err(());
+            }
+            self.inner
+                .tx_ampdu_batch(requests, tid, flags, crypto_key_slot, rate, tx_ctx)
+        } else {
+            self.q_mesh.drain_fifo(self.inner);
+            if !self.q_mesh.is_empty() {
+                return Err(());
+            }
+            self.inner
+                .tx_ampdu_batch(requests, tid, flags, crypto_key_slot, rate, tx_ctx)
+        }
     }
     #[inline]
     fn rx_to_netif(
@@ -4736,5 +4792,146 @@ mod tests {
         );
         assert_eq!(rt1.tx_sw_q_ap.len(), 0);
         assert_eq!(rt1.ap().unwrap().external_tim_mask, 0);
+    }
+
+    #[test]
+    fn queued_backend_tx_ampdu_batch_parks_sleeping_ap_client_and_respects_fifo() {
+        struct BatchMockIo {
+            allow_single: bool,
+            ampdu_batches: usize,
+            single_txs: std::vec::Vec<std::vec::Vec<u8>>,
+        }
+        impl MacBackendIo for BatchMockIo {
+            fn now_us(&self) -> i64 { 0 }
+            fn fill_random(&mut self, out: &mut [u8]) -> Result<(), ()> { out.fill(0x5a); Ok(()) }
+            fn tx_80211(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+                if self.allow_single {
+                    self.single_txs.push(req.payload.to_vec());
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+            fn tx_ampdu_batch(&mut self, _: &[TxFrameRequest<'_>], _: u8, _: u8, _: u8, _: u32, _: usize) -> Result<(), ()> {
+                self.ampdu_batches += 1;
+                Ok(())
+            }
+            fn rx_to_netif(&mut self, _: sys::rs_mac_interface_type_t, _: &[u8]) -> Result<(), ()> { Ok(()) }
+            fn mark_iface_up(&mut self, _: sys::rs_mac_interface_type_t) {}
+            fn mark_iface_down(&mut self, _: sys::rs_mac_interface_type_t) {}
+            fn change_channel_ex(&mut self, _: u8, _: ChannelBandwidth) {}
+            fn set_operating_mode(&mut self, _: OperatingMode) {}
+            fn filters_set_scanning(&mut self, _: u8, _: &MacAddr) {}
+            fn filters_set_client(&mut self, _: u8, _: &MacAddr, _: &MacAddr) {}
+            fn filters_set_ap(&mut self, _: u8, _: &MacAddr) {}
+            fn filters_set_mesh(&mut self, _: u8, _: &MacAddr) {}
+            fn hw_crypto_set_key(&mut self, _: u8, _: &MacAddr, _: KeyCipher, _: &[u8; 16], _: bool) -> bool { false }
+            fn hw_crypto_clear_key(&mut self, _: u8) {}
+            fn hw_ba_rx_setup(&mut self, _: &MacAddr, _: u8, _: u16, _: u8) -> bool { true }
+            fn hw_ba_rx_teardown(&mut self, _: &MacAddr, _: u8) {}
+            fn get_iface_mac(&self, _: sys::rs_mac_interface_type_t) -> MacAddr { ZERO_MAC }
+            fn post_wifi_event(&mut self, _: i32, _: &[u8]) {}
+            fn notify_coex_tbtt(&mut self) {}
+            fn log(&self, _: u8, _: &str, _: &str) {}
+        }
+
+        use crate::types::RS_CRYPTO_KEY_SLOT_NONE_U8;
+
+        let ap_mac: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x09];
+        let sta_mac: MacAddr = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+        let mut sleep_tbl = ApClientSleepTable::inactive();
+        sleep_tbl.active = true;
+        sleep_tbl.ap_mac = ap_mac;
+        sleep_tbl.auth_macs[0] = sta_mac;
+        sleep_tbl.sleeping_mask = 1; // PM=1 sleeping client
+
+        let mut f1 = [0u8; 32];
+        let mut f2 = [0u8; 32];
+        for (i, f) in [&mut f1, &mut f2].into_iter().enumerate() {
+            f[0] = 0x88;
+            f[1] = 0x42;
+            f[4..10].copy_from_slice(&sta_mac);
+            f[10..16].copy_from_slice(&ap_mac);
+            f[24] = (i as u8) + 1;
+        }
+        let reqs = [
+            TxFrameRequest {
+                payload: &f1,
+                rate: 0x1d,
+                flags: (sys::RS_TX_FLAG_AMPDU | sys::RS_TX_FLAG_REPORT_STATUS) as u8,
+                crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
+                tid: 0,
+                tx_retries_limit: 7,
+                tx_ctx: 0,
+            },
+            TxFrameRequest {
+                payload: &f2,
+                rate: 0x1d,
+                flags: (sys::RS_TX_FLAG_AMPDU | sys::RS_TX_FLAG_REPORT_STATUS) as u8,
+                crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
+                tid: 0,
+                tx_retries_limit: 7,
+                tx_ctx: 0,
+            },
+        ];
+
+        let mut q_mesh = TxSwQueue::empty();
+        let mut q_ap = TxSwQueue::empty();
+        let mut inner = BatchMockIo {
+            allow_single: true,
+            ampdu_batches: 0,
+            single_txs: std::vec::Vec::new(),
+        };
+
+        // 1) Sleeping client: A-MPDU batch is parked into `q_ap` in order with RS_TX_FLAG_AMPDU stripped!
+        {
+            let mut qio = QueuedBackendIo::new(&mut inner, &mut q_mesh, &mut q_ap, sleep_tbl, 1000);
+            assert!(qio
+                .tx_ampdu_batch(&reqs, 0, sys::RS_TX_FLAG_AMPDU as u8, RS_CRYPTO_KEY_SLOT_NONE_U8, 0x1d, 0)
+                .is_ok());
+        }
+        assert_eq!(inner.ampdu_batches, 0);
+        assert_eq!(q_ap.len(), 2);
+        assert_eq!(q_ap.ap_tim_mask(&sleep_tbl), 1);
+
+        // 2) Client wakes (`sleeping_mask = 0`) while HW slots are temporarily full (`allow_single = false`):
+        //    next A-MPDU batch sees `has_frames_for_ra(&sta_mac)` and appends behind parked frames instead of overtaking!
+        sleep_tbl.sleeping_mask = 0;
+        inner.allow_single = false;
+        let mut f3 = f1;
+        f3[24] = 3;
+        let req3 = [TxFrameRequest {
+            payload: &f3,
+            rate: 0x1d,
+            flags: sys::RS_TX_FLAG_AMPDU as u8,
+            crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
+            tid: 0,
+            tx_retries_limit: 7,
+            tx_ctx: 0,
+        }];
+        {
+            let mut qio = QueuedBackendIo::new(&mut inner, &mut q_mesh, &mut q_ap, sleep_tbl, 2000);
+            assert!(qio
+                .tx_ampdu_batch(&req3, 0, sys::RS_TX_FLAG_AMPDU as u8, RS_CRYPTO_KEY_SLOT_NONE_U8, 0x1d, 0)
+                .is_ok());
+        }
+        assert_eq!(inner.ampdu_batches, 0);
+        assert_eq!(q_ap.len(), 3);
+
+        // 3) Once HW slots open (`allow_single = true`), parked frames drain in exact 1, 2, 3 order,
+        //    and subsequent A-MPDU batch transmits directly via `inner.tx_ampdu_batch`.
+        inner.allow_single = true;
+        {
+            let mut qio = QueuedBackendIo::new(&mut inner, &mut q_mesh, &mut q_ap, sleep_tbl, 3000);
+            assert!(qio
+                .tx_ampdu_batch(&req3, 0, sys::RS_TX_FLAG_AMPDU as u8, RS_CRYPTO_KEY_SLOT_NONE_U8, 0x1d, 0)
+                .is_ok());
+        }
+        assert_eq!(q_ap.len(), 0);
+        assert_eq!(
+            inner.single_txs.iter().map(|p| p[24]).collect::<std::vec::Vec<u8>>(),
+            std::vec![1, 2, 3]
+        );
+        assert_eq!(inner.ampdu_batches, 1);
     }
 }

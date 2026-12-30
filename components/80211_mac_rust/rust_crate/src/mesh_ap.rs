@@ -18,10 +18,15 @@ use crate::types::{
     RxCryptoStatus, RxFrameMeta, TxFrameRequest, TxOutcome, BROADCAST_MAC, ZERO_MAC,
 };
 
-const BRIDGE_CAP_SLOTS: usize = 16;
-const BRIDGE_CAP_BYTES: usize = 12 * 1024;
+const BRIDGE_CAP_SLOTS: usize = 36;
+const BRIDGE_CAP_BYTES: usize = 56 * 1024;
 const BRIDGE_MAX_ETH_LEN: usize = 1536;
 const AMPDU_FLUSH_AGE_US: i64 = 2_000;
+/// `MeshNode::init` schedules its first beacon at `now_us + 50_000 µs`.
+const MESH_INIT_BEACON_DELAY_US: i64 = 50_000;
+/// Half of the default 100 TU (102.4 ms) beacon period so Mesh and SoftAP
+/// 1 Mbps beacons alternate 51.2 ms apart rather than colliding in the same tick.
+const AP_BEACON_STAGGER_US: i64 = 51_200;
 
 #[inline]
 fn is_mcast_mac(mac: &MacAddr) -> bool {
@@ -262,43 +267,17 @@ pub struct MeshApStack<IO: MacBackendIo> {
 impl<IO: MacBackendIo> MeshApStack<IO> {
     fn build_ap_cfg(cfg: &OpenMacConfig, ap_mac: MacAddr) -> ApConfig {
         let mut acfg = ApConfig::from_runtime(cfg, ap_mac, true);
-        // Hardware crypto must remain disabled in MeshAp: `filters_set_mesh_mode`
-        // keeps `WIFI_RX_SNIFFER_CTRL` bit 15 active for 4-addr mesh reception,
-        // which causes ESP32-S3 silicon to bypass hardware RX CCMP decryption
-        // (`rx_state == 0` with raw ciphertext intact). Both 4-addr mesh and
-        // 2-addr SoftAP therefore use deterministic software CCMP-128.
+        // Keep software CCMP-128 in MeshAp so both 4-addr mesh and 2-addr SoftAP
+        // frames share deterministic per-VIF software decryption and 64-PN replay
+        // protection without cross-VIF hardware key-slot contention.
         acfg.hw_crypto_enabled = false;
-        // Force single-MPDU mode on the AP VIF (`ht_enabled` preserved for
-        // HT20 MCS0-7 + hardware SIFS Auto-ACK). Three bench experiments
-        // (dual-ESP32-S3, Dec 2026) justify this:
-        //
-        // 1. HW RX BA wedge: with `ampdu_enabled = true` and the hardware RX
-        //    BlockAck engine armed (`ba_hwfail=0`), DL A-MPDU delivered, but
-        //    the first uplink A-MPDU burst wedged `WIFI_MAC_RX_AGG_CTRL`
-        //    against `WIFI_RX_SNIFFER_CTRL` bit 15 (4-addr mesh RX bypass):
-        //    ACKs stopped, both iperf directions collapsed to 0.01 Mbps and
-        //    the client was dropped (`ap_stas=0`). Keeping the mesh VIF
-        //    single-MPDU does NOT avoid it — the conflict is sniffer-config
-        //    vs RX-BA engine, not two concurrent BA sessions.
-        // 2. Software RX reorder probe (`ampdu_rx_hw = false`): the S3 radio
-        //    does NOT deliver A-MPDU subframes when RX AGG is un-armed — the
-        //    AP-side `rxdata` counter stayed frozen through a full 10 s
-        //    uplink run while the client aggregated and stalled. Subframes
-        //    never reach software, so `BaSessionTable::receive_mpdu`
-        //    reordering cannot work on this silicon in this configuration.
-        // 3. Pure-AP control (no mesh VIF, no sniffer bits, HW RX BA armed):
-        //    A-MPDU ran clean (no wedge, `ba_rx` climbing) but moved UDP uplink
-        //    only 3.14 -> 3.49 Mbps and collapsed TCP uplink to 0.17 Mbps.
-        //    At ~3.5 Mbps the client emits one frame per ~3.3 ms — wider than
-        //    the 2 ms collector flush age — so batches never exceed one
-        //    subframe. The ~3.5 Mbps ceiling is the client TX side (rate
-        //    adaptation / per-frame path cost), not airtime; A-MPDU cannot
-        //    lift it, and mesh mode needs the sniffer bits regardless.
-        //
-        // `ampdu_rx_hw` stays false here: with `ampdu_enabled = false` no ADDBA
-        // is ever accepted, and should the AP VIF ever re-enable A-MPDU the
-        // software-reorder path is the only non-wedging option (see 2).
-        acfg.ampdu_enabled = false;
+        // Enable outbound TX A-MPDU batching (`ampdu_enabled`) while declining
+        // incoming RX ADDBA (`ampdu_rx_enabled = false`, `ampdu_rx_hw = false`)
+        // so `WIFI_MAC_RX_AGG_CTRL` bit 27 stays 0 on ESP32-S3 dual-VIF MeshAp
+        // (avoiding the dual-VIF hardware RX-AGG DMA halt while keeping single-MPDU
+        // HW-ACKed uplink at >6 Mbps and TX A-MPDU downlink at >7 Mbps).
+        acfg.ampdu_enabled = cfg.ampdu_enabled;
+        acfg.ampdu_rx_enabled = false;
         acfg.ampdu_rx_hw = false;
         // Keep standard 100 TU (102.4 ms) SoftAP beacon period in MeshAp so 1 Mbps DSSS
         // beacons (~1.8 ms TX-deafness each) do not burn 4.5% of shared single-channel
@@ -313,10 +292,11 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
         let mut mcfg = MeshConfig::from(cfg);
         mcfg.hw_crypto_enabled = false;
         mcfg.hw_crypto_mesh_data = false;
-        // Force HT20 MCS0-7 single-MPDU mode (`ht_enabled` preserved, `ampdu_enabled = false`)
-        // to avoid 2-VIF `WIFI_MAC_RX_AGG_CTRL` + `WIFI_RX_SNIFFER_CTRL` bit 15 RX BA wedges
-        // and `BA_WAIT` `slot_err` stalls while retaining HT20 MCS0-7 rates with SIFS Auto-ACK.
-        mcfg.ampdu_enabled = false;
+        // Enable outbound TX A-MPDU on the Mesh VIF while declining incoming RX
+        // ADDBA (`ampdu_rx_enabled = false`) so `WIFI_MAC_RX_AGG_CTRL` bit 27
+        // stays 0 in dual-VIF MeshAp mode.
+        mcfg.ampdu_enabled = cfg.ampdu_enabled;
+        mcfg.ampdu_rx_enabled = false;
         mcfg
     }
 
@@ -370,6 +350,8 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
         // MeshNode::init already set the channel and installed slot 0 mesh filter.
         // Pass set_channel = false so ApCore keeps the same channel and adds slot 1 AP filter.
         let _ = self.ap.start(now_us, io, false);
+        self.ap
+            .offset_next_beacon_us(MESH_INIT_BEACON_DELAY_US + AP_BEACON_STAGGER_US);
     }
 
     pub fn stop(&mut self, now_us: i64, io: &mut IO) {
@@ -702,11 +684,13 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
         }
         self.dispatch_captured(now_us, io);
 
-        // 2. Keep AP channel synced if mesh completed a CSA switch.
+        // 2. Keep AP channel synced if mesh completed a CSA switch, preserving
+        //    the +51.2 ms half-TBTT beacon stagger relative to MeshNode.
         let mch = self.mesh.channel();
         let mbw = self.mesh.bandwidth();
         if self.ap.cfg.channel != mch || self.ap.cfg.bandwidth != mbw {
             self.ap.on_channel_changed(mch, mbw, now_us);
+            self.ap.offset_next_beacon_us(AP_BEACON_STAGGER_US);
         }
 
         // 3. Flush AP TX A-MPDU queues and deliver aged RX BA reorder frames.
@@ -974,21 +958,21 @@ mod tests {
     #[test]
     fn bridge_capture_arena_handles_burst_and_tracks_overflow() {
         let mut cap = BridgeCapture::new();
-        // 16 small frames (well above the old limit of 4) all fit without dropping.
-        for i in 0u8..16 {
-            let eth = [i; 64];
+        // `BRIDGE_CAP_SLOTS` (36) frames all fit without dropping.
+        for i in 0..BRIDGE_CAP_SLOTS {
+            let eth = [i as u8; 64];
             assert!(cap
                 .push(sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE, &eth)
                 .is_ok());
         }
-        assert_eq!(cap.count(), 16);
+        assert_eq!(cap.count(), BRIDGE_CAP_SLOTS);
         assert_eq!(cap.dropped(), 0);
-        for i in 0..16 {
+        for i in 0..BRIDGE_CAP_SLOTS {
             let (_, eth) = cap.get(i).unwrap();
             assert_eq!(eth.len(), 64);
             assert_eq!(eth[0], i as u8);
         }
-        // 17th frame overflows and increments `dropped`.
+        // `(BRIDGE_CAP_SLOTS + 1)`th frame overflows and increments `dropped`.
         assert!(cap
             .push(sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE, &[0xAA; 64])
             .is_err());
@@ -1216,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn ap_hw_crypto_disabled_ht_preserved_single_mpdu_and_ba_rx_vif_forwarding() {
+    fn ap_hw_crypto_disabled_ht_and_ampdu_honour_cfg_and_ba_rx_vif_forwarding() {
         let ap_mac: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
         let sta_mac: MacAddr = [0x02, 0x55, 0x66, 0x77, 0x88, 0x01];
 
@@ -1228,17 +1212,28 @@ mod tests {
         let mcfg = MeshApStack::<MockIo>::build_mesh_cfg(&cfg);
         assert!(!acfg.hw_crypto_enabled);
         assert!(acfg.ht_enabled);
-        // Single-MPDU on both VIFs: the hardware RX BA engine wedges against
-        // sniffer bit 15 under uplink A-MPDU load, and subframes are not
-        // delivered without RX AGG (bench-verified Dec 2026, see build_ap_cfg).
-        assert!(!acfg.ampdu_enabled);
+        // Option B: TX-only A-MPDU on both VIFs (`ampdu_enabled = true` for
+        // outbound TX ADDBA + `tx_ampdu_batch`, `ampdu_rx_enabled = false` +
+        // `ampdu_rx_hw = false` so `WIFI_MAC_RX_AGG_CTRL` bit 27 stays 0).
+        assert!(acfg.ampdu_enabled);
+        assert!(!acfg.ampdu_rx_enabled);
         assert!(!acfg.ampdu_rx_hw);
         assert_eq!(acfg.beacon_interval_tu, 100);
         assert_eq!(acfg.hw_filter_slot, 1);
         assert!(!mcfg.hw_crypto_enabled);
         assert!(!mcfg.hw_crypto_mesh_data);
         assert!(mcfg.ht_enabled);
-        assert!(!mcfg.ampdu_enabled);
+        assert!(mcfg.ampdu_enabled);
+        assert!(!mcfg.ampdu_rx_enabled);
+
+        cfg.ampdu_enabled = false;
+        let acfg_off = MeshApStack::<MockIo>::build_ap_cfg(&cfg, ap_mac);
+        let mcfg_off = MeshApStack::<MockIo>::build_mesh_cfg(&cfg);
+        assert!(!acfg_off.ampdu_enabled);
+        assert!(!acfg_off.ampdu_rx_enabled);
+        assert!(!acfg_off.ampdu_rx_hw);
+        assert!(!mcfg_off.ampdu_enabled);
+        assert!(!mcfg_off.ampdu_rx_enabled);
 
         let mut io = MockIo::new(11);
         let mut cap = BridgeCapture::new();
@@ -1247,5 +1242,116 @@ mod tests {
             assert!(bio.hw_ba_rx_setup_vif(1, &sta_mac, 0, 42, 8));
         }
         assert_eq!(io.last_ba_rx_vif, Some((1, sta_mac, 0, 42, 8)));
+
+        // BridgeCapture must absorb a full 32-frame S3 BA window burst (plus margin)
+        // of 1514-byte Ethernet frames with zero drops.
+        cap.reset();
+        let mtu_frame = [0xAAu8; 1514];
+        for _ in 0..36 {
+            assert!(cap
+                .push(sys::rs_mac_interface_type_t::AP_2_MAC_INTERFACE_TYPE, &mtu_frame)
+                .is_ok());
+        }
+        assert_eq!(cap.count(), 36);
+        assert_eq!(cap.dropped(), 0);
+
+        // Incoming ADDBA Request from an authorised SoftAP client in MeshAp must
+        // be declined (`BA_STATUS_DECLINED = 37`) without arming `hw_ba_rx_setup_vif`,
+        // while outbound TX ADDBA remains enabled.
+        let mesh_mac: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
+        let mut io2 = MockIo::new(12);
+        let mut stack = new_stack(mesh_mac, ap_mac, &mut io2);
+        add_auth_ap_client(&mut stack, 0, sta_mac);
+        io2.tx.clear();
+        io2.last_ba_rx_vif = None;
+
+        let req_act = crate::frame::BlockAckAction::AddbaReq {
+            dialog_token: 7,
+            ba_param_set: crate::ampdu::encode_ba_param_set(false, true, 0, 32),
+            timeout: 0,
+            starting_seq_ctrl: crate::ampdu::encode_ssc(0),
+        };
+        let mut req_buf = [0u8; 64];
+        let req_len = {
+            let mut w = crate::frame::BufWriter::new(&mut req_buf);
+            req_act.build(&mut w, ap_mac, sta_mac, ap_mac, 1).unwrap();
+            w.len()
+        };
+        let meta = RxFrameMeta {
+            rssi: -38,
+            rate: 0,
+            mcs: 7,
+            sig_mode: 1,
+            cwb: false,
+            sgi: true,
+            channel: 11,
+            secondary_channel: 0,
+            filter_match: 1,
+            timestamp_us: 0,
+            hw_crypto: RxCryptoStatus::None,
+        };
+        stack.on_rx_frame(&req_buf[..req_len], &meta, RxCryptoStatus::None, 5_000, &mut io2);
+        assert_eq!(io2.last_ba_rx_vif, None);
+        assert_eq!(stack.ap.stats.addba_rx, 0);
+        let declined = io2.tx.iter().any(|p| {
+            p.payload.len() >= 24 + 5
+                && p.payload[0] == 0xD0
+                && p.payload[24] == crate::frame::ACTION_CAT_BLOCK_ACK
+                && p.payload[25] == crate::frame::ACTION_BA_ADDBA_RESP
+                && u16::from_le_bytes([p.payload[27], p.payload[28]])
+                    == crate::ampdu::BA_STATUS_DECLINED
+        });
+        assert!(declined, "expected AddbaResp with BA_STATUS_DECLINED (37)");
+    }
+
+    #[test]
+    fn mesh_and_ap_beacons_are_staggered_by_51_2ms() {
+        let mesh_mac: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
+        let ap_mac: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+        let mut io = MockIo::new(77);
+        let mut stack = new_stack(mesh_mac, ap_mac, &mut io);
+        io.tx.clear();
+
+        // MeshNode schedules its first beacon at start_us (1_000) + 50_000 = 51_000 us;
+        // SoftAP is staggered +51_200 us after Mesh (102_200 us) so they never fire together.
+        stack.tick(51_000, &mut io);
+        let bcn_mesh: std::vec::Vec<MacAddr> = io
+            .tx
+            .iter()
+            .filter(|p| !p.payload.is_empty() && p.payload[0] == 0x80)
+            .map(|p| [p.payload[10], p.payload[11], p.payload[12], p.payload[13], p.payload[14], p.payload[15]])
+            .collect();
+        assert_eq!(bcn_mesh, vec![mesh_mac]);
+        io.tx.clear();
+
+        stack.tick(102_200, &mut io);
+        let bcn_ap: std::vec::Vec<MacAddr> = io
+            .tx
+            .iter()
+            .filter(|p| !p.payload.is_empty() && p.payload[0] == 0x80)
+            .map(|p| [p.payload[10], p.payload[11], p.payload[12], p.payload[13], p.payload[14], p.payload[15]])
+            .collect();
+        assert_eq!(bcn_ap, vec![ap_mac]);
+        io.tx.clear();
+
+        // Next TBTT cycle preserves the 51.2 ms alternation (Mesh at 153_400 us, SoftAP at 204_600 us).
+        stack.tick(153_400, &mut io);
+        let bcn_mesh2: std::vec::Vec<MacAddr> = io
+            .tx
+            .iter()
+            .filter(|p| !p.payload.is_empty() && p.payload[0] == 0x80)
+            .map(|p| [p.payload[10], p.payload[11], p.payload[12], p.payload[13], p.payload[14], p.payload[15]])
+            .collect();
+        assert_eq!(bcn_mesh2, vec![mesh_mac]);
+        io.tx.clear();
+
+        stack.tick(204_600, &mut io);
+        let bcn_ap2: std::vec::Vec<MacAddr> = io
+            .tx
+            .iter()
+            .filter(|p| !p.payload.is_empty() && p.payload[0] == 0x80)
+            .map(|p| [p.payload[10], p.payload[11], p.payload[12], p.payload[13], p.payload[14], p.payload[15]])
+            .collect();
+        assert_eq!(bcn_ap2, vec![ap_mac]);
     }
 }

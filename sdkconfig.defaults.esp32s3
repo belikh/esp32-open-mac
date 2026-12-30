@@ -6,8 +6,9 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_PHY_ENABLE_USB=y
 
-# 240 MHz CPU for Wi-Fi software crypto and continuous SDR/DSP workloads
+# 240 MHz CPU + 32 KB I-cache for Wi-Fi MAC/CCMP and continuous SDR/DSP workloads
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 
 # Optional 8 MB Octal PSRAM for gapless multi-frame LTE captures (safe if absent)
 CONFIG_SPIRAM=y
@@ -25,6 +26,15 @@ CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
 # hardware tasks keep core 0 dedicated under Wi-Fi load. The openmac_iperf
 # task is pinned to core 1 in main_app.rs to match.
 CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y
+
+# High-throughput HT20/MeshAp lwIP tuning matched to 32-slot PSRAM netif RX pool
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=17520
+CONFIG_LWIP_TCP_WND_DEFAULT=17520
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=64
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
+CONFIG_LWIP_TCP_SACK_OUT=y
 
 # Open-source PHY / zero proprietary blobs
 CONFIG_APP_NO_BLOBS=y

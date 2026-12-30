@@ -419,10 +419,13 @@ fn test_operating_mode_and_rx_filter_accept() {
         openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_APSTA);
         assert!(should_accept_rx_frame(pkt));
 
-        // Mesh mode accepts 4-addr unicast data & 3/4-addr multicast, rejects 3-addr unicast
+        // Mesh mode clears sniffer bit 15, capture bits 0xe0, and drop-filter bits 0x0f
+        // (`0x7000` when bits [14:12] are set), while accepting 4-addr unicast & 3/4-addr
+        // multicast and rejecting 3-addr unicast.
         openmac_hw_set_operating_mode(rs_operating_mode_t::RS_MODE_MESH);
-        mmio::set_bits32(WIFI_RX_SNIFFER_CTRL, (1 << 15) | 0xe0);
-        assert_ne!(mmio::read32(WIFI_RX_SNIFFER_CTRL) & (1 << 15), 0);
+        mmio::mock_set_reg(WIFI_RX_SNIFFER_CTRL, 0x0000_f0ef);
+        filters_set_mesh_mode(0, mac1.as_ptr());
+        assert_eq!(mmio::read32(WIFI_RX_SNIFFER_CTRL), 0x0000_7000);
 
         (*pkt).rx_ctrl.set_sig_len(40);
         *pl.add(0) = 0x08;

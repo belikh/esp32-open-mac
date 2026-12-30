@@ -3808,9 +3808,11 @@ pub unsafe extern "C" fn filters_set_mesh_mode(interface: u8, own_mac: *const u8
     set_enable_bssid_filter(interface, false);
     mmio::clear_bits32(WIFI_RX_POLICY_SLOT_0 + 4 * (interface as u32), 0x02);
     set_some_kind_of_rx_policy(interface, true);
-    mmio::set_bits32(WIFI_RX_SNIFFER_CTRL, 1 << 15);
-    mmio::clear_bits32(WIFI_RX_SNIFFER_CTRL, 0x0f);
-    mmio::set_bits32(WIFI_RX_SNIFFER_CTRL, 0xe0);
+    // Bench-verified on ESP32-S3 (#225/#227): clearing bits [15], [7:5] (0xe0),
+    // and [3:0] (0x0f) (`0x6003_30e4 = 0x7000`) passes 4-addr unicast + broadcast
+    // mesh data, cold ARP, HWMP PREQ/PREP, and SIFS Auto-ACK while avoiding
+    // global sniffer bit 15 (which wedged `WIFI_MAC_RX_AGG_CTRL` bit 27 RX BA).
+    mmio::clear_bits32(WIFI_RX_SNIFFER_CTRL, (1 << 15) | 0xe0 | 0x0f);
     mmio::set_bits32(WIFI_MAC_BITMASK_084, 0x8000_0000);
 }
 

@@ -16,7 +16,7 @@ use crate::ampdu::{
 };
 use crate::crypto::{
     bip_cmac_128_verify, ccmp_decrypt_frame, ccmp_encrypt_frame, fill_random, next_ccmp_pn,
-    CryptoError, Key32, ReplayCounter,
+    CryptoError, Key32, ReplayCounter, ReplayWindow,
 };
 use crate::ffi::{self, sys};
 use crate::frame::{
@@ -329,6 +329,7 @@ pub struct StaStats {
     pub tx_data: u32,
     pub rx_data: u32,
     pub rx_decrypt_errors: u32,
+    pub rx_replay_drops: u32,
     pub pmf_errors: u32,
     pub downgrade_rejects: u32,
     pub disconnects: u32,
@@ -356,6 +357,8 @@ impl BaRxScratch {
         }
     }
 }
+
+const RX_SEQ_NONE: u16 = 0xFFFF;
 
 /// Compact Station MLME & data engine (shares `PeerRateTable`, `BaSessionTable`,
 /// and `TxAmpduCollector` when hosted inside `MacRuntime`, or owned by `StaNode`).
@@ -392,8 +395,9 @@ pub struct StaCore<IO: MacBackendIo> {
     igtk: Option<IgtkKey>,
     hw_ptk_slot: Option<u8>,
     tx_pn: u64,
-    rx_replay: [ReplayCounter; 16],
-    gtk_rx_replay: [ReplayCounter; 16],
+    rx_replay: [ReplayWindow; 16],
+    gtk_rx_replay: [ReplayWindow; 16],
+    last_rx_seq: [u16; 16],
     mgmt_tx_pn: u64,
     mgmt_rx_replay: ReplayCounter,
     igtk_rx_replay: ReplayCounter,
@@ -465,8 +469,9 @@ impl<IO: MacBackendIo> StaCore<IO> {
             igtk: None,
             hw_ptk_slot: None,
             tx_pn: 0,
-            rx_replay: [ReplayCounter::new(); 16],
-            gtk_rx_replay: [ReplayCounter::new(); 16],
+            rx_replay: [ReplayWindow::new(); 16],
+            gtk_rx_replay: [ReplayWindow::new(); 16],
+            last_rx_seq: [RX_SEQ_NONE; 16],
             mgmt_tx_pn: 0,
             mgmt_rx_replay: ReplayCounter::new(),
             igtk_rx_replay: ReplayCounter::new(),
@@ -488,6 +493,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
                 tx_data: 0,
                 rx_data: 0,
                 rx_decrypt_errors: 0,
+                rx_replay_drops: 0,
                 pmf_errors: 0,
                 downgrade_rejects: 0,
                 disconnects: 0,
@@ -579,8 +585,9 @@ impl<IO: MacBackendIo> StaCore<IO> {
         self.gtk = None;
         self.igtk = None;
         self.tx_pn = 0;
-        self.rx_replay = [ReplayCounter::new(); 16];
-        self.gtk_rx_replay = [ReplayCounter::new(); 16];
+        self.rx_replay = [ReplayWindow::new(); 16];
+        self.gtk_rx_replay = [ReplayWindow::new(); 16];
+        self.last_rx_seq = [RX_SEQ_NONE; 16];
         self.mgmt_tx_pn = 0;
         self.mgmt_rx_replay.reset();
         self.igtk_rx_replay.reset();
@@ -1479,6 +1486,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
     ) {
         self.state = StaState::Connected;
         self.port_authorized = true;
+        self.last_rx_seq = [RX_SEQ_NONE; 16];
         self.state_entered_us = now_us;
         self.last_beacon_rx_us = now_us;
 
@@ -1579,8 +1587,9 @@ impl<IO: MacBackendIo> StaCore<IO> {
                 self.gtk = Some(gtk);
                 self.igtk = igtk;
                 self.tx_pn = 0;
-                self.rx_replay = [ReplayCounter::new(); 16];
-                self.gtk_rx_replay = [ReplayCounter::new(); 16];
+                self.rx_replay = [ReplayWindow::new(); 16];
+                self.gtk_rx_replay = [ReplayWindow::new(); 16];
+                self.last_rx_seq = [RX_SEQ_NONE; 16];
                 self.mgmt_tx_pn = 0;
                 self.mgmt_rx_replay.reset();
                 self.igtk_rx_replay.reset();
@@ -1597,7 +1606,7 @@ impl<IO: MacBackendIo> StaCore<IO> {
                 }
                 self.send_eapol_frame(frame.as_slice(), true, io);
                 self.gtk = Some(gtk);
-                self.gtk_rx_replay = [ReplayCounter::new(); 16];
+                self.gtk_rx_replay = [ReplayWindow::new(); 16];
             }
             Err(RsnaError::DowngradeRejected) => {
                 self.stats.downgrade_rejects = self.stats.downgrade_rejects.saturating_add(1);
@@ -1659,27 +1668,35 @@ impl<IO: MacBackendIo> StaCore<IO> {
         let tid = hdr.qos_ctrl.map_or(0, |q| (q & QOS_TID_MASK) as u8);
         let mut plain_buf = [0u8; 8 + STA_MAX_PAYLOAD_LEN];
         let plain: &[u8] = if hdr.protected_frame {
-            if hw_crypto_status == RxCryptoStatus::HwOk {
-                if frame.len() < hdr_len + 16 {
-                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
-                    return;
-                }
-                let mut chdr = [0u8; 8];
-                chdr.copy_from_slice(&frame[hdr_len..hdr_len + 8]);
-                let Ok((pn, _)) = ccmp_parse_hdr(&chdr) else {
-                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
-                    return;
-                };
+            if frame.len() < hdr_len + 16 {
+                self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                return;
+            }
+            let mut chdr = [0u8; 8];
+            chdr.copy_from_slice(&frame[hdr_len..hdr_len + 8]);
+            let Ok((pn, _)) = ccmp_parse_hdr(&chdr) else {
+                self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                return;
+            };
+            {
                 let replay = if is_mcast {
-                    &mut self.gtk_rx_replay[tid as usize]
+                    &self.gtk_rx_replay[tid as usize]
                 } else {
-                    &mut self.rx_replay[tid as usize]
+                    &self.rx_replay[tid as usize]
                 };
                 if replay.check(pn).is_err() {
-                    self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
+                    // Duplicate retry or out-of-window replay: drop silently
+                    // without decrypting or inflating rx_decrypt_errors.
+                    self.stats.rx_replay_drops = self.stats.rx_replay_drops.saturating_add(1);
                     return;
                 }
-                replay.commit(pn);
+            }
+            if hw_crypto_status == RxCryptoStatus::HwOk {
+                if is_mcast {
+                    self.gtk_rx_replay[tid as usize].commit(pn);
+                } else {
+                    self.rx_replay[tid as usize].commit(pn);
+                }
                 &frame[hdr_len + 8..frame.len() - 8]
             } else {
                 let dec_res = if is_mcast {
@@ -1688,29 +1705,24 @@ impl<IO: MacBackendIo> StaCore<IO> {
                             self.stats.rx_decrypt_errors.saturating_add(1);
                         return;
                     };
-                    ccmp_decrypt_frame(
-                        &gtk.key,
-                        Some(&mut self.gtk_rx_replay[tid as usize]),
-                        frame,
-                        &mut plain_buf,
-                    )
+                    ccmp_decrypt_frame(&gtk.key, None, frame, &mut plain_buf)
                 } else {
                     let Some(ref ptk) = self.ptk else {
                         self.stats.rx_decrypt_errors =
                             self.stats.rx_decrypt_errors.saturating_add(1);
                         return;
                     };
-                    ccmp_decrypt_frame(
-                        &ptk.tk,
-                        Some(&mut self.rx_replay[tid as usize]),
-                        frame,
-                        &mut plain_buf,
-                    )
+                    ccmp_decrypt_frame(&ptk.tk, None, frame, &mut plain_buf)
                 };
                 let Ok(info) = dec_res else {
                     self.stats.rx_decrypt_errors = self.stats.rx_decrypt_errors.saturating_add(1);
                     return;
                 };
+                if is_mcast {
+                    self.gtk_rx_replay[tid as usize].commit(pn);
+                } else {
+                    self.rx_replay[tid as usize].commit(pn);
+                }
                 &plain_buf[..info.plain_len]
             }
         } else {
@@ -1750,6 +1762,10 @@ impl<IO: MacBackendIo> StaCore<IO> {
         }
         if payload.len() > STA_MAX_PAYLOAD_LEN {
             return;
+        }
+
+        if !is_mcast {
+            self.last_rx_seq[tid as usize] = hdr.seq_num;
         }
 
         let mut eth = [0u8; 14 + STA_MAX_PAYLOAD_LEN];
@@ -2048,6 +2064,14 @@ impl<IO: MacBackendIo> StaCore<IO> {
                     }
                 }
             } else {
+                if !is_mcast
+                    && hdr.addr1 == self.cfg.own_mac
+                    && !hdr.protected_frame
+                    && hdr.retry
+                    && self.last_rx_seq[tid as usize] == hdr.seq_num
+                {
+                    return;
+                }
                 self.deliver_data_mpdu(frame, hw_crypto_status, now_us, io, rates, ba, ampdu_tx);
             }
             return;
@@ -3597,5 +3621,127 @@ mod tests {
             .expect("failed STA A-MPDU TX must emit Compressed BAR (0x84)");
         let parsed_bar = ControlFrame::parse(&bar_tx.payload).unwrap();
         assert_eq!(parsed_bar.starting_seq_num(), 24);
+    }
+
+    #[test]
+    fn sta_single_mpdu_replay_window_accepts_ooo_drops_dup_without_dec_err_and_filters_open_retry() {
+        let sta_mac = [0x02, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let ap_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x77];
+        let tk = Key16::new([0x5A; 16]);
+
+        let mut cfg = StaConfig::default();
+        cfg.own_mac = sta_mac;
+        cfg.auth_mode = AuthMode::Wpa2Psk;
+        cfg.ampdu_enabled = false;
+
+        let mut sta: std::boxed::Box<StaNode<SimIo>> = unsafe {
+            let layout = std::alloc::Layout::new::<StaNode<SimIo>>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut StaNode<SimIo>;
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        };
+        sta.init(cfg, 0);
+        let mut io = SimIo::new(sta_mac, 808);
+        sta.start(1_000, &mut io);
+        sta.core.state = StaState::Connected;
+        sta.core.port_authorized = true;
+        sta.core.has_target_ap = true;
+        sta.core.target_ap.bssid = ap_mac;
+        sta.core.negotiated_akm = Some(RsnaAkm::Wpa2Psk);
+        sta.core.ptk = Some(Ptk {
+            kck: Key16::new([0x11; 16]),
+            kek: Key16::new([0x22; 16]),
+            tk: tk.clone(),
+        });
+
+        let build_ccmp_dl = |seq: u16, pn: u64, retry: bool, payload_tag: u8| -> std::vec::Vec<u8> {
+            let mut hdr = MacHeader::data_3addr(Some(0), false, true, sta_mac, ap_mac, ap_mac, seq);
+            hdr.protected_frame = true;
+            hdr.retry = retry;
+            let mut hdr_buf = [0u8; 32];
+            let hdr_len = {
+                let mut w = BufWriter::new(&mut hdr_buf);
+                hdr.write(&mut w).unwrap();
+                w.len()
+            };
+            let mut body = [0u8; 32];
+            let body_len = {
+                let mut w = BufWriter::new(&mut body);
+                (LlcSnap { ethertype: 0x0800 }).write(&mut w).unwrap();
+                w.write_bytes(&[payload_tag; 8]).unwrap();
+                w.len()
+            };
+            let mut enc = [0u8; 128];
+            let enc_len =
+                ccmp_encrypt_frame(&tk, pn, 0, &hdr_buf[..hdr_len], &body[..body_len], &mut enc)
+                    .unwrap();
+            enc[..enc_len].to_vec()
+        };
+
+        // (a) Out-of-order single-MPDU retry across HW TX slots: PN = 11 arrives before PN = 10 (retry).
+        let f_pn11 = build_ccmp_dl(11, 11, false, 0xB1);
+        let f_pn10_retry = build_ccmp_dl(10, 10, true, 0xB0);
+        sta.on_rx_frame(&f_pn11, &rx_meta(1), RxCryptoStatus::None, 2_000, &mut io);
+        sta.on_rx_frame(&f_pn10_retry, &rx_meta(1), RxCryptoStatus::None, 2_500, &mut io);
+        assert_eq!(io.rx_eth.len(), 2, "both PN=11 and out-of-order retry PN=10 must deliver");
+        assert_eq!(io.rx_eth[0][14], 0xB1);
+        assert_eq!(io.rx_eth[1][14], 0xB0);
+        assert_eq!(sta.core.stats.rx_decrypt_errors, 0);
+        assert_eq!(sta.core.stats.rx_replay_drops, 0);
+
+        // (b) True duplicate retry (PN = 10 arrives a second time) -> dropped into rx_replay_drops, dec_err == 0!
+        sta.on_rx_frame(&f_pn10_retry, &rx_meta(1), RxCryptoStatus::None, 3_000, &mut io);
+        assert_eq!(io.rx_eth.len(), 2, "duplicate PN=10 must not deliver twice");
+        assert_eq!(sta.core.stats.rx_decrypt_errors, 0);
+        assert_eq!(sta.core.stats.rx_replay_drops, 1);
+
+        // Corrupt MIC on unseen PN = 12 must still increment rx_decrypt_errors without committing PN = 12.
+        let mut f_pn12_bad = build_ccmp_dl(12, 12, false, 0xB2);
+        let last_idx = f_pn12_bad.len() - 1;
+        f_pn12_bad[last_idx] ^= 0xFF;
+        sta.on_rx_frame(&f_pn12_bad, &rx_meta(1), RxCryptoStatus::None, 3_500, &mut io);
+        assert_eq!(sta.core.stats.rx_decrypt_errors, 1);
+        let f_pn12_good = build_ccmp_dl(12, 12, true, 0xB2);
+        sta.on_rx_frame(&f_pn12_good, &rx_meta(1), RxCryptoStatus::None, 3_600, &mut io);
+        assert_eq!(io.rx_eth.len(), 3);
+        assert_eq!(sta.core.stats.rx_decrypt_errors, 1);
+
+        // (c) Open-auth link: hdr.retry duplicate with matching seq_num is dropped cleanly.
+        let mut open_cfg = StaConfig::default();
+        open_cfg.own_mac = sta_mac;
+        open_cfg.auth_mode = AuthMode::Open;
+        open_cfg.ampdu_enabled = false;
+        sta.init(open_cfg, 10_000);
+        io.rx_eth.clear();
+        sta.start(10_000, &mut io);
+        sta.core.state = StaState::Connected;
+        sta.core.port_authorized = true;
+        sta.core.has_target_ap = true;
+        sta.core.target_ap.bssid = ap_mac;
+
+        let build_open_dl = |seq: u16, retry: bool, tag: u8| -> std::vec::Vec<u8> {
+            let mut hdr = MacHeader::data_3addr(Some(0), false, true, sta_mac, ap_mac, ap_mac, seq);
+            hdr.retry = retry;
+            let mut buf = [0u8; 64];
+            let len = {
+                let mut w = BufWriter::new(&mut buf);
+                hdr.write(&mut w).unwrap();
+                (LlcSnap { ethertype: 0x0800 }).write(&mut w).unwrap();
+                w.write_bytes(&[tag; 8]).unwrap();
+                w.len()
+            };
+            buf[..len].to_vec()
+        };
+
+        let open_orig = build_open_dl(42, false, 0xC1);
+        let open_dup_retry = build_open_dl(42, true, 0xC1);
+        let open_next = build_open_dl(43, false, 0xC2);
+        sta.on_rx_frame(&open_orig, &rx_meta(1), RxCryptoStatus::None, 11_000, &mut io);
+        sta.on_rx_frame(&open_dup_retry, &rx_meta(1), RxCryptoStatus::None, 11_200, &mut io);
+        sta.on_rx_frame(&open_next, &rx_meta(1), RxCryptoStatus::None, 11_400, &mut io);
+        assert_eq!(io.rx_eth.len(), 2, "Open hdr.retry duplicate must be dropped");
+        assert_eq!(io.rx_eth[0][14], 0xC1);
+        assert_eq!(io.rx_eth[1][14], 0xC2);
+        assert_eq!(sta.core.stats.rx_decrypt_errors, 0);
     }
 }

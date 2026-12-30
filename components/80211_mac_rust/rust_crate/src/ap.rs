@@ -15,6 +15,7 @@ use crate::ampdu::{
     send_compressed_bar, AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector,
     DEFAULT_BA_WIN_SIZE, HW_BA_RX_SCOREBOARD_WIN_SIZE, MAX_AMPDU_FRAME_LEN,
 };
+pub use crate::crypto::ReplayWindow;
 use crate::crypto::{
     ccmp_decrypt_frame, ccmp_encrypt_frame, fill_random, next_ccmp_pn, CryptoError, Key16, Key32,
     ReplayCounter,
@@ -129,12 +130,12 @@ pub struct ApConfig {
     pub bandwidth: ChannelBandwidth,
     pub ht_enabled: bool,
     pub ampdu_enabled: bool,
+    /// Accept incoming `ADDBA Request` frames from associated clients.
+    /// Set `false` in `MeshAp` so peers send single-MPDU HW-ACKed uplink frames
+    /// without arming ESP32-S3's dual-VIF `WIFI_MAC_RX_AGG_CTRL` bit 27, while
+    /// keeping outbound TX A-MPDU (`ampdu_enabled`) active on downlink.
+    pub ampdu_rx_enabled: bool,
     /// Arm the hardware RX BlockAck engine for accepted ADDBA sessions.
-    /// When false, ADDBA is still answered with SUCCESS and the software
-    /// reorder path (`BaSessionTable::receive_mpdu` + BAR-driven compressed
-    /// BA responses in `on_rx_frame_tagged`) handles A-MPDU RX — required on
-    /// ESP32-S3 MeshAp, where the RX BA engine wedges against
-    /// `WIFI_RX_SNIFFER_CTRL` bit 15 under uplink A-MPDU load.
     pub ampdu_rx_hw: bool,
     pub hw_crypto_enabled: bool,
     pub ba_win_size: u8,
@@ -166,6 +167,7 @@ impl Default for ApConfig {
             bandwidth: ChannelBandwidth::Bw20,
             ht_enabled: true,
             ampdu_enabled: true,
+            ampdu_rx_enabled: true,
             ampdu_rx_hw: true,
             hw_crypto_enabled: true,
             ba_win_size: DEFAULT_BA_WIN_SIZE,
@@ -197,6 +199,7 @@ impl ApConfig {
             bandwidth: c.bandwidth,
             ht_enabled: c.ht_enabled,
             ampdu_enabled: c.ampdu_enabled,
+            ampdu_rx_enabled: true,
             ampdu_rx_hw: true,
             hw_crypto_enabled: c.hw_crypto_enabled,
             ba_win_size: DEFAULT_BA_WIN_SIZE,
@@ -211,66 +214,6 @@ pub enum ApClientState {
     Authenticated,
     Associated,
     Authorized,
-}
-
-/// 64-PN sliding replay window for CCMP-128 RX data frames.
-///
-/// Allows out-of-order QoS / A-MPDU delivery within 64 packet numbers behind
-/// the highest verified PN while rejecting duplicates and stale frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ReplayWindow {
-    max_pn: Option<u64>,
-    bitmap: u64,
-}
-
-impl ReplayWindow {
-    pub const fn new() -> Self {
-        Self {
-            max_pn: None,
-            bitmap: 0,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.max_pn = None;
-        self.bitmap = 0;
-    }
-
-    pub fn check(&self, pn: u64) -> Result<(), CryptoError> {
-        let Some(max) = self.max_pn else {
-            return Ok(());
-        };
-        if pn > max {
-            return Ok(());
-        }
-        let diff = max - pn;
-        if diff >= 64 || (self.bitmap & (1u64 << diff)) != 0 {
-            return Err(CryptoError::Replay);
-        }
-        Ok(())
-    }
-
-    pub fn commit(&mut self, pn: u64) {
-        let Some(max) = self.max_pn else {
-            self.max_pn = Some(pn);
-            self.bitmap = 1;
-            return;
-        };
-        if pn > max {
-            let shift = pn - max;
-            if shift >= 64 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
-            self.max_pn = Some(pn);
-        } else {
-            let diff = max - pn;
-            if diff < 64 {
-                self.bitmap |= 1u64 << diff;
-            }
-        }
-    }
 }
 
 pub struct ApClient {
@@ -458,6 +401,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 bandwidth: ChannelBandwidth::Bw20,
                 ht_enabled: true,
                 ampdu_enabled: true,
+                ampdu_rx_enabled: true,
                 ampdu_rx_hw: true,
                 hw_crypto_enabled: true,
                 ba_win_size: DEFAULT_BA_WIN_SIZE,
@@ -562,6 +506,18 @@ impl<IO: MacBackendIo> ApCore<IO> {
         self.cfg.channel = channel.clamp(1, 13);
         self.cfg.bandwidth = bandwidth;
         self.next_beacon_us = now_us;
+    }
+
+    #[inline]
+    pub fn offset_next_beacon_us(&mut self, delta_us: i64) {
+        self.next_beacon_us = self.next_beacon_us.saturating_add(delta_us);
+    }
+
+    #[inline]
+    pub fn ensure_min_next_beacon_us(&mut self, min_us: i64) {
+        if self.next_beacon_us < min_us {
+            self.next_beacon_us = min_us;
+        }
     }
 
     fn prepare_security_material_only(&mut self) -> bool {
@@ -2331,8 +2287,8 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 starting_seq_ctrl,
             } => {
                 let (_, immediate_ba, tid, win_size) = decode_ba_param_set(ba_param_set);
-                if !self.cfg.ampdu_enabled {
-                    // Decline incoming ADDBA when A-MPDU aggregation is disabled so the
+                if !self.cfg.ampdu_enabled || !self.cfg.ampdu_rx_enabled {
+                    // Decline incoming ADDBA when RX A-MPDU aggregation is disabled so the
                     // client uses HT single-MPDU SIFS Auto-ACK without arming HW RX BA.
                     let seq = self.clients[idx].next_mgmt_seq();
                     let resp_act = BlockAckAction::AddbaResp {

@@ -200,6 +200,67 @@ impl ReplayCounter {
     }
 }
 
+/// 64-PN sliding replay window for CCMP-128 RX data frames.
+///
+/// Allows out-of-order QoS / A-MPDU / multi-slot single-MPDU delivery within
+/// 64 packet numbers behind the highest verified PN while rejecting duplicates
+/// and stale frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReplayWindow {
+    max_pn: Option<u64>,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    pub const fn new() -> Self {
+        Self {
+            max_pn: None,
+            bitmap: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.max_pn = None;
+        self.bitmap = 0;
+    }
+
+    pub fn check(&self, pn: u64) -> Result<(), CryptoError> {
+        let Some(max) = self.max_pn else {
+            return Ok(());
+        };
+        if pn > max {
+            return Ok(());
+        }
+        let diff = max - pn;
+        if diff >= 64 || (self.bitmap & (1u64 << diff)) != 0 {
+            return Err(CryptoError::Replay);
+        }
+        Ok(())
+    }
+
+    pub fn commit(&mut self, pn: u64) {
+        let Some(max) = self.max_pn else {
+            self.max_pn = Some(pn);
+            self.bitmap = 1;
+            return;
+        };
+        if pn > max {
+            let shift = pn - max;
+            if shift >= 64 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.max_pn = Some(pn);
+        } else {
+            let diff = max - pn;
+            if diff < 64 {
+                self.bitmap |= 1u64 << diff;
+            }
+        }
+    }
+}
+
 /// Constant-time byte slice equality check.
 #[inline]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
