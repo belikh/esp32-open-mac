@@ -147,6 +147,10 @@ impl<'a, IO: MacBackendIo> MacBackendIo for BridgeCaptureIo<'a, IO> {
         self.inner.tx_80211_ampdu_single(req)
     }
     #[inline]
+    fn tx_80211_ps_poll(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+        self.inner.tx_80211_ps_poll(req)
+    }
+    #[inline]
     fn tx_ampdu_batch(
         &mut self,
         requests: &[TxFrameRequest<'_>],
@@ -162,6 +166,10 @@ impl<'a, IO: MacBackendIo> MacBackendIo for BridgeCaptureIo<'a, IO> {
     #[inline]
     fn has_queued_tx_for_ra(&self, ra: &MacAddr) -> bool {
         self.inner.has_queued_tx_for_ra(ra)
+    }
+    #[inline]
+    fn is_peer_sleeping(&self, peer_mac: &MacAddr) -> bool {
+        self.inner.is_peer_sleeping(peer_mac)
     }
     #[inline]
     fn rx_to_netif(
@@ -743,6 +751,13 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
         let _ = self
             .ap_ampdu_tx
             .flush_ready_on_tx_complete(now_us, AMPDU_FLUSH_AGE_US, io);
+        self.ap.drain_awake_ps_clients(
+            now_us,
+            io,
+            &mut self.ap_rates,
+            &mut self.ap_ba,
+            &mut self.ap_ampdu_tx,
+        );
     }
 
     pub fn tick(&mut self, now_us: i64, io: &mut IO) {

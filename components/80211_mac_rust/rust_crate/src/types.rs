@@ -407,6 +407,9 @@ pub trait MacBackendIo {
     fn tx_80211_ampdu_single(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
         self.tx_80211(req)
     }
+    fn tx_80211_ps_poll(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+        self.tx_80211(req)
+    }
     fn tx_ampdu_batch(
         &mut self,
         requests: &[TxFrameRequest<'_>],
@@ -458,6 +461,10 @@ pub trait MacBackendIo {
     fn log(&self, level: u8, tag: &str, msg: &str);
 
     fn has_queued_tx_for_ra(&self, _ra: &MacAddr) -> bool {
+        false
+    }
+
+    fn is_peer_sleeping(&self, _peer_mac: &MacAddr) -> bool {
         false
     }
 }
