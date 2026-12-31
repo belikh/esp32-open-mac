@@ -662,6 +662,44 @@ impl<'a, IO: MacBackendIo> MacBackendIo for QueuedBackendIo<'a, IO> {
         }
     }
     #[inline]
+    fn tx_80211_ampdu_single(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+        if req.payload.is_empty()
+            || (req.payload[0] & 0x0c) != 0x08
+            || req.payload.len() > TX_SW_MAX_FRAME_LEN
+        {
+            return self.inner.tx_80211(req);
+        }
+        let is_ap_data = self.sleep_tbl.active
+            && req.payload.len() >= 16
+            && req.payload[10..16] == self.sleep_tbl.ap_mac;
+
+        if is_ap_data {
+            self.q_ap
+                .drain_ap(&self.sleep_tbl, self.now_us, self.inner);
+            let ra: MacAddr = [
+                req.payload[4],
+                req.payload[5],
+                req.payload[6],
+                req.payload[7],
+                req.payload[8],
+                req.payload[9],
+            ];
+            if self.sleep_tbl.is_sleeping(&ra) || self.q_ap.has_frames_for_ra(&ra) {
+                return self.q_ap.enqueue(&req, self.now_us);
+            }
+            if self.q_ap.has_runnable_ap(&self.sleep_tbl) {
+                return Err(());
+            }
+            self.inner.tx_80211(req)
+        } else {
+            self.q_mesh.drain_fifo(self.inner);
+            if !self.q_mesh.is_empty() {
+                return Err(());
+            }
+            self.inner.tx_80211(req)
+        }
+    }
+    #[inline]
     fn tx_ampdu_batch(
         &mut self,
         requests: &[TxFrameRequest<'_>],
@@ -737,6 +775,10 @@ impl<'a, IO: MacBackendIo> MacBackendIo for QueuedBackendIo<'a, IO> {
         eth_frame: &[u8],
     ) -> Result<(), ()> {
         self.inner.rx_to_netif(iface, eth_frame)
+    }
+    #[inline]
+    fn has_queued_tx_for_ra(&self, ra: &MacAddr) -> bool {
+        self.q_ap.has_frames_for_ra(ra) || self.q_mesh.has_frames_for_ra(ra)
     }
     #[inline]
     fn mark_iface_up(&mut self, iface: sys::rs_mac_interface_type_t) {
@@ -2513,12 +2555,18 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                     if kind == ActiveKind::Infra {
                         let infra = unsafe { &mut *st.infra };
                         infra.sta.on_tx_status(status, now_us, &mut infra.rates);
+                        let _ = infra
+                            .ampdu_tx
+                            .flush_ready_on_tx_complete(now_us, AMPDU_FLUSH_AGE_US, &mut qio);
                     }
                 }
                 OperatingMode::Ap => {
                     if kind == ActiveKind::Infra {
                         let infra = unsafe { &mut *st.infra };
                         infra.ap.on_tx_status(status, now_us, &mut infra.rates);
+                        let _ = infra
+                            .ampdu_tx
+                            .flush_ready_on_tx_complete(now_us, AMPDU_FLUSH_AGE_US, &mut qio);
                     }
                 }
                 OperatingMode::ApSta => {
@@ -2529,6 +2577,9 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
                         } else {
                             infra.ap.on_tx_status(status, now_us, &mut infra.rates);
                         }
+                        let _ = infra
+                            .ampdu_tx
+                            .flush_ready_on_tx_complete(now_us, AMPDU_FLUSH_AGE_US, &mut qio);
                     }
                 }
             }
@@ -2589,13 +2640,42 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             let _ = infra
                 .ampdu_tx
                 .flush_expired(now_us, AMPDU_FLUSH_AGE_US, &mut qio);
-            while let Some((peer, tid)) = infra.ampdu_tx.pop_pending_bar() {
-                let ta = if infra.sta.has_target_ap && infra.sta.target_ap.bssid == peer {
-                    infra.sta.cfg.own_mac
-                } else {
-                    infra.ap.cfg.own_mac
-                };
-                let _ = ampdu::send_compressed_bar(&infra.ba, peer, ta, tid, &mut qio);
+            {
+                let mut deferred = [(ZERO_MAC, 0u8, None); ampdu::TX_AMPDU_QUEUE_COUNT];
+                let mut def_cnt = 0usize;
+                while let Some((peer, tid, ssn_opt)) = infra.ampdu_tx.pop_pending_bar_with_ssn() {
+                    let is_sta_peer = infra.sta.has_target_ap && infra.sta.target_ap.bssid == peer;
+                    let sleeping = !is_sta_peer && infra.ap.is_ap_client_sleeping(&peer);
+                    let has_queued = qio.has_queued_tx_for_ra(&peer)
+                        || (ssn_opt.is_none() && infra.ampdu_tx.queued_count(&peer, tid) > 0);
+                    if sleeping || has_queued {
+                        if def_cnt < deferred.len() {
+                            deferred[def_cnt] = (peer, tid, ssn_opt);
+                            def_cnt += 1;
+                        }
+                    } else {
+                        let ta = if is_sta_peer {
+                            infra.sta.cfg.own_mac
+                        } else {
+                            infra.ap.cfg.own_mac
+                        };
+                        let _ = ampdu::send_compressed_bar_at(
+                            &infra.ba,
+                            peer,
+                            ta,
+                            tid,
+                            ssn_opt,
+                            &mut qio,
+                        );
+                    }
+                }
+                for &(peer, tid, ssn_opt) in deferred.iter().take(def_cnt) {
+                    if let Some(ssn) = ssn_opt {
+                        infra.ampdu_tx.record_pending_bar_at(peer, tid, ssn);
+                    } else {
+                        infra.ampdu_tx.record_pending_bar(peer, tid);
+                    }
+                }
             }
 
             let mut out_cnt = 0usize;

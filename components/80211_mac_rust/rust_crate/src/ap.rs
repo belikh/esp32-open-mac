@@ -12,8 +12,8 @@ use core::marker::PhantomData;
 
 use crate::ampdu::{
     decode_ba_param_set, decode_delba_param_set, decode_ssc, encode_ba_param_set, encode_ssc,
-    send_compressed_bar, AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector,
-    DEFAULT_BA_WIN_SIZE, HW_BA_RX_SCOREBOARD_WIN_SIZE, MAX_AMPDU_FRAME_LEN,
+    AmpduTickEvent, BaSessionTable, RxBaState, TxAmpduCollector, DEFAULT_BA_WIN_SIZE,
+    HW_BA_RX_SCOREBOARD_WIN_SIZE, MAX_AMPDU_FRAME_LEN,
 };
 pub use crate::crypto::ReplayWindow;
 use crate::crypto::{
@@ -826,9 +826,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         if sent_count > 0 {
             let sta_mac = self.clients[client_idx].mac;
             let _ = ampdu_tx.flush_queue(&sta_mac, 0, io);
-            while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
-                let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
-            }
+            self.drain_ready_pending_bars(ba, ampdu_tx, io);
         }
     }
 
@@ -1128,6 +1126,13 @@ impl<IO: MacBackendIo> ApCore<IO> {
             };
             io.post_wifi_event(WIFI_EVENT_AP_STADISCONNECTED, struct_as_bytes(&ev));
         }
+    }
+
+    /// Returns the elapsed microseconds since `sta_mac` was last observed directly
+    /// over 802.11 by this SoftAP (`None` if `sta_mac` is not in the client table).
+    pub fn client_last_seen_age_us(&self, sta_mac: &MacAddr, now_us: i64) -> Option<u64> {
+        let idx = self.find_client_idx(sta_mac)?;
+        Some(now_us.saturating_sub(self.clients[idx].last_seen_us).max(0) as u64)
     }
 
     /// Quietly drop a client entry that has roamed to another AP on the mesh
@@ -1751,6 +1756,49 @@ impl<IO: MacBackendIo> ApCore<IO> {
         let plain_len = plain_body.len();
         let sta_mac = self.clients[idx].mac;
         let tid: u8 = 0;
+
+        if self.cfg.auth_mode != AuthMode::Open
+            && self.clients[idx].hw_key_slot.is_none()
+            && self.clients[idx].ptk.is_none()
+        {
+            return false;
+        }
+
+        let rate_dec = rates.select_rate(&sta_mac, now_us);
+        let mut flags = sys::RS_TX_FLAG_REPORT_STATUS as u8;
+        if rate_dec.ht40 {
+            flags |= sys::RS_TX_FLAG_HT40 as u8;
+        }
+        let (prep_flags, prep_key_slot, mpdu_len) = if self.cfg.auth_mode == AuthMode::Open {
+            (flags, RS_CRYPTO_KEY_SLOT_NONE_U8, 26 + plain_len)
+        } else if let Some(slot) = self.clients[idx].hw_key_slot {
+            (
+                flags | (sys::RS_TX_FLAG_HW_ENCRYPT as u8),
+                slot,
+                42 + plain_len,
+            )
+        } else {
+            (flags, RS_CRYPTO_KEY_SLOT_NONE_U8, 42 + plain_len)
+        };
+
+        // Verify `TxAmpduCollector` headroom before consuming `BA seq` or `CCMP PN`
+        // so backpressure (including during `ps_drain_all_for_client`) never creates
+        // sequence/PN holes in the peer's RX reorder or replay windows.
+        if !ampdu_tx.prepare_for_submit(
+            ba,
+            io,
+            &sta_mac,
+            tid,
+            true,
+            mpdu_len,
+            rate_dec.phy_rate,
+            prep_flags,
+            prep_key_slot,
+            now_us,
+        ) {
+            return false;
+        }
+
         let seq_num = ba.assign_tx_seq_at(&sta_mac, tid, now_us);
         let mut hdr = MacHeader::data_3addr(
             Some(tid),
@@ -1772,12 +1820,6 @@ impl<IO: MacBackendIo> ApCore<IO> {
             }
             hw.len()
         };
-
-        let rate_dec = rates.select_rate(&sta_mac, now_us);
-        let mut flags = sys::RS_TX_FLAG_REPORT_STATUS as u8;
-        if rate_dec.ht40 {
-            flags |= sys::RS_TX_FLAG_HT40 as u8;
-        }
 
         let ok = if self.cfg.auth_mode == AuthMode::Open {
             let mut frame = [0u8; 32 + 8 + AP_MAX_PAYLOAD_LEN];
@@ -1843,11 +1885,6 @@ impl<IO: MacBackendIo> ApCore<IO> {
                 .submit_frame(ba, io, sta_mac, tid, true, req, now_us)
                 .is_ok()
         };
-
-        self.stage_pending_ampdu_bars(ba, ampdu_tx);
-        while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
-            let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
-        }
 
         if ok {
             self.stats.tx_data = self.stats.tx_data.saturating_add(1);
@@ -2526,9 +2563,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
                             && self.ps_pop_and_send_one(idx, now_us, io, rates, ba, ampdu_tx)
                         {
                             let _ = ampdu_tx.flush_queue(&ta, 0, io);
-                            while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
-                                let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
-                            }
+                            self.drain_ready_pending_bars(ba, ampdu_tx, io);
                         }
                     }
                 }
@@ -2566,10 +2601,8 @@ impl<IO: MacBackendIo> ApCore<IO> {
                     is_authorized_client = true;
                     if new_ps && !was_ps {
                         let _ = ampdu_tx.flush_queue(&hdr.addr2, 0, io);
-                        while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
-                            let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
-                        }
                         self.clients[idx].ps_mode = true;
+                        self.drain_ready_pending_bars(ba, ampdu_tx, io);
                     } else if !new_ps && (was_ps || self.ps_queued_count(idx) > 0) {
                         self.clients[idx].ps_mode = false;
                         self.ps_drain_all_for_client(idx, now_us, io, rates, ba, ampdu_tx);
@@ -2765,6 +2798,50 @@ impl<IO: MacBackendIo> ApCore<IO> {
                     };
                     let reason = DeauthFrame::parse_body(body)
                         .map_or(REASON_UNSPECIFIED, |d| d.reason_code);
+                    {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        let mut lbuf = [0u8; 64];
+                        let prefix: &[u8] = if hdr.subtype == FC_STYPE_DEAUTH {
+                            b"ap rx deauth mac="
+                        } else {
+                            b"ap rx disassoc mac="
+                        };
+                        lbuf[..prefix.len()].copy_from_slice(prefix);
+                        let mut p = prefix.len();
+                        for (bi, &b) in hdr.addr2.iter().enumerate() {
+                            if bi > 0 {
+                                lbuf[p] = b':';
+                                p += 1;
+                            }
+                            lbuf[p] = HEX[(b >> 4) as usize];
+                            lbuf[p + 1] = HEX[(b & 0x0f) as usize];
+                            p += 2;
+                        }
+                        let rtag = b" reason=";
+                        lbuf[p..p + rtag.len()].copy_from_slice(rtag);
+                        p += rtag.len();
+                        let mut r = reason;
+                        let mut digits = [0u8; 5];
+                        let mut dn = 0usize;
+                        if r == 0 {
+                            digits[0] = b'0';
+                            dn = 1;
+                        } else {
+                            while r > 0 {
+                                digits[dn] = b'0' + (r % 10) as u8;
+                                dn += 1;
+                                r /= 10;
+                            }
+                        }
+                        while dn > 0 {
+                            dn -= 1;
+                            lbuf[p] = digits[dn];
+                            p += 1;
+                        }
+                        if let Ok(msg) = core::str::from_utf8(&lbuf[..p]) {
+                            io.log(3, "rust_mac", msg);
+                        }
+                    }
                     self.remove_client_idx(idx, reason, false, now_us, io, rates, ba, ampdu_tx);
                 }
             }
@@ -2843,6 +2920,49 @@ impl<IO: MacBackendIo> ApCore<IO> {
         self.send_unicast_to_client(idx, da, sa, ethertype, payload, now_us, io, rates, ba, ampdu_tx)
     }
 
+    /// Emits pending Compressed BARs only for peers that are awake (`!ps_mode`)
+    /// and have no queued data frames remaining in `io` (`q_ap`), re-queuing
+    /// deferred `(peer, tid, ssn)` entries so slot-0 BARs never stall on sleeping
+    /// clients or advance a peer's RX BA `WinStart` past queued MPDUs.
+    pub(crate) fn drain_ready_pending_bars<B: MacBackendIo>(
+        &self,
+        ba: &BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+        io: &mut B,
+    ) {
+        let mut deferred = [(ZERO_MAC, 0u8, None); crate::ampdu::TX_AMPDU_QUEUE_COUNT];
+        let mut def_cnt = 0usize;
+        while let Some((peer, bar_tid, ssn_opt)) = ampdu_tx.pop_pending_bar_with_ssn() {
+            let sleeping = self
+                .find_client_idx(&peer)
+                .map_or(false, |idx| self.clients[idx].ps_mode);
+            let has_queued = io.has_queued_tx_for_ra(&peer)
+                || (ssn_opt.is_none() && ampdu_tx.queued_count(&peer, bar_tid) > 0);
+            if sleeping || has_queued {
+                if def_cnt < deferred.len() {
+                    deferred[def_cnt] = (peer, bar_tid, ssn_opt);
+                    def_cnt += 1;
+                }
+            } else {
+                let _ = crate::ampdu::send_compressed_bar_at(
+                    ba,
+                    peer,
+                    self.cfg.own_mac,
+                    bar_tid,
+                    ssn_opt,
+                    io,
+                );
+            }
+        }
+        for &(peer, bar_tid, ssn_opt) in deferred.iter().take(def_cnt) {
+            if let Some(ssn) = ssn_opt {
+                ampdu_tx.record_pending_bar_at(peer, bar_tid, ssn);
+            } else {
+                ampdu_tx.record_pending_bar(peer, bar_tid);
+            }
+        }
+    }
+
     pub(crate) fn stage_pending_ampdu_bars(
         &mut self,
         ba: &BaSessionTable,
@@ -2917,9 +3037,7 @@ impl<IO: MacBackendIo> ApCore<IO> {
         }
 
         self.stage_pending_ampdu_bars(ba, ampdu_tx);
-        while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
-            let _ = send_compressed_bar(ba, peer, self.cfg.own_mac, bar_tid, io);
-        }
+        self.drain_ready_pending_bars(ba, ampdu_tx, io);
 
         for slot in &mut self.ps_pool {
             if slot.in_use && now_us.saturating_sub(slot.queued_us) > PS_QUEUE_EXPIRE_US {
@@ -3100,9 +3218,8 @@ impl<IO: MacBackendIo> ApNode<IO> {
 
     pub fn tick(&mut self, now_us: i64, io: &mut IO) {
         let _ = self.ampdu_tx.flush_expired(now_us, AMPDU_FLUSH_AGE_US, io);
-        while let Some((peer, tid)) = self.ampdu_tx.pop_pending_bar() {
-            let _ = send_compressed_bar(&self.ba, peer, self.core.cfg.own_mac, tid, io);
-        }
+        self.core
+            .drain_ready_pending_bars(&self.ba, &mut self.ampdu_tx, io);
 
         let mut out_cnt = 0usize;
         let mut expired = [(ZERO_MAC, 0u8); 8];
@@ -3185,6 +3302,8 @@ mod tests {
         seed: u64,
         allow_hw_crypto: bool,
         fail_tx_80211: bool,
+        fail_tx_ampdu_batch: bool,
+        queued_ra: Option<MacAddr>,
         ampdu_batches: u32,
         last_ba_rx_vif: Option<u8>,
         ba_rx_setups: std::vec::Vec<(u8, MacAddr, u8, u16, u8)>,
@@ -3204,6 +3323,8 @@ mod tests {
                 seed,
                 allow_hw_crypto: true,
                 fail_tx_80211: false,
+                fail_tx_ampdu_batch: false,
+                queued_ra: None,
                 ampdu_batches: 0,
                 last_ba_rx_vif: None,
                 ba_rx_setups: std::vec::Vec::new(),
@@ -3245,6 +3366,9 @@ mod tests {
             rate: u32,
             _tx_ctx: usize,
         ) -> Result<(), ()> {
+            if self.fail_tx_ampdu_batch {
+                return Err(());
+            }
             self.ampdu_batches += 1;
             for req in requests {
                 self.tx_queue.push(SimTx {
@@ -3256,6 +3380,9 @@ mod tests {
                 });
             }
             Ok(())
+        }
+        fn has_queued_tx_for_ra(&self, ra: &MacAddr) -> bool {
+            self.queued_ra.as_ref() == Some(ra)
         }
         fn rx_to_netif(&mut self, _: sys::rs_mac_interface_type_t, eth: &[u8]) -> Result<(), ()> {
             self.rx_eth.push(eth.to_vec());
@@ -4603,6 +4730,96 @@ mod tests {
             .expect("failed A-MPDU TX must emit Compressed BAR (0x84)");
         let parsed_bar = ControlFrame::parse(&bar_tx.payload).unwrap();
         assert_eq!(parsed_bar.starting_seq_num(), 8);
+
+        // 5) Pending BAR (0x84) MUST be held while client is PM=1 OR `q_ap` still holds
+        //    queued frames for that client, then emitted once awake and drained.
+        io.tx_queue.clear();
+        ap.core.clients[0].ps_mode = true;
+        ap.ampdu_tx.record_pending_bar(sta_mac, 0);
+        ap.tick(38_000, &mut io);
+        assert!(
+            !io.tx_queue.iter().any(|t| !t.payload.is_empty() && t.payload[0] == 0x84),
+            "must never transmit BAR to a sleeping PM=1 client"
+        );
+
+        ap.core.clients[0].ps_mode = false;
+        io.queued_ra = Some(sta_mac);
+        ap.tick(38_500, &mut io);
+        assert!(
+            !io.tx_queue.iter().any(|t| !t.payload.is_empty() && t.payload[0] == 0x84),
+            "must never transmit BAR ahead of queued q_ap frames for the client"
+        );
+
+        io.queued_ra = None;
+        ap.tick(39_000, &mut io);
+        assert!(
+            io.tx_queue.iter().any(|t| !t.payload.is_empty() && t.payload[0] == 0x84),
+            "pending BAR must emit once client is awake and q_ap has drained"
+        );
+
+        // 6) `ps_drain_all_for_client` backpressure: when `ampdu_tx` fills its entire
+        //    `TX_AMPDU_POOL_SIZE` pool while HW slots are busy, remaining frames stay in
+        //    `ps_pool` WITHOUT burning `BA seq` or `CCMP PN`, and drain gap-free once HW unblocks.
+        io.tx_queue.clear();
+        ap.core.clients[0].ps_mode = true;
+        let seq_before = ap.ba.next_tx_seq(&sta_mac, 0);
+        let pn_before = ap.core.clients[0].tx_pn;
+        let total_ps = crate::ampdu::TX_AMPDU_POOL_SIZE + 4;
+        for n in 0..(total_ps as u8) {
+            let mut eth = [0u8; 32];
+            eth[0..6].copy_from_slice(&sta_mac);
+            eth[6..12].copy_from_slice(&ap_mac);
+            eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            eth[14] = n;
+            assert!(ap.on_tx_ethernet(&eth, 40_000 + (n as i64), &mut io));
+        }
+        assert_eq!(ap.core.ps_queued_count(0), total_ps);
+        assert_eq!(ap.ba.next_tx_seq(&sta_mac, 0), seq_before);
+        assert_eq!(ap.core.clients[0].tx_pn, pn_before);
+
+        // Wake client while HW batch TX is busy (`fail_tx_ampdu_batch = true`):
+        // `TX_AMPDU_POOL_SIZE` frames stage into `ampdu_tx`, while the remaining 4
+        // stay in `ps_pool` with ZERO extra `seq` or `tx_pn` burned!
+        io.fail_tx_ampdu_batch = true;
+        ap.core.clients[0].ps_mode = false;
+        ap.core.ps_drain_all_for_client(
+            0,
+            41_000,
+            &mut io,
+            &mut ap.rates,
+            &mut ap.ba,
+            &mut ap.ampdu_tx,
+        );
+        assert_eq!(
+            ap.ampdu_tx.queued_count(&sta_mac, 0),
+            crate::ampdu::TX_AMPDU_POOL_SIZE
+        );
+        assert_eq!(ap.core.ps_queued_count(0), 4);
+        assert_eq!(
+            ap.ba.next_tx_seq(&sta_mac, 0),
+            (seq_before + (crate::ampdu::TX_AMPDU_POOL_SIZE as u16)) & 0x0fff
+        );
+
+        // Once HW batch TX unblocks, flushing and ticking drains the remaining 4
+        // with contiguous sequence numbers `seq_before..seq_before + total_ps`!
+        io.fail_tx_ampdu_batch = false;
+        let _ = ap.ampdu_tx.flush_queue(&sta_mac, 0, &mut io);
+        ap.tick(42_000, &mut io);
+        let _ = ap.ampdu_tx.flush_queue(&sta_mac, 0, &mut io);
+        assert_eq!(ap.core.ps_queued_count(0), 0);
+        assert_eq!(
+            ap.ba.next_tx_seq(&sta_mac, 0),
+            (seq_before + (total_ps as u16)) & 0x0fff
+        );
+        let data_seqs: std::vec::Vec<u16> = io
+            .tx_queue
+            .iter()
+            .filter(|t| t.payload.len() >= 24 && (t.payload[0] & 0x0c) == 0x08)
+            .map(|t| u16::from_le_bytes([t.payload[22], t.payload[23]]) >> 4)
+            .collect();
+        let expected_seqs: std::vec::Vec<u16> =
+            (0..(total_ps as u16)).map(|k| (seq_before + k) & 0x0fff).collect();
+        assert_eq!(data_seqs, expected_seqs);
     }
 
     trait SliceTakeExt {

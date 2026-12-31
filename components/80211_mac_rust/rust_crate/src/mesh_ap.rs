@@ -6,7 +6,7 @@
 
 #![allow(dead_code)]
 
-use crate::ampdu::{send_compressed_bar, AmpduTickEvent, BaSessionTable, TxAmpduCollector, MAX_AMPDU_FRAME_LEN};
+use crate::ampdu::{AmpduTickEvent, BaSessionTable, TxAmpduCollector, MAX_AMPDU_FRAME_LEN};
 use crate::ap::{ApClientState, ApConfig, ApCore, MAX_AP_CLIENTS};
 use crate::ffi::sys;
 use crate::frame::{MacHeader, FC_STYPE_ASSOC_REQ, FC_STYPE_PROBE_REQ, FC_STYPE_REASSOC_REQ, FC_TYPE_CTRL, FC_TYPE_DATA, FC_TYPE_MGMT};
@@ -24,6 +24,11 @@ const BRIDGE_MAX_ETH_LEN: usize = 1536;
 const AMPDU_FLUSH_AGE_US: i64 = 2_000;
 /// `MeshNode::init` schedules its first beacon at `now_us + 50_000 µs`.
 const MESH_INIT_BEACON_DELAY_US: i64 = 50_000;
+/// Minimum 802.11 direct-RX silence (`1.0 s`) required before a unicast frame
+/// arriving from the mesh with `SA == local AP client` is treated as a genuine
+/// roam-out rather than a bridged/reflected frame.
+const ROAM_OUT_STALE_AGE_US: u64 = 1_000_000;
+
 /// Half of the default 100 TU (102.4 ms) beacon period so Mesh and SoftAP
 /// 1 Mbps beacons alternate 51.2 ms apart rather than colliding in the same tick.
 const AP_BEACON_STAGGER_US: i64 = 51_200;
@@ -138,6 +143,10 @@ impl<'a, IO: MacBackendIo> MacBackendIo for BridgeCaptureIo<'a, IO> {
         self.inner.tx_80211(req)
     }
     #[inline]
+    fn tx_80211_ampdu_single(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+        self.inner.tx_80211_ampdu_single(req)
+    }
+    #[inline]
     fn tx_ampdu_batch(
         &mut self,
         requests: &[TxFrameRequest<'_>],
@@ -149,6 +158,10 @@ impl<'a, IO: MacBackendIo> MacBackendIo for BridgeCaptureIo<'a, IO> {
     ) -> Result<(), ()> {
         self.inner
             .tx_ampdu_batch(requests, tid, flags, crypto_key_slot, rate, tx_ctx)
+    }
+    #[inline]
+    fn has_queued_tx_for_ra(&self, ra: &MacAddr) -> bool {
+        self.inner.has_queued_tx_for_ra(ra)
     }
     #[inline]
     fn rx_to_netif(
@@ -458,24 +471,72 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
                 }
             } else {
                 // Mesh -> bridge to AP clients (and local netif for mcast / local DA).
-                // If SA is in our AP client table, the client has roamed away to another
-                // AP on the mesh: quietly evict the stale local entry so traffic follows it.
-                let from_own_ap = self.is_own_ap_client(&sa);
-                if from_own_ap && sa != ap_mac && sa != mesh_mac {
-                    let _ = self.ap.evict_roamed_client(
-                        &sa,
-                        now_us,
-                        io,
-                        &mut self.ap_rates,
-                        &mut self.ap_ba,
-                        &mut self.ap_ampdu_tx,
-                    );
-                    for m in &mut self.announced_auth_macs {
-                        if *m == sa {
-                            *m = ZERO_MAC;
+                // Only treat `SA == local AP client` as a roam-out on unicast frames
+                // (`!mcast`) after at least `ROAM_OUT_STALE_AGE_US` (1.0 s) of direct
+                // 802.11 silence: dual-band / Linux-bridged mesh gateways frequently
+                // reflect a local client's multicast (IPv6 MLD/NS/RS, mDNS, ARP) back
+                // onto the mesh under the gateway's own Mesh SA while the client is
+                // actively transmitting directly to this SoftAP.
+                if !mcast && self.is_own_ap_client(&sa) && sa != ap_mac && sa != mesh_mac {
+                    if let Some(age_us) = self.ap.client_last_seen_age_us(&sa, now_us) {
+                        if age_us >= ROAM_OUT_STALE_AGE_US {
+                            {
+                                const HEX: &[u8; 16] = b"0123456789abcdef";
+                                let mut lbuf = [0u8; 72];
+                                let prefix = b"mesh_ap evict roamed mac=";
+                                lbuf[..prefix.len()].copy_from_slice(prefix);
+                                let mut p = prefix.len();
+                                for (bi, &b) in sa.iter().enumerate() {
+                                    if bi > 0 {
+                                        lbuf[p] = b':';
+                                        p += 1;
+                                    }
+                                    lbuf[p] = HEX[(b >> 4) as usize];
+                                    lbuf[p + 1] = HEX[(b & 0x0f) as usize];
+                                    p += 2;
+                                }
+                                let atag = b" age_ms=";
+                                lbuf[p..p + atag.len()].copy_from_slice(atag);
+                                p += atag.len();
+                                let mut ms = age_us / 1_000;
+                                let mut digits = [0u8; 12];
+                                let mut dn = 0usize;
+                                if ms == 0 {
+                                    digits[0] = b'0';
+                                    dn = 1;
+                                } else {
+                                    while ms > 0 {
+                                        digits[dn] = b'0' + (ms % 10) as u8;
+                                        dn += 1;
+                                        ms /= 10;
+                                    }
+                                }
+                                while dn > 0 {
+                                    dn -= 1;
+                                    lbuf[p] = digits[dn];
+                                    p += 1;
+                                }
+                                if let Ok(msg) = core::str::from_utf8(&lbuf[..p]) {
+                                    io.log(3, "rust_mac", msg);
+                                }
+                            }
+                            let _ = self.ap.evict_roamed_client(
+                                &sa,
+                                now_us,
+                                io,
+                                &mut self.ap_rates,
+                                &mut self.ap_ba,
+                                &mut self.ap_ampdu_tx,
+                            );
+                            for m in &mut self.announced_auth_macs {
+                                if *m == sa {
+                                    *m = ZERO_MAC;
+                                }
+                            }
                         }
                     }
                 }
+                let from_own_ap = self.is_own_ap_client(&sa);
                 if mcast {
                     let _ = io.rx_to_netif(
                         sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE,
@@ -674,6 +735,14 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
             }
             self.mesh.on_tx_status(status, now_us, io);
         }
+        // Snapshot `hw_frontier_ssn` for any failed A-MPDU batch BEFORE refilling
+        // the freed hardware slot with newer staged batches; emit the BAR on `tick`
+        // so slot-0 BAR never overtakes concurrent in-flight sibling HW slots 1..=3.
+        self.ap
+            .stage_pending_ampdu_bars(&self.ap_ba, &mut self.ap_ampdu_tx);
+        let _ = self
+            .ap_ampdu_tx
+            .flush_ready_on_tx_complete(now_us, AMPDU_FLUSH_AGE_US, io);
     }
 
     pub fn tick(&mut self, now_us: i64, io: &mut IO) {
@@ -697,9 +766,8 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
         let _ = self
             .ap_ampdu_tx
             .flush_expired(now_us, AMPDU_FLUSH_AGE_US, io);
-        while let Some((peer, tid)) = self.ap_ampdu_tx.pop_pending_bar() {
-            let _ = send_compressed_bar(&self.ap_ba, peer, self.ap.cfg.own_mac, tid, io);
-        }
+        self.ap
+            .drain_ready_pending_bars(&self.ap_ba, &mut self.ap_ampdu_tx, io);
 
         let mut out_cnt = 0usize;
         let mut expired = [(ZERO_MAC, 0u8); 8];
@@ -1114,13 +1182,14 @@ mod tests {
         assert_eq!(stack.announced_auth_macs[0], sta_mac);
         io.tx.clear();
 
-        // A frame arrives from the mesh with SA == our local AP client (it roamed away).
+        // A unicast frame arrives from the mesh with SA == our local AP client after >= 1.0 s
+        // of local 802.11 silence (it genuinely roamed away).
         let eth_roamed = make_eth(ext_mac, sta_mac, b"roamed-away");
         stack
             .cap
             .push(sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE, &eth_roamed)
             .unwrap();
-        stack.dispatch_captured(3_000, &mut io);
+        stack.dispatch_captured(1_003_000, &mut io);
 
         assert!(!stack.is_own_ap_client(&sta_mac));
         assert_eq!(stack.announced_auth_macs[0], ZERO_MAC);
@@ -1135,8 +1204,65 @@ mod tests {
         // If the client later roams back, a fresh PXU must be emitted.
         io.tx.clear();
         add_auth_ap_client(&mut stack, 0, sta_mac);
-        stack.sync_ap_proxy_announcements(4_000, &mut io);
+        stack.sync_ap_proxy_announcements(1_004_000, &mut io);
         assert_eq!(count_pxu_frames(&io.tx, sta_mac), 1);
+    }
+
+    #[test]
+    fn reflected_multicast_and_fresh_unicast_do_not_evict_active_ap_client() {
+        let mesh_mac: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x01];
+        let ap_mac: MacAddr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x02];
+        let peer_mac: MacAddr = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01];
+        let sta_mac: MacAddr = [0x02, 0x55, 0x66, 0x77, 0x88, 0x01];
+        let ext_mac: MacAddr = [0x02, 0x99, 0x88, 0x77, 0x66, 0x01];
+        let ipv6_mdns_mcast: MacAddr = [0x33, 0x33, 0x00, 0x00, 0x00, 0xFB];
+
+        let mut io = MockIo::new(321);
+        let mut stack = new_stack(mesh_mac, ap_mac, &mut io);
+        add_estab_mesh_peer(&mut stack, peer_mac);
+        add_auth_ap_client(&mut stack, 0, sta_mac);
+        stack.sync_ap_proxy_announcements(2_000, &mut io);
+        assert_eq!(stack.announced_auth_macs[0], sta_mac);
+        io.tx.clear();
+
+        // 1) Reflected multicast/broadcast from mesh (`da[0] & 1 == 1`, `sa == sta_mac`)
+        //    must NEVER evict the local SoftAP client, even if > 1.0 s elapsed since last RX.
+        let eth_mcast = make_eth(ipv6_mdns_mcast, sta_mac, b"mdns-or-mldv2");
+        stack
+            .cap
+            .push(sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE, &eth_mcast)
+            .unwrap();
+        stack.dispatch_captured(2_500_000, &mut io);
+        assert!(stack.is_own_ap_client(&sta_mac));
+        assert_eq!(stack.announced_auth_macs[0], sta_mac);
+
+        let eth_bcast = make_eth(BROADCAST_MAC, sta_mac, b"arp-or-dhcp");
+        stack
+            .cap
+            .push(sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE, &eth_bcast)
+            .unwrap();
+        stack.dispatch_captured(3_000_000, &mut io);
+        assert!(stack.is_own_ap_client(&sta_mac));
+
+        // 2) Reflected unicast while client was directly seen < 1.0 s ago must NOT evict it.
+        stack.ap.clients[0].last_seen_us = 3_000_000;
+        let eth_unicast = make_eth(ext_mac, sta_mac, b"bridged-echo");
+        stack
+            .cap
+            .push(sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE, &eth_unicast)
+            .unwrap();
+        stack.dispatch_captured(3_999_999, &mut io);
+        assert!(stack.is_own_ap_client(&sta_mac));
+        assert_eq!(stack.announced_auth_macs[0], sta_mac);
+
+        // 3) Unicast from mesh once client has been silent locally >= 1.0 s DOES evict it.
+        stack
+            .cap
+            .push(sys::rs_mac_interface_type_t::MESH_1_MAC_INTERFACE_TYPE, &eth_unicast)
+            .unwrap();
+        stack.dispatch_captured(4_000_000, &mut io);
+        assert!(!stack.is_own_ap_client(&sta_mac));
+        assert_eq!(stack.announced_auth_macs[0], ZERO_MAC);
     }
 
     #[test]

@@ -404,6 +404,9 @@ pub trait MacBackendIo {
     fn fill_random(&mut self, out: &mut [u8]) -> Result<(), ()>;
 
     fn tx_80211(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()>;
+    fn tx_80211_ampdu_single(&mut self, req: TxFrameRequest<'_>) -> Result<(), ()> {
+        self.tx_80211(req)
+    }
     fn tx_ampdu_batch(
         &mut self,
         requests: &[TxFrameRequest<'_>],
@@ -453,6 +456,10 @@ pub trait MacBackendIo {
     fn post_wifi_event(&mut self, event_id: i32, data: &[u8]);
     fn notify_coex_tbtt(&mut self);
     fn log(&self, level: u8, tag: &str, msg: &str);
+
+    fn has_queued_tx_for_ra(&self, _ra: &MacAddr) -> bool {
+        false
+    }
 }
 
 pub struct HardwareBackendIo;
