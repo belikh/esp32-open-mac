@@ -705,6 +705,8 @@ static S_CURRENT_BW: AtomicU8 = AtomicU8::new(rs_chan_bw_t::RS_BW_20 as u8);
 static S_HT40_CTRL_SAVED: AtomicBool = AtomicBool::new(false);
 static S_HT40_CTRL_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
+const MAX_PRE_AIR_REARMS: u8 = 3;
+
 #[repr(C, align(4))]
 #[derive(Clone, Copy)]
 struct TxHardwareSlot {
@@ -719,6 +721,7 @@ struct TxHardwareSlot {
     crypto_key_slot: u8,
     retries_limit: u8,
     retries_done: u8,
+    pre_air_rearms: u8,
     report_status: bool,
     tx_ctx: *mut c_void,
     tx_start_us: i64,
@@ -748,6 +751,7 @@ impl TxHardwareSlot {
             crypto_key_slot: 0,
             retries_limit: 0,
             retries_done: 0,
+            pre_air_rearms: 0,
             report_status: false,
             tx_ctx: ptr::null_mut(),
             tx_start_us: 0,
@@ -2370,6 +2374,7 @@ unsafe fn try_alloc_tx_slot(
                 slots[i].crypto_key_slot = crypto_key_slot;
                 slots[i].retries_limit = retries_limit;
                 slots[i].retries_done = 0;
+                slots[i].pre_air_rearms = 0;
                 slots[i].report_status = (flags & (RS_TX_FLAG_REPORT_STATUS as u8)) != 0;
                 slots[i].tx_ctx = tx_ctx;
                 slots[i].tx_start_us = platform::time_us();
@@ -2755,8 +2760,10 @@ unsafe fn process_tx_complete_inner(allow_inline_pwctrl: bool) {
 
         let err = mmio::read32(WIFI_TXQ_GET_STATE_ERROR);
         let slot_err_mask = tx_slot_err_mask(slot);
+        // `WIFI_TXQ_GET_STATE_ERROR` bits `[10:0]` report TX collisions/ACK misses
+        // (`lmacProcessCollisions_task`) and bits `[23:16]` report TXQ medium/CCA
+        // watchdog timeouts (`lmacProcessTxTimeout`); both are retryable TX outcomes.
         let slot_had_err = (err & slot_err_mask) != 0;
-        let slot_dma_err = (err & (1u32 << (16 + slot))) != 0;
         if slot_had_err {
             clear_tx_error_w1c(slot_err_mask);
         }
@@ -2843,13 +2850,11 @@ unsafe fn process_tx_complete_inner(allow_inline_pwctrl: bool) {
                         }
                     }
 
-                    if (tx_failed
-                        && !slot_dma_err
-                        && !no_ack
-                        && sl.retries_done < sl.retries_limit)
+                    if (tx_failed && !no_ack && sl.retries_done < sl.retries_limit)
                         || ba_partial_retry
                     {
                         sl.retries_done += 1;
+                        sl.pre_air_rearms = 0;
                         // Set IEEE 802.11 FC.Retry bit on Data/Management frames only
                         // (IEEE 802.11-2020 s9.2.4.1.8 requires Retry=0 on Control frames).
                         let n_rem = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
@@ -2944,6 +2949,7 @@ unsafe fn process_tx_complete_inner(allow_inline_pwctrl: bool) {
                         sl.tx_ctx = ptr::null_mut();
                         sl.last_tx_was_ampdu = false;
                         sl.dma_desc_count = 0;
+                        sl.pre_air_rearms = 0;
                     }
                 }
             }
@@ -3100,12 +3106,17 @@ pub unsafe fn reclaim_tx_errors_and_timeouts(force_err_check: bool) {
                     let now_us = platform::time_us();
                     let age_us = now_us - sl.tx_start_us;
                     let plcp0 = mmio::read32(tx_plcp0_addr(slot));
-                    let plcp_idle = (plcp0 & 0xc000_0000) == 0;
+                    let tx_cfg = mmio::read32(tx_config_addr(slot));
+                    // `plcp0[31:30]` (`hal_mac_txq_enable`) never auto-clears in silicon;
+                    // WDEV clears `WIFI_TX_CONFIG_TX_EN_BIT` (bit 25) on collision/timeout.
+                    let tx_cfg_idle = (tx_cfg & WIFI_TX_CONFIG_TX_EN_BIT) == 0;
+                    let slot_collision_err = (err & slot_bit) != 0;
+                    let slot_timeout_err = (err & (1u32 << (16 + slot))) != 0;
                     let slot_err = (err & slot_err_mask) != 0;
-                    let slot_dma_err = (err & (1u32 << (16 + slot))) != 0;
                     let no_ack = (sl.flags & (RS_TX_FLAG_NO_ACK as u8)) != 0;
 
-                    if slot_dma_err || (slot_err && (force_err_check || plcp_idle || age_us > 450))
+                    if slot_timeout_err
+                        || (slot_err && (force_err_check || tx_cfg_idle || age_us > 450))
                     {
                         hw_err_idle = true;
                     } else if age_us > TX_SLOT_TIMEOUT_US {
@@ -3113,18 +3124,38 @@ pub unsafe fn reclaim_tx_errors_and_timeouts(force_err_check: bool) {
                     }
 
                     if timed_out || hw_err_idle {
+                        let dma_unfetched = sl.frame_count > 0 && sl.dma[0].owner() != 0;
                         mmio::clear_bits32(tx_config_addr(slot), WIFI_TX_CONFIG_TX_EN_BIT);
                         mmio::clear_bits32(tx_plcp0_addr(slot), 0xc000_0000);
                         clear_tx_error_w1c(slot_err_mask);
                         clear_tx_complete_w1c(slot_bit);
 
                         if !timed_out
-                            && !slot_dma_err
+                            && slot_collision_err
+                            && !slot_timeout_err
+                            && dma_unfetched
+                            && sl.pre_air_rearms < MAX_PRE_AIR_REARMS
+                        {
+                            // Pre-air EDCA internal virtual collision or BT/PTI abort (`own == 1`):
+                            // DMA never fetched the frame onto the air. Re-arm (including `no_ack`
+                            // beacons and multicast QoS data) without setting `FC.Retry` or burning
+                            // `retries_done` / Minstrel rate step-downs.
+                            sl.pre_air_rearms += 1;
+                            let cw_exp = ((sl.pre_air_rearms as u32) + 3).min(6);
+                            let cw_mask = (1u32 << cw_exp) - 1;
+                            let backoff = ((now_us as u32)
+                                ^ (slot * 37)
+                                ^ ((sl.pre_air_rearms as u32) * 17))
+                                & cw_mask;
+                            need_reprogram_backoff = Some(backoff);
+                            retrying = true;
+                        } else if !timed_out
                             && !no_ack
                             && sl.frame_count > 0
                             && sl.retries_done < sl.retries_limit
                         {
                             sl.retries_done += 1;
+                            sl.pre_air_rearms = 0;
                             let n_rem = (sl.frame_count as usize).min(AMPDU_MAX_SUBFRAMES);
                             for i in 0..n_rem {
                                 let f = sl.frames[i];
@@ -3152,7 +3183,7 @@ pub unsafe fn reclaim_tx_errors_and_timeouts(force_err_check: bool) {
                             retrying = true;
                         } else {
                             dbg_plcp0 = plcp0;
-                            dbg_tx_cfg = mmio::read32(tx_config_addr(slot));
+                            dbg_tx_cfg = tx_cfg;
                             dbg_comp = complete_mask;
                             dbg_err = err;
                             dbg_own = sl.dma[0].owner() as u32;
@@ -3176,6 +3207,7 @@ pub unsafe fn reclaim_tx_errors_and_timeouts(force_err_check: bool) {
                             sl.tx_ctx = ptr::null_mut();
                             sl.last_tx_was_ampdu = false;
                             sl.dma_desc_count = 0;
+                            sl.pre_air_rearms = 0;
                         }
                     }
                 } else if !sl.in_use && (err & slot_err_mask) != 0 {
@@ -3662,8 +3694,6 @@ pub unsafe fn check_rx_idle_watchdog(now_us: i64) -> bool {
             steps += 1;
         }
         *RX_CHAIN_LAST.get() = tail;
-        set_rx_base_address(begin);
-        update_rx_chain();
     }
     RX_CHAIN_MUX.exit();
 
@@ -3686,7 +3716,10 @@ pub unsafe fn check_rx_idle_watchdog(now_us: i64) -> bool {
     RX_CHAIN_MUX.enter();
     let post_begin = *RX_CHAIN_BEGIN.get();
     if !post_begin.is_null() {
-        if diag_chain_len == 0 && (*post_begin).owner() != 0 && (*post_begin).has_data() == 0 {
+        // Always reload `WIFI_BASE_RX_DSCR` and pulse `update_rx_chain()` AFTER `init_mac()`
+        // releases WDEV reset, regardless of `diag_chain_len`, so WDEV RX DMA never wakes
+        // unseeded after reset release.
+        if (*post_begin).owner() != 0 && (*post_begin).has_data() == 0 {
             set_rx_base_address(post_begin);
             update_rx_chain();
         }
@@ -4103,6 +4136,10 @@ pub mod host_test {
         (*TX_SLOTS.get())[slot].retries_done
     }
 
+    pub unsafe fn tx_slot_pre_air_rearms(slot: usize) -> u8 {
+        (*TX_SLOTS.get())[slot].pre_air_rearms
+    }
+
     pub unsafe fn tx_slot_retries_limit(slot: usize) -> u8 {
         (*TX_SLOTS.get())[slot].retries_limit
     }
@@ -4246,7 +4283,15 @@ mod tests {
             assert!(host_test::tx_slot_in_use(1));
             assert_eq!(host_test::timeout_reclaim_count(), 0);
 
-            // Setting slot 1's DMA error bit (bit 17) reclaims slot 1 immediately without retry.
+            // Setting slot 1's TXQ medium-timeout bit (bit 17 = `1 << (16 + 1)`) retries up to
+            // `tx_retries_limit` (3) and reclaims on the 4th timeout once retries are exhausted.
+            for r in 1..=3u8 {
+                mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << (16 + 1));
+                reclaim_tx_errors_and_timeouts(true);
+                assert!(host_test::tx_slot_in_use(1));
+                assert_eq!(host_test::tx_slot_retries_done(1), r);
+                assert_eq!(host_test::timeout_reclaim_count(), 0);
+            }
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << (16 + 1));
             reclaim_tx_errors_and_timeouts(true);
             assert!(!host_test::tx_slot_in_use(1));
@@ -4274,17 +4319,27 @@ mod tests {
             let s = if host_test::tx_slot_in_use(1) { 1 } else { 0 };
 
             // Live ESP32-S3 symptom on NO_ACK beacon: plcp0[31:30] still 0xc, err has slot bit, cmp == 0.
+            // While `own == 1` (pre-air virtual/PTI collision), wait during the 450 us grace window
+            // if TX_EN is still high, then re-arm up to 3 times without dropping the beacon.
             mmio::set_bits32(tx_plcp0_addr(s as u32), 0xc000_0000);
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << s);
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);
 
-            // Without force_err_check and age <= 450us, wait briefly.
             platform::HOST_MOCK.lock().unwrap().time_us = 100_300;
             reclaim_tx_errors_and_timeouts(false);
             assert!(host_test::tx_slot_in_use(s));
+            assert_eq!(host_test::tx_slot_pre_air_rearms(s), 0);
 
-            // After 450us (or on IRQ force_err_check), NO_ACK beacon reclaims immediately without retry.
             platform::HOST_MOCK.lock().unwrap().time_us = 100_500;
+            reclaim_tx_errors_and_timeouts(false);
+            assert!(host_test::tx_slot_in_use(s));
+            assert_eq!(host_test::tx_slot_pre_air_rearms(s), 1);
+
+            // Once DMA has fetched the NO_ACK beacon (`own == 0`), a subsequent error reclaims immediately.
+            host_test::tx_slot_clear_dma_owner(s, 0);
+            mmio::set_bits32(tx_plcp0_addr(s as u32), 0xc000_0000);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << s);
+            platform::HOST_MOCK.lock().unwrap().time_us += 600;
             reclaim_tx_errors_and_timeouts(false);
             assert!(!host_test::tx_slot_in_use(s));
             assert_eq!(host_test::timeout_reclaim_count(), 1);
@@ -4314,7 +4369,9 @@ mod tests {
 
             let expected_rates = [0x1f, 0x1f, 0x17, 0x17, 0x15, 0x13];
             for (i, &exp_rate) in expected_rates.iter().enumerate() {
-                // Simulate ESP32-S3 BA_WAIT miss: plcp0 stays armed (0xc000_0000), slot_err set, cmp == 0.
+                // Simulate ESP32-S3 on-air BA_WAIT miss (`own == 0`): plcp0 stays armed (0xc000_0000),
+                // slot_err set, cmp == 0.
+                host_test::tx_slot_clear_dma_owner(1, 0);
                 mmio::set_bits32(tx_plcp0_addr(1), 0xc000_0000);
                 mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << 1);
                 mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);
@@ -4330,7 +4387,8 @@ mod tests {
                 assert_eq!(host_test::timeout_reclaim_count(), 0);
             }
 
-            // 7th error (retries_done == retries_limit == 6) finally reclaims and reports failure.
+            // 7th on-air error (retries_done == retries_limit == 6) finally reclaims and reports failure.
+            host_test::tx_slot_clear_dma_owner(1, 0);
             mmio::set_bits32(tx_plcp0_addr(1), 0xc000_0000);
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << 1);
             reclaim_tx_errors_and_timeouts(true);
@@ -4971,6 +5029,8 @@ mod tests {
             platform::HOST_MOCK.lock().unwrap().time_us = 400_000;
             assert!(transmit_80211_frame(&mut uni_f));
             assert!(host_test::tx_slot_in_use(1));
+            // Simulate DMA having fetched the frame onto the air (`owner = 0`) before ACK miss.
+            host_test::tx_slot_clear_dma_owner(1, 0);
             mmio::set_bits32(tx_plcp0_addr(1), 0xc000_0000);
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1u32 << 1);
             mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);

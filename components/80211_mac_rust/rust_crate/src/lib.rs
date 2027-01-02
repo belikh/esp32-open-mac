@@ -52,7 +52,7 @@ const STATS_LOG_INTERVAL_US: i64 = 10_000_000;
 const AMPDU_FLUSH_AGE_US: i64 = 2_000;
 
 #[cfg(openmac_target_esp32s3)]
-const TX_SW_QUEUE_SLOTS: usize = 32;
+const TX_SW_QUEUE_SLOTS: usize = 64;
 #[cfg(not(openmac_target_esp32s3))]
 const TX_SW_QUEUE_SLOTS: usize = 8;
 const TX_SW_MAX_FRAME_LEN: usize = 1632;
@@ -1582,13 +1582,16 @@ impl<IO: MacBackendIo> MacRuntime<IO> {
             return true;
         }
         match self.kind {
-            ActiveKind::Mesh => self.mesh().is_some_and(|m| m.ampdu_tx.total_queued() > 0),
+            ActiveKind::Mesh => self
+                .mesh()
+                .is_some_and(|m| m.ampdu_tx.total_queued() > 0 || m.fwd.has_tx_backlog()),
             ActiveKind::Infra => self.infra().is_some_and(|i| {
                 i.ampdu_tx
                     .has_runnable_with(|peer| sleep_tbl.is_sleeping(peer))
             }),
             ActiveKind::MeshAp => self.mesh_ap().is_some_and(|ma| {
                 ma.mesh.ampdu_tx.total_queued() > 0
+                    || ma.mesh.fwd.has_tx_backlog()
                     || ma
                         .ap_ampdu_tx
                         .has_runnable_with(|peer| sleep_tbl.is_sleeping(peer))
@@ -3099,6 +3102,8 @@ fn log_periodic_stats<IO: MacBackendIo>(rt: &MacRuntime<IO>) {
                 write_u32_dec(&mut line, &mut p, ma.ap.stats.dec_err_short);
                 write_str(&mut line, &mut p, " addba_tx=");
                 write_u32_dec(&mut line, &mut p, ma.ap.stats.addba_tx);
+                write_str(&mut line, &mut p, " m_addba_tx=");
+                write_u32_dec(&mut line, &mut p, st.addba_tx);
                 write_str(&mut line, &mut p, " addba_rx=");
                 write_u32_dec(&mut line, &mut p, ma.ap.stats.addba_rx);
                 write_str(&mut line, &mut p, " ba_hwfail=");

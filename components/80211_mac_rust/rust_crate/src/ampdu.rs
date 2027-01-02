@@ -43,11 +43,30 @@ pub const RX_REORDER_POOL_SIZE: usize = 8;
 /// Maximum concurrent `(peer_mac, tid)` TX A-MPDU batch queues.
 #[cfg(openmac_target_esp32)]
 pub const TX_AMPDU_QUEUE_COUNT: usize = 2;
-#[cfg(not(openmac_target_esp32))]
+#[cfg(all(
+    openmac_target_esp32s3,
+    any(target_arch = "xtensa", target_os = "none")
+))]
+pub const TX_AMPDU_QUEUE_COUNT: usize = 8;
+#[cfg(all(
+    not(openmac_target_esp32),
+    not(all(
+        openmac_target_esp32s3,
+        any(target_arch = "xtensa", target_os = "none")
+    ))
+))]
 pub const TX_AMPDU_QUEUE_COUNT: usize = 4;
 
 /// Total shared TX A-MPDU subframe buffer slots across active TX queues.
-#[cfg(openmac_target_esp32s3)]
+#[cfg(all(
+    openmac_target_esp32s3,
+    any(target_arch = "xtensa", target_os = "none")
+))]
+pub const TX_AMPDU_POOL_SIZE: usize = 64;
+#[cfg(all(
+    openmac_target_esp32s3,
+    not(any(target_arch = "xtensa", target_os = "none"))
+))]
 pub const TX_AMPDU_POOL_SIZE: usize = 32;
 #[cfg(not(openmac_target_esp32s3))]
 pub const TX_AMPDU_POOL_SIZE: usize = 16;
@@ -1166,6 +1185,18 @@ impl BaSessionTable {
         false
     }
 
+    /// Rolls back a pending `AddbaSent` TX BA session to `Idle` when transmitting the
+    /// `ADDBA Request` management frame fails (e.g. Slot-0 contention with MPM Confirm).
+    pub fn cancel_addba_tx(&mut self, peer_mac: &MacAddr, tid: u8) -> bool {
+        if let Some(idx) = self.find_tx_idx(peer_mac, tid) {
+            if self.tx_sessions[idx].state == TxBaState::AddbaSent {
+                self.tx_sessions[idx].state = TxBaState::Idle;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Processes an incoming ADDBA Request from `peer_mac` for `tid`, establishing
     /// the RX BA session and initialising its reorder buffer at `ssn`.
     pub fn handle_addba_request(
@@ -1227,7 +1258,7 @@ impl BaSessionTable {
             status_code: BA_STATUS_SUCCESS,
             win_size,
             timeout_tu,
-            amsdu_supported: false,
+            amsdu_supported: true,
             immediate_ba: true,
             should_setup_hw: true,
         }

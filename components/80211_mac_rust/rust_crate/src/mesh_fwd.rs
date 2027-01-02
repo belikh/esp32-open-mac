@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use crate::ampdu::{send_compressed_bar, BaSessionTable, TxAmpduCollector};
+use crate::ampdu::{BaSessionTable, TxAmpduCollector};
 use crate::crypto::{ccmp_decrypt_frame, ccmp_encrypt_frame, next_ccmp_pn};
 use crate::ffi;
 use crate::frame::{
@@ -35,6 +35,58 @@ const PN_WINDOW_TIDS: usize = 8;
 const MESH_UNICAST_DATA_TX_RETRIES: u8 = 10;
 const MESH_RX_PLAIN_BUF_LEN: usize = 3904;
 const FRAGATTACKS_RFC1042_DA: MacAddr = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00];
+#[cfg(all(
+    openmac_target_esp32s3,
+    any(target_arch = "xtensa", target_os = "none")
+))]
+pub const MESH_TX_BACKLOG_SLOTS: usize = 64;
+#[cfg(all(
+    openmac_target_esp32s3,
+    not(any(target_arch = "xtensa", target_os = "none"))
+))]
+pub const MESH_TX_BACKLOG_SLOTS: usize = 16;
+#[cfg(not(openmac_target_esp32s3))]
+pub const MESH_TX_BACKLOG_SLOTS: usize = 4;
+const MESH_TX_BACKLOG_DRAIN_LIMIT: usize = 32;
+
+/// Unsequenced, unencrypted Mesh TX overflow slot (Drop-free, zero-init valid).
+///
+/// Absorbs unicast Mesh TX bursts when `TxAmpduCollector` is temporarily full
+/// (`prepare_for_submit == false`) without burning 802.11 sequence numbers or
+/// CCMP packet numbers and without unpacking 8-subframe A-MPDUs into `q_mesh`.
+#[derive(Clone, Copy)]
+struct MeshTxBacklogSlot {
+    in_use: bool,
+    ra: MacAddr,
+    da: MacAddr,
+    sa: MacAddr,
+    ctrl: MeshControl,
+    ethertype: u16,
+    len: u16,
+    data: [u8; MESH_FWD_MAX_PAYLOAD_LEN],
+}
+
+impl MeshTxBacklogSlot {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            ra: ZERO_MAC,
+            da: ZERO_MAC,
+            sa: ZERO_MAC,
+            ctrl: MeshControl {
+                flags: 0,
+                ttl: 0,
+                seqno: 0,
+                ae_mode: 0,
+                addr5: ZERO_MAC,
+                addr6: ZERO_MAC,
+            },
+            ethertype: 0,
+            len: 0,
+            data: [0u8; MESH_FWD_MAX_PAYLOAD_LEN],
+        }
+    }
+}
 
 /// 64-PN sliding replay window for CCMP-128 RX.
 ///
@@ -225,6 +277,9 @@ pub struct MeshFwd {
     local_proxies: [LocalProxyEntry; MESH_FWD_MAX_LOCAL_PROXIES],
     rmc: [RmcEntry; MESH_FWD_RMC_CACHE_SIZE],
     rmc_head: usize,
+    tx_backlog: [MeshTxBacklogSlot; MESH_TX_BACKLOG_SLOTS],
+    tx_backlog_head: usize,
+    tx_backlog_len: usize,
     rx_plain_buf: [u8; MESH_RX_PLAIN_BUF_LEN],
     pub stats: MeshFwdStats,
 }
@@ -235,6 +290,7 @@ impl MeshFwd {
         const EMPTY_LOCAL: LocalProxyEntry = LocalProxyEntry::empty();
         const EMPTY_RMC: RmcEntry = RmcEntry::empty();
         const EMPTY_PN_WIN: PeerPnWindows = PeerPnWindows::empty();
+        const EMPTY_BACKLOG: MeshTxBacklogSlot = MeshTxBacklogSlot::empty();
         Self {
             own_mesh_seqno: 0,
             pxu_seqno: 0,
@@ -245,6 +301,9 @@ impl MeshFwd {
             local_proxies: [EMPTY_LOCAL; MESH_FWD_MAX_LOCAL_PROXIES],
             rmc: [EMPTY_RMC; MESH_FWD_RMC_CACHE_SIZE],
             rmc_head: 0,
+            tx_backlog: [EMPTY_BACKLOG; MESH_TX_BACKLOG_SLOTS],
+            tx_backlog_head: 0,
+            tx_backlog_len: 0,
             rx_plain_buf: [0u8; MESH_RX_PLAIN_BUF_LEN],
             stats: MeshFwdStats {
                 tx_unicast: 0,
@@ -292,7 +351,194 @@ impl MeshFwd {
             *e = RmcEntry::empty();
         }
         self.rmc_head = 0;
+        for b in &mut self.tx_backlog {
+            b.in_use = false;
+            b.len = 0;
+        }
+        self.tx_backlog_head = 0;
+        self.tx_backlog_len = 0;
         self.stats = MeshFwdStats::default();
+    }
+
+    #[inline]
+    pub fn has_tx_backlog(&self) -> bool {
+        self.tx_backlog_len > 0
+    }
+
+    #[inline]
+    pub fn tx_backlog_count(&self) -> usize {
+        self.tx_backlog_len
+    }
+
+    fn has_tx_backlog_for_ra(&self, ra: &MacAddr) -> bool {
+        let mut off = 0usize;
+        while off < self.tx_backlog_len {
+            let idx = (self.tx_backlog_head + off) % MESH_TX_BACKLOG_SLOTS;
+            if self.tx_backlog[idx].in_use && self.tx_backlog[idx].ra == *ra {
+                return true;
+            }
+            off += 1;
+        }
+        false
+    }
+
+    fn trim_tx_backlog(&mut self) {
+        while self.tx_backlog_len > 0 && !self.tx_backlog[self.tx_backlog_head].in_use {
+            self.tx_backlog_head = (self.tx_backlog_head + 1) % MESH_TX_BACKLOG_SLOTS;
+            self.tx_backlog_len -= 1;
+        }
+        while self.tx_backlog_len > 0 {
+            let tail_prev =
+                (self.tx_backlog_head + self.tx_backlog_len - 1) % MESH_TX_BACKLOG_SLOTS;
+            if !self.tx_backlog[tail_prev].in_use {
+                self.tx_backlog_len -= 1;
+            } else {
+                break;
+            }
+        }
+        if self.tx_backlog_len == 0 {
+            self.tx_backlog_head = 0;
+        }
+    }
+
+    fn compact_tx_backlog(&mut self) {
+        self.trim_tx_backlog();
+        if self.tx_backlog_len == 0 {
+            return;
+        }
+        let mut write_off = 0usize;
+        let mut read_off = 0usize;
+        while read_off < self.tx_backlog_len {
+            let r_idx = (self.tx_backlog_head + read_off) % MESH_TX_BACKLOG_SLOTS;
+            if self.tx_backlog[r_idx].in_use {
+                if write_off != read_off {
+                    let w_idx = (self.tx_backlog_head + write_off) % MESH_TX_BACKLOG_SLOTS;
+                    self.tx_backlog[w_idx] = self.tx_backlog[r_idx];
+                    self.tx_backlog[r_idx].in_use = false;
+                    self.tx_backlog[r_idx].len = 0;
+                }
+                write_off += 1;
+            }
+            read_off += 1;
+        }
+        self.tx_backlog_len = write_off;
+    }
+
+    fn enqueue_tx_backlog(
+        &mut self,
+        ra: MacAddr,
+        da: MacAddr,
+        sa: MacAddr,
+        ctrl: &MeshControl,
+        ethertype: u16,
+        payload: &[u8],
+    ) -> bool {
+        if payload.len() > MESH_FWD_MAX_PAYLOAD_LEN {
+            return false;
+        }
+        self.trim_tx_backlog();
+        if self.tx_backlog_len >= MESH_TX_BACKLOG_SLOTS {
+            self.compact_tx_backlog();
+        }
+        if self.tx_backlog_len >= MESH_TX_BACKLOG_SLOTS {
+            return false;
+        }
+        let tail = (self.tx_backlog_head + self.tx_backlog_len) % MESH_TX_BACKLOG_SLOTS;
+        let slot = &mut self.tx_backlog[tail];
+        slot.in_use = true;
+        slot.ra = ra;
+        slot.da = da;
+        slot.sa = sa;
+        slot.ctrl = *ctrl;
+        slot.ethertype = ethertype;
+        slot.len = payload.len() as u16;
+        slot.data[..payload.len()].copy_from_slice(payload);
+        self.tx_backlog_len += 1;
+        true
+    }
+
+    fn purge_tx_backlog_for_peer(&mut self, peer_mac: &MacAddr) {
+        let mut off = 0usize;
+        while off < self.tx_backlog_len {
+            let idx = (self.tx_backlog_head + off) % MESH_TX_BACKLOG_SLOTS;
+            if self.tx_backlog[idx].in_use && self.tx_backlog[idx].ra == *peer_mac {
+                self.tx_backlog[idx].in_use = false;
+                self.tx_backlog[idx].len = 0;
+            }
+            off += 1;
+        }
+        self.trim_tx_backlog();
+    }
+
+    /// Drains buffered unsequenced Mesh TX frames into `TxAmpduCollector` once
+    /// hardware TX slots / pool capacity free up, preserving strict FIFO order.
+    pub fn drain_tx_backlog<IO: MacBackendIo>(
+        &mut self,
+        peering: &mut MeshPeering,
+        rates: &mut PeerRateTable,
+        ba: &mut BaSessionTable,
+        ampdu_tx: &mut TxAmpduCollector,
+        now_us: i64,
+        io: &mut IO,
+    ) -> usize {
+        if self.tx_backlog_len == 0 {
+            return 0;
+        }
+        let mut sent = 0usize;
+        let mut last_ra: Option<MacAddr> = None;
+        while sent < MESH_TX_BACKLOG_DRAIN_LIMIT {
+            self.trim_tx_backlog();
+            if self.tx_backlog_len == 0 {
+                break;
+            }
+            let idx = self.tx_backlog_head;
+            if !self.tx_backlog[idx].in_use {
+                self.trim_tx_backlog();
+                continue;
+            }
+            let ra = self.tx_backlog[idx].ra;
+            if !peering.is_estab(&ra) {
+                self.tx_backlog[idx].in_use = false;
+                self.tx_backlog[idx].len = 0;
+                self.trim_tx_backlog();
+                continue;
+            }
+            let da = self.tx_backlog[idx].da;
+            let sa = self.tx_backlog[idx].sa;
+            let ctrl = self.tx_backlog[idx].ctrl;
+            let ethertype = self.tx_backlog[idx].ethertype;
+            let plen = (self.tx_backlog[idx].len as usize).min(MESH_FWD_MAX_PAYLOAD_LEN);
+            let mut payload_copy = [0u8; MESH_FWD_MAX_PAYLOAD_LEN];
+            payload_copy[..plen].copy_from_slice(&self.tx_backlog[idx].data[..plen]);
+
+            if self.build_and_emit_mesh_data_inner(
+                peering,
+                rates,
+                Some(ba),
+                ampdu_tx,
+                ra,
+                da,
+                sa,
+                &ctrl,
+                ethertype,
+                &payload_copy[..plen],
+                now_us,
+                io,
+                true,
+            ) {
+                self.tx_backlog[idx].in_use = false;
+                self.tx_backlog[idx].len = 0;
+                self.trim_tx_backlog();
+                last_ra = Some(ra);
+                sent += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(ra) = last_ra {
+            let _ = ampdu_tx.flush_queue_no_retry(&ra, 0, io);
+        }
+        sent
     }
 
     fn rmc_check_and_insert(&mut self, orig_addr: &MacAddr, seqno: u32) -> bool {
@@ -470,6 +716,7 @@ impl MeshFwd {
     pub fn on_peer_lost<IO: MacBackendIo>(&mut self, peer_mac: &MacAddr, io: &mut IO) {
         self.reset_peer_pn_windows(peer_mac);
         self.rmc_purge_orig(peer_mac);
+        self.purge_tx_backlog_for_peer(peer_mac);
         for (idx, slot) in self.hw_key_slots.iter_mut().enumerate() {
             if *slot == HwKeySlot::Pairwise(*peer_mac) || *slot == HwKeySlot::PeerMgtk(*peer_mac) {
                 io.hw_crypto_clear_key(idx as u8);
@@ -913,7 +1160,7 @@ impl MeshFwd {
         &mut self,
         peering: &mut MeshPeering,
         rates: &mut PeerRateTable,
-        mut ba: Option<&mut BaSessionTable>,
+        ba: Option<&mut BaSessionTable>,
         ampdu_tx: &mut TxAmpduCollector,
         ra: MacAddr,
         da: MacAddr,
@@ -924,56 +1171,46 @@ impl MeshFwd {
         now_us: i64,
         io: &mut IO,
     ) -> bool {
+        self.build_and_emit_mesh_data_inner(
+            peering, rates, ba, ampdu_tx, ra, da, sa, ctrl, ethertype, payload, now_us, io, false,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn build_and_emit_mesh_data_inner<IO: MacBackendIo>(
+        &mut self,
+        peering: &mut MeshPeering,
+        rates: &mut PeerRateTable,
+        mut ba: Option<&mut BaSessionTable>,
+        ampdu_tx: &mut TxAmpduCollector,
+        ra: MacAddr,
+        da: MacAddr,
+        sa: MacAddr,
+        ctrl: &MeshControl,
+        ethertype: u16,
+        payload: &[u8],
+        now_us: i64,
+        io: &mut IO,
+        from_backlog: bool,
+    ) -> bool {
         if payload.len() > MESH_FWD_MAX_PAYLOAD_LEN {
             return false;
         }
         let is_mcast = is_mcast_mac(&ra);
         let tid: u8 = 0;
 
-        let seq_num = match ba.as_deref_mut() {
-            Some(b) => {
-                if is_mcast {
-                    b.assign_mgmt_seq()
-                } else {
-                    b.assign_tx_seq_at(&ra, tid, now_us)
-                }
-            }
-            None => peering.next_seq_num(),
-        };
-
-        let mut hdr = if is_mcast {
-            MacHeader::data_3addr(
-                Some(tid),
-                false,
-                true,
-                da,
-                peering.cfg.own_mac,
-                sa,
-                seq_num,
-            )
-        } else {
-            MacHeader::data_4addr(
-                Some(QOS_MESH_CTRL_PRESENT | (tid as u16)),
-                ra,
-                peering.cfg.own_mac,
-                da,
-                sa,
-                seq_num,
-            )
-        };
-        if let Some(ref mut q) = hdr.qos_ctrl {
-            *q |= QOS_MESH_CTRL_PRESENT;
-        }
-        hdr.protected_frame = peering.cfg.sae_enabled;
-
-        let mut hdr_buf = [0u8; 32];
-        let hdr_len = {
-            let mut hw = BufWriter::new(&mut hdr_buf);
-            if hdr.write(&mut hw).is_err() {
+        // Preserve strict FIFO order when unsequenced overflow frames are already
+        // queued for `ra` in `tx_backlog`: append at the tail first, then drain.
+        if !is_mcast && !from_backlog && self.has_tx_backlog_for_ra(&ra) {
+            if !self.enqueue_tx_backlog(ra, da, sa, ctrl, ethertype, payload) {
                 return false;
             }
-            hw.len()
-        };
+            if let Some(b) = ba.as_deref_mut() {
+                let _ = self.drain_tx_backlog(peering, rates, b, ampdu_tx, now_us, io);
+            }
+            return true;
+        }
 
         let mut plain_body = [0u8; 18 + 8 + MESH_FWD_MAX_PAYLOAD_LEN];
         let plain_len = {
@@ -992,6 +1229,33 @@ impl MeshFwd {
             [0u8; 32 + CCMP_HDR_LEN + 18 + 8 + MESH_FWD_MAX_PAYLOAD_LEN + CCMP_MIC_LEN];
 
         if is_mcast {
+            let seq_num = match ba.as_deref_mut() {
+                Some(b) => b.assign_mgmt_seq(),
+                None => peering.next_seq_num(),
+            };
+            let mut hdr = MacHeader::data_3addr(
+                Some(tid),
+                false,
+                true,
+                da,
+                peering.cfg.own_mac,
+                sa,
+                seq_num,
+            );
+            if let Some(ref mut q) = hdr.qos_ctrl {
+                *q |= QOS_MESH_CTRL_PRESENT;
+            }
+            hdr.protected_frame = peering.cfg.sae_enabled;
+
+            let mut hdr_buf = [0u8; 32];
+            let hdr_len = {
+                let mut hw = BufWriter::new(&mut hdr_buf);
+                if hdr.write(&mut hw).is_err() {
+                    return false;
+                }
+                hw.len()
+            };
+
             let rate_dec = bcast_rate();
             let flags = ffi::sys::RS_TX_FLAG_NO_ACK as u8;
             if !peering.cfg.sae_enabled {
@@ -1071,15 +1335,104 @@ impl MeshFwd {
             return ok;
         }
 
-        // Unicast 4-address Mesh Data: dynamic rate selection + A-MPDU batching
-        let rate_dec = rates.select_rate(&ra, now_us);
+        // Unicast 4-address Mesh Data: verify peer key readiness & TxAmpduCollector
+        // headroom BEFORE consuming `BA seq` or `CCMP PN` so backpressure never leaves
+        // sequence/PN holes in the peer's RX BlockAck reorder or CCMP replay windows.
+        if peering.cfg.sae_enabled {
+            let Some(peer) = peering.find_peer(&ra) else {
+                return false;
+            };
+            if peer.mpm_state != MpmState::Estab || !peer.has_mtk {
+                return false;
+            }
+        }
+
+        // Lock all 8 subframes of an open A-MPDU batch to one PHY rate so Minstrel
+        // samples 1:1 per hardware A-MPDU instead of fragmenting batches with 1-packet probes.
+        let (phy_rate, ht40) = if let Some(b) = ba.as_deref() {
+            if let Some((open_rate, open_flags)) =
+                ampdu_tx.open_tail_rate_and_flags(b, &ra, tid)
+            {
+                (open_rate, (open_flags & (ffi::sys::RS_TX_FLAG_HT40 as u8)) != 0)
+            } else {
+                let rd = rates.select_rate(&ra, now_us);
+                (rd.phy_rate, rd.ht40)
+            }
+        } else {
+            let rd = rates.select_rate(&ra, now_us);
+            (rd.phy_rate, rd.ht40)
+        };
         let base_flags = {
             let mut f = ffi::sys::RS_TX_FLAG_REPORT_STATUS as u8;
-            if rate_dec.ht40 {
+            if ht40 {
                 f |= ffi::sys::RS_TX_FLAG_HT40 as u8;
             }
             f
         };
+        let hw_slot_opt = if peering.cfg.sae_enabled && self.use_hw_crypto_for_mesh_data {
+            self.hw_slot_for_peer(&ra)
+                .filter(|&s| (s as usize) < HW_CRYPTO_SLOTS)
+        } else {
+            None
+        };
+        let (prep_flags, prep_key_slot, mpdu_len) = if !peering.cfg.sae_enabled {
+            (base_flags, RS_CRYPTO_KEY_SLOT_NONE_U8, 32 + plain_len)
+        } else if let Some(slot) = hw_slot_opt {
+            (
+                base_flags | (ffi::sys::RS_TX_FLAG_HW_ENCRYPT as u8),
+                slot,
+                32 + CCMP_HDR_LEN + plain_len + CCMP_MIC_LEN,
+            )
+        } else {
+            (
+                base_flags,
+                RS_CRYPTO_KEY_SLOT_NONE_U8,
+                32 + CCMP_HDR_LEN + plain_len + CCMP_MIC_LEN,
+            )
+        };
+
+        if let Some(b) = ba.as_deref() {
+            if !ampdu_tx.prepare_for_submit(
+                b,
+                io,
+                &ra,
+                tid,
+                true,
+                mpdu_len,
+                phy_rate,
+                prep_flags,
+                prep_key_slot,
+                now_us,
+            ) {
+                if from_backlog {
+                    return false;
+                }
+                return self.enqueue_tx_backlog(ra, da, sa, ctrl, ethertype, payload);
+            }
+        }
+
+        let seq_num = match ba.as_deref_mut() {
+            Some(b) => b.assign_tx_seq_at(&ra, tid, now_us),
+            None => peering.next_seq_num(),
+        };
+        let mut hdr = MacHeader::data_4addr(
+            Some(QOS_MESH_CTRL_PRESENT | (tid as u16)),
+            ra,
+            peering.cfg.own_mac,
+            da,
+            sa,
+            seq_num,
+        );
+        hdr.protected_frame = peering.cfg.sae_enabled;
+        let mut hdr_buf = [0u8; 32];
+        let hdr_len = {
+            let mut hw = BufWriter::new(&mut hdr_buf);
+            if hdr.write(&mut hw).is_err() {
+                return false;
+            }
+            hw.len()
+        };
+
         let mut flags = base_flags;
         let mut sw_fallback_ctx: Option<(crate::crypto::Key16, u64)> = None;
         let mut used_hw = false;
@@ -1089,13 +1442,6 @@ impl MeshFwd {
             tx_buf[hdr_len..hdr_len + plain_len].copy_from_slice(&plain_body[..plain_len]);
             (hdr_len + plain_len, RS_CRYPTO_KEY_SLOT_NONE_U8)
         } else {
-            let hw_slot = if self.use_hw_crypto_for_mesh_data {
-                self.hw_slot_for_peer(&ra)
-                    .filter(|&s| (s as usize) < HW_CRYPTO_SLOTS)
-            } else {
-                None
-            };
-
             let (key_copy, pn) = {
                 let Some(peer) = peering.find_peer_mut(&ra) else {
                     return false;
@@ -1109,7 +1455,7 @@ impl MeshFwd {
                 (peer.mtk.clone(), pn)
             };
 
-            if let Some(slot) = hw_slot {
+            if let Some(slot) = hw_slot_opt {
                 if let Ok(hw_len) =
                     write_hw_ccmp_tx_frame(&mut tx_buf, &hdr, pn, 0, &plain_body[..plain_len])
                 {
@@ -1147,7 +1493,7 @@ impl MeshFwd {
 
         let req = TxFrameRequest {
             payload: &tx_buf[..tx_len],
-            rate: rate_dec.phy_rate,
+            rate: phy_rate,
             flags,
             crypto_key_slot,
             tid,
@@ -1158,9 +1504,6 @@ impl MeshFwd {
             let sent = ampdu_tx
                 .submit_frame(b, io, ra, tid, true, req, now_us)
                 .is_ok();
-            while let Some((peer, bar_tid)) = ampdu_tx.pop_pending_bar() {
-                let _ = send_compressed_bar(b, peer, peering.cfg.own_mac, bar_tid, io);
-            }
             if sent {
                 true
             } else if let Some((key_copy, pn)) = sw_fallback_ctx {
@@ -1177,7 +1520,7 @@ impl MeshFwd {
                 };
                 io.tx_80211(TxFrameRequest {
                     payload: &tx_buf[..enc_len],
-                    rate: rate_dec.phy_rate,
+                    rate: phy_rate,
                     flags: base_flags,
                     crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
                     tid,
@@ -1204,7 +1547,7 @@ impl MeshFwd {
             };
             io.tx_80211(TxFrameRequest {
                 payload: &tx_buf[..enc_len],
-                rate: rate_dec.phy_rate,
+                rate: phy_rate,
                 flags: base_flags,
                 crypto_key_slot: RS_CRYPTO_KEY_SLOT_NONE_U8,
                 tid,

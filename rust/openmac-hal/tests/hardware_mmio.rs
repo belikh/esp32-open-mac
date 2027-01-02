@@ -817,7 +817,22 @@ fn test_tx_recoverable_err_retry_fatal_dma_err_no_ack_and_pwctrl_throttle() {
         assert_eq!(host_test::tx_slot_dma_owner(1, 0), 1);
         assert_ne!(buf[1] & 0x08, 0);
 
-        // 2. Fatal DMA error (bit `16 + slot`) must NOT retry and reports acked == false.
+        // 2. TXQ medium/CCA watchdog timeout (bit `16 + slot`, `lmacProcessTxTimeout`) MUST
+        //    also retry up to `retries_limit` (3) rather than aborting prematurely, and only
+        //    report `acked == false` once all 3 retries are exhausted!
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << (16 + 1));
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+        assert!(host_test::tx_slot_in_use(1));
+        assert_eq!(host_test::tx_slot_retries_done(1), 2);
+
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << (16 + 1));
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+        assert!(host_test::tx_slot_in_use(1));
+        assert_eq!(host_test::tx_slot_retries_done(1), 3);
+
+        // Exhausting `retries_limit` (3) on the next timeout completes with `acked == false`.
         mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << (16 + 1));
         mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
         process_tx_complete();
@@ -1046,5 +1061,155 @@ fn test_control_frame_plcp0_no_ack_bar_ba_wait_and_ps_poll_ack_wait() {
         mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 0);
         process_tx_complete();
         assert!(!host_test::tx_slot_in_use(0));
+    }
+}
+
+#[test]
+fn test_txq_timeout_retries_pre_air_own1_rearms_and_rx_watchdog_reseeds_base_dscr() {
+    use rust_crate::ffi::{
+        dma_list_item, wifi_promiscuous_pkt_openmac_t, RS_TX_FLAG_NO_ACK, RS_TX_FLAG_REPORT_STATUS,
+    };
+
+    let _guard = TEST_LOCK.lock().unwrap();
+    mmio_reset();
+    host_reset_mock(32, 500_000);
+    unsafe {
+        host_test::reset_tx_state();
+        host_test::reset_timeout_reclaim_count();
+        host_test::reset_ba_state();
+
+        // (a) `1 << (16 + slot)` (`lmacProcessTxTimeout` TXQ medium/CCA watchdog timeout)
+        //     with `COMPLETE == 0` in `reclaim_tx_errors_and_timeouts` MUST retry unicast
+        //     frames instead of aborting with 0 retries.
+        let mut uni_buf = [0u8; 64];
+        uni_buf[0] = 0x88;
+        uni_buf[1] = 0x01;
+        uni_buf[4..10].copy_from_slice(&[0x02, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let mut uni_frame =
+            make_smart_frame(&mut uni_buf, 48, 0x1e, RS_TX_FLAG_REPORT_STATUS as u8, 0xff, 4);
+        assert!(transmit_80211_frame(&mut uni_frame));
+        assert!(host_test::tx_slot_in_use(1));
+
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << (16 + 1));
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);
+        reclaim_tx_errors_and_timeouts(false);
+        assert!(
+            host_test::tx_slot_in_use(1),
+            "TXQ medium timeout (1 << (16 + slot)) must retry rather than abort"
+        );
+        assert_eq!(host_test::tx_slot_retries_done(1), 1);
+        assert_eq!(host_test::timeout_reclaim_count(), 0);
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+        assert!(!host_test::tx_slot_in_use(1));
+
+        // (b1) Pre-air virtual/PTI collision (`err = 1 << slot`, `own == 1`, `COMPLETE == 0`,
+        //      `TX_EN == 0` while `plcp0[31:30] == 0xc000_0000` stays set even at `age = 100 us`)
+        //      re-arms `RS_TX_FLAG_NO_ACK` multicast QoS Data up to 3 times without setting
+        //      `FC.Retry` or logging `reclaimed stuck tx slot (hw_err)`.
+        let mut mc_buf = [0u8; 64];
+        mc_buf[0] = 0x88;
+        mc_buf[1] = 0x02;
+        mc_buf[4..10].copy_from_slice(&[0xff; 6]);
+        let mut mc_frame = make_smart_frame(&mut mc_buf, 48, 0x00, RS_TX_FLAG_NO_ACK as u8, 0xff, 1);
+        HOST_MOCK.lock().unwrap().time_us = 600_000;
+        assert!(transmit_80211_frame(&mut mc_frame));
+        assert!(host_test::tx_slot_in_use(1));
+        assert_eq!(host_test::tx_slot_dma_owner(1, 0), 1);
+
+        for attempt in 1..=3u8 {
+            // Silicon keeps `plcp0[31:30] = 0xc000_0000` set and clears `WIFI_TX_CONFIG_TX_EN_BIT`.
+            mmio::clear_bits32(
+                WIFI_TX_CONFIG_BASE - WIFI_TX_CONFIG_STRIDE * 1,
+                WIFI_TX_CONFIG_TX_EN_BIT,
+            );
+            mmio::set_bits32(MAC_TX_PLCP0_BASE - MAC_TX_PLCP0_STRIDE * 1, 0xc000_0000);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << 1);
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 0);
+            HOST_MOCK.lock().unwrap().time_us += 100; // < 450 us: relies on `tx_cfg_idle`!
+            reclaim_tx_errors_and_timeouts(false);
+
+            assert!(host_test::tx_slot_in_use(1), "NO_ACK own==1 must re-arm on attempt {attempt}");
+            assert_eq!(host_test::tx_slot_pre_air_rearms(1), attempt);
+            assert_eq!(host_test::tx_slot_retries_done(1), 0);
+            assert_eq!(mc_buf[1] & 0x08, 0, "pre-air re-arm must not set FC.Retry");
+            assert_eq!(host_test::timeout_reclaim_count(), 0);
+            assert_ne!(
+                mmio::read32(WIFI_TX_CONFIG_BASE - WIFI_TX_CONFIG_STRIDE * 1)
+                    & WIFI_TX_CONFIG_TX_EN_BIT,
+                0
+            );
+        }
+
+        // 4th consecutive `own == 1` collision on `NO_ACK` exceeds 3 pre-air re-arms and reclaims cleanly.
+        mmio::clear_bits32(
+            WIFI_TX_CONFIG_BASE - WIFI_TX_CONFIG_STRIDE * 1,
+            WIFI_TX_CONFIG_TX_EN_BIT,
+        );
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << 1);
+        reclaim_tx_errors_and_timeouts(false);
+        assert!(!host_test::tx_slot_in_use(1));
+        assert_eq!(host_test::timeout_reclaim_count(), 1);
+
+        // (b2) Pre-air virtual/PTI collision (`own == 1`) on unicast QoS Data also re-arms 3x
+        //      with `retries_done == 0`, `FC.Retry == 0`, and original MCS rate intact!
+        let mut u2_buf = [0u8; 64];
+        u2_buf[0] = 0x88;
+        u2_buf[1] = 0x01;
+        u2_buf[4..10].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        let mut u2_frame =
+            make_smart_frame(&mut u2_buf, 48, 0x1f, RS_TX_FLAG_REPORT_STATUS as u8, 0xff, 7);
+        assert!(transmit_80211_frame(&mut u2_frame));
+        for attempt in 1..=3u8 {
+            mmio::clear_bits32(
+                WIFI_TX_CONFIG_BASE - WIFI_TX_CONFIG_STRIDE * 1,
+                WIFI_TX_CONFIG_TX_EN_BIT,
+            );
+            mmio::mock_set_reg(WIFI_TXQ_GET_STATE_ERROR, 1 << 1);
+            reclaim_tx_errors_and_timeouts(false);
+            assert!(host_test::tx_slot_in_use(1));
+            assert_eq!(host_test::tx_slot_pre_air_rearms(1), attempt);
+            assert_eq!(host_test::tx_slot_retries_done(1), 0);
+            assert_eq!(host_test::tx_slot_rate(1), 0x1f);
+            assert_eq!(u2_buf[1] & 0x08, 0);
+        }
+        mmio::mock_set_reg(WIFI_TXQ_GET_STATE_COMPLETE, 1 << 1);
+        process_tx_complete();
+        assert!(!host_test::tx_slot_in_use(1));
+
+        // (c) `check_rx_idle_watchdog` MUST reload `WIFI_BASE_RX_DSCR` AFTER `init_mac()`
+        //     even when `diag_chain_len > 0` (live populated RX descriptor ring)!
+        let mut pkt0 = std::mem::zeroed::<wifi_promiscuous_pkt_openmac_t>();
+        let mut pkt1 = std::mem::zeroed::<wifi_promiscuous_pkt_openmac_t>();
+        let mut items: [dma_list_item; 2] = std::mem::zeroed();
+        items[0].set_size(RX_BUFFER_SIZE as u16);
+        items[0].set_owner(1);
+        items[0].set_has_data(0);
+        items[0].packet = &mut pkt0 as *mut wifi_promiscuous_pkt_openmac_t;
+        items[0].next = &mut items[1] as *mut dma_list_item;
+
+        items[1].set_size(RX_BUFFER_SIZE as u16);
+        items[1].set_owner(1);
+        items[1].set_has_data(0);
+        items[1].packet = &mut pkt1 as *mut wifi_promiscuous_pkt_openmac_t;
+        items[1].next = ptr::null_mut();
+
+        host_test::set_rx_chain_bounds(
+            &mut items[0] as *mut dma_list_item,
+            &mut items[1] as *mut dma_list_item,
+        );
+        mmio::mock_set_reg(WIFI_BASE_RX_DSCR, 0);
+        mmio::mock_set_reg(WIFI_MAC_BITMASK_084, 0);
+        HOST_MOCK.lock().unwrap().time_us = 6_000_000;
+
+        assert!(check_rx_idle_watchdog(6_000_000));
+        assert_eq!(
+            mmio::read32(WIFI_BASE_RX_DSCR),
+            (&items[0] as *const dma_list_item as usize) as u32,
+            "WIFI_BASE_RX_DSCR must be reloaded after init_mac() even when diag_chain_len > 0"
+        );
+        assert_ne!(mmio::read32(WIFI_MAC_BITMASK_084) & 0x8000_0000, 0);
+
+        host_test::set_rx_chain_bounds(ptr::null_mut(), ptr::null_mut());
     }
 }

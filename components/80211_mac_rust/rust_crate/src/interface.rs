@@ -16,6 +16,9 @@ pub mod device {
     const IEEE80211_MAX_FRAME_LEN: usize = 1856;
     const IEEE80211_MAX_PAYLOAD_LEN: usize = 1800;
     const MIN_TX_SMART_FRAME_BUFFERS: usize = 12;
+    #[cfg(openmac_target_esp32s3)]
+    const NUM_TX_SMART_FRAME_BUFFERS: usize = 28;
+    #[cfg(not(openmac_target_esp32s3))]
     const NUM_TX_SMART_FRAME_BUFFERS: usize = 18;
     const SMART_FRAME_DMA_HEADROOM_BYTES: usize = 16 * 1024;
     const NUM_TX_STATUS_BUFFERS: usize = 32;

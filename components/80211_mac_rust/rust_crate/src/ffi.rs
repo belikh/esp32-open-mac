@@ -58,7 +58,7 @@ pub fn task_yield_or_delay(ms: u32) {
 /// Log a message through the platform `rs_log` bridge using fixed stack buffers (no heap).
 pub fn log_msg(level: u8, tag: &str, msg: &str) {
     let mut tag_buf = [0u8; 32];
-    let mut msg_buf = [0u8; 192];
+    let mut msg_buf = [0u8; 256];
 
     let tag_len = tag.len().min(tag_buf.len() - 1);
     tag_buf[..tag_len].copy_from_slice(&tag.as_bytes()[..tag_len]);

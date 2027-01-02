@@ -737,6 +737,10 @@ impl<IO: MacBackendIo> MeshApStack<IO> {
                 self.ap_tx_fail = self.ap_tx_fail.saturating_add(1);
             }
             self.ap.on_tx_status(status, now_us, &mut self.ap_rates);
+            // An AP completion freed one of the 3 shared HW data slots (`1..=3`):
+            // immediately flush any ready `mesh.ampdu_tx` batches and drain `mesh.fwd`
+            // backlog before or alongside SoftAP A-MPDU refill.
+            self.mesh.on_shared_tx_slot_freed(now_us, io);
         } else {
             if !status.acked && !is_mcast_mac(&status.peer_mac) {
                 self.mesh_tx_fail = self.mesh_tx_fail.saturating_add(1);
